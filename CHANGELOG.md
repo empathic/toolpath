@@ -4,9 +4,10 @@ All notable changes to the Toolpath workspace are documented here.
 
 ## path-cli 0.33.0 — unreleased
 
-- **`path-cli`** (0.33.0): a remote record also holds where the remote
-  path's own steps begin (`owned_from`: 0, or a continuation's
-  boundary). Only an authed `path share` writes one, after a successful
+- **`path-cli`** (0.33.0): a remote record also holds whether the
+  remote path carries a `path.parent` (`has_parent`: a continuation,
+  whose owned ids are read from the server; absent in older records,
+  read as false). Only an authed `path share` writes one, after a successful
   push; `p export pathbase`, a full dump with unsettled steps, no longer
   writes one.
 - **`path-cli`** (0.33.0): path sync client. An authed `path share`
@@ -18,8 +19,10 @@ All notable changes to the Toolpath workspace are documented here.
   session already has a record on the destination, it appends the steps
   it gained to that path instead of uploading another graph: by
   position when the record still matches the derive, and then re-sends
-  as above; by step id when it does not, sending only the steps the
-  server lacks and leaving every stored step as it is. A frozen
+  as above; by step id when it does not, sending on that pass only the
+  steps the server lacks and leaving every stored step as it is; from
+  the next pass the open region follows the local derive again, so a
+  stored step newer than the local copy is overwritten then. A frozen
   remote path is continued in a new graph holding the steps the
   server lacks, whose path names the frozen graph as `parent` by the URL
   the server reports for it; a remote path the server no longer has, or
