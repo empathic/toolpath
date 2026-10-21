@@ -20,41 +20,59 @@ pub enum Harness {
     Codex,
     Opencode,
     Cursor,
+    // The Cursor CLI (`cursor-agent`). A resume target only: its chat store
+    // is written, not yet read for `share`, so its sessions have no artifact
+    // type of their own. (A `//` comment: a doc comment would turn clap's
+    // one-line `[possible values: …]` into a list.)
+    #[value(name = "cursor-agent")]
+    CursorAgent,
     Pi,
     Copilot,
 }
 
 impl Harness {
     /// Every harness, in presentation order.
-    pub(crate) const ALL: [Harness; 7] = [
+    pub(crate) const ALL: [Harness; 8] = [
         Harness::Claude,
         Harness::Gemini,
         Harness::Codex,
         Harness::Opencode,
         Harness::Cursor,
+        Harness::CursorAgent,
         Harness::Pi,
         Harness::Copilot,
     ];
 
-    /// The artifact type this harness's sessions ingest as.
-    pub(crate) fn artifact_type(&self) -> ArtifactType {
+    /// Width of the name column in the harness picker: the longest
+    /// `name()` ("cursor-agent").
+    const NAME_COLUMN_WIDTH: usize = 12;
+
+    /// The artifact type this harness's sessions ingest as. `cursor-agent`
+    /// has none: [`Harness::CursorAgent`] is a resume target only.
+    pub(crate) fn artifact_type(&self) -> Option<ArtifactType> {
         match self {
-            Harness::Claude => ArtifactType::Claude,
-            Harness::Gemini => ArtifactType::Gemini,
-            Harness::Codex => ArtifactType::Codex,
-            Harness::Opencode => ArtifactType::Opencode,
-            Harness::Cursor => ArtifactType::Cursor,
-            Harness::Pi => ArtifactType::Pi,
-            Harness::Copilot => ArtifactType::Copilot,
+            Harness::Claude => Some(ArtifactType::Claude),
+            Harness::Gemini => Some(ArtifactType::Gemini),
+            Harness::Codex => Some(ArtifactType::Codex),
+            Harness::Opencode => Some(ArtifactType::Opencode),
+            Harness::Cursor => Some(ArtifactType::Cursor),
+            Harness::Pi => Some(ArtifactType::Pi),
+            Harness::Copilot => Some(ArtifactType::Copilot),
+            Harness::CursorAgent => None,
         }
     }
 
+    /// The name `--harness` takes, which is also the binary resumed into
+    /// (Cursor's IDE aside: see `harness_available`).
     pub(crate) fn name(&self) -> &'static str {
-        self.artifact_type().name()
+        match self.artifact_type() {
+            Some(t) => t.name(),
+            None => "cursor-agent",
+        }
     }
 
     pub(crate) fn padded_name(&self) -> String {
-        self.artifact_type().padded_name()
+        format!("{:<width$}", self.name(), width = Self::NAME_COLUMN_WIDTH)
     }
 }
 
@@ -81,7 +99,17 @@ impl ArtifactType {
 #[derive(Default)]
 pub(crate) struct HarnessBundle {
     pub(crate) claude: Option<toolpath_claude::ClaudeConvo>,
+    /// Additional Claude config roots (`$CLAUDE_CONFIG_DIR` entries
+    /// after the first); consulted by cache sync only.
+    pub(crate) claude_extra: Vec<toolpath_claude::ClaudeConvo>,
     pub(crate) gemini: Option<toolpath_gemini::GeminiConvo>,
+    /// Not yet exposed as a [`Harness`] variant (no `--harness
+    /// antigravity` / artifact-type wiring yet): Antigravity's flat,
+    /// no-per-project store doesn't fit the harness commands'
+    /// project-keyed model without more design. The provider lives here
+    /// so aggregation code can start using it once that lands.
+    #[allow(dead_code)]
+    pub(crate) antigravity: Option<toolpath_antigravity::AntigravityConvo>,
     pub(crate) codex: Option<toolpath_codex::CodexConvo>,
     pub(crate) copilot: Option<toolpath_copilot::CopilotConvo>,
     pub(crate) opencode: Option<toolpath_opencode::OpencodeConvo>,
@@ -96,7 +124,9 @@ impl HarnessBundle {
     pub(crate) fn from_environment() -> Self {
         Self {
             claude: Some(toolpath_claude::ClaudeConvo::new()),
+            claude_extra: Vec::new(),
             gemini: Some(toolpath_gemini::GeminiConvo::new()),
+            antigravity: Some(toolpath_antigravity::AntigravityConvo::new()),
             codex: Some(toolpath_codex::CodexConvo::new()),
             copilot: Some(toolpath_copilot::CopilotConvo::new()),
             opencode: Some(toolpath_opencode::OpencodeConvo::new()),
@@ -118,6 +148,19 @@ pub(crate) fn is_not_found_gemini(err: &toolpath_gemini::ConvoError) -> bool {
     matches!(err, ConvoError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
         || matches!(err, ConvoError::NoHomeDirectory)
         || matches!(err, ConvoError::GeminiDirectoryNotFound(_))
+}
+
+/// Unused until a `Harness::Antigravity` variant lands (see the
+/// `HarnessBundle::antigravity` field doc); kept alongside the other
+/// `is_not_found_*` helpers so that follow-up only has to wire call
+/// sites, not write this.
+#[allow(dead_code)]
+pub(crate) fn is_not_found_antigravity(err: &toolpath_antigravity::ConvoError) -> bool {
+    use toolpath_antigravity::ConvoError;
+    matches!(err, ConvoError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+        || matches!(err, ConvoError::NoHomeDirectory)
+        || matches!(err, ConvoError::AntigravityDirectoryNotFound(_))
+        || matches!(err, ConvoError::DatabaseNotFound(_))
 }
 
 pub(crate) fn is_not_found_pi(err: &toolpath_pi::PiError) -> bool {
@@ -154,4 +197,26 @@ pub(crate) fn is_not_found_cursor(err: &toolpath_cursor::CursorError) -> bool {
         || matches!(err, CursorError::NoHomeDirectory)
         || matches!(err, CursorError::CursorDataDirectoryNotFound(_))
         || matches!(err, CursorError::DatabaseNotFound(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_harness_name_parses_back_and_fits_the_picker_column() {
+        for h in Harness::ALL {
+            assert_eq!(
+                <Harness as clap::ValueEnum>::from_str(h.name(), false),
+                Ok(h)
+            );
+            assert_eq!(h.padded_name().len(), Harness::NAME_COLUMN_WIDTH);
+            assert_eq!(
+                h.artifact_type().and_then(|t| t.harness()),
+                h.artifact_type().map(|_| h)
+            );
+        }
+        assert_eq!(Harness::CursorAgent.name(), "cursor-agent");
+        assert_eq!(Harness::CursorAgent.artifact_type(), None);
+    }
 }

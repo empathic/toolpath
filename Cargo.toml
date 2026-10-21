@@ -6,6 +6,7 @@ members = [
     "crates/toolpath-github",
     "crates/toolpath-claude",
     "crates/toolpath-gemini",
+    "crates/toolpath-antigravity",
     "crates/toolpath-codex",
     "crates/toolpath-copilot",
     "crates/toolpath-opencode",
@@ -15,6 +16,12 @@ members = [
     "crates/toolpath-pi",
     "crates/pathbase-client",
     "crates/path-cli",
+    "crates/toolpath-golden",
+    "crates/toolpath-goldens",
+    "crates/toolpath-webmock",
+    "crates/toolpath-model",
+    "crates/toolpath-harness-mock",
+    "crates/xtask",
     "crates/toolpath-agents",
 ]
 exclude = ["crates/toolpath-cli"]
@@ -31,6 +38,7 @@ toolpath-convo = { version = "0.12.0", path = "crates/toolpath-convo" }
 toolpath-git = { version = "0.6.0", path = "crates/toolpath-git" }
 toolpath-claude = { version = "0.14.0", path = "crates/toolpath-claude", default-features = false }
 toolpath-gemini = { version = "0.7.0", path = "crates/toolpath-gemini", default-features = false }
+toolpath-antigravity = { version = "0.1.0", path = "crates/toolpath-antigravity" }
 toolpath-codex = { version = "0.7.0", path = "crates/toolpath-codex" }
 toolpath-copilot = { version = "0.2.0", path = "crates/toolpath-copilot" }
 toolpath-opencode = { version = "0.6.0", path = "crates/toolpath-opencode" }
@@ -40,6 +48,8 @@ toolpath-dot = { version = "0.5.0", path = "crates/toolpath-dot" }
 toolpath-md = { version = "0.7.0", path = "crates/toolpath-md" }
 toolpath-pi = { version = "0.7.0", path = "crates/toolpath-pi" }
 path-cli = { version = "0.32.0", path = "crates/path-cli" }
+# test-only (publish = false): the golden stub factory
+toolpath-golden = { path = "crates/toolpath-golden" }
 pathbase-client = { version = "0.3.0", path = "crates/pathbase-client" }
 
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
