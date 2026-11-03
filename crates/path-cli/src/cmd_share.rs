@@ -841,6 +841,26 @@ fn harness_status_cursor(bundle: &HarnessBundle, home: Option<&std::path::Path>)
     }
 }
 
+/// The harnesses whose session store exists on this machine.
+pub(crate) fn installed_harnesses(bundle: &HarnessBundle) -> Vec<Harness> {
+    Harness::ALL
+        .into_iter()
+        .filter(|h| {
+            let status = match h {
+                Harness::Claude => harness_status_claude(bundle, None),
+                Harness::Gemini => harness_status_gemini(bundle, None),
+                Harness::Codex => harness_status_codex(bundle, None),
+                Harness::Opencode => harness_status_opencode(bundle, None),
+                Harness::Cursor => harness_status_cursor(bundle, None),
+                Harness::Pi => harness_status_pi(bundle, None),
+                Harness::Copilot => harness_status_copilot(bundle, None),
+                Harness::CursorAgent => return false,
+            };
+            status.exists
+        })
+        .collect()
+}
+
 fn share_explicit(
     harness: ArtifactType,
     session: &str,
@@ -1570,6 +1590,21 @@ mod tests {
         };
         let status = harness_status_claude(&bundle, None);
         assert!(status.exists);
+    }
+
+    #[test]
+    fn installed_harnesses_are_those_whose_store_exists() {
+        let temp = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join(".claude/projects")).unwrap();
+        let mut bundle = claude_only_bundle(temp.path());
+        bundle.codex = codex_only_bundle(temp.path()).codex;
+        assert_eq!(installed_harnesses(&bundle), [Harness::Claude]);
+        std::fs::create_dir_all(temp.path().join(".codex/sessions")).unwrap();
+        assert_eq!(
+            installed_harnesses(&bundle),
+            [Harness::Claude, Harness::Codex]
+        );
+        assert!(installed_harnesses(&HarnessBundle::default()).is_empty());
     }
 
     fn share_args() -> ShareArgs {

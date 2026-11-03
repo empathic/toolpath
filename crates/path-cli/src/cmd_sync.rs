@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use crate::config::{
@@ -17,7 +18,10 @@ use crate::config::{
 use crate::harness::{Harness, HarnessBundle};
 use crate::share_all::{self, Bulk, RecordScope, Report, Resolve};
 use crate::share_config::ProjectRules;
-use crate::sync_config::{InstallSettings, SyncConfig, parse_interval};
+use crate::sync_config::{
+    DEFAULT_INTERVAL, InstallSettings, SyncConfig, parse_harnesses, parse_interval,
+    validate_include,
+};
 use crate::sync_service::{Installed, Job, Scheduler, installed_job};
 
 #[derive(Args, Debug)]
@@ -34,7 +38,10 @@ pub struct SyncArgs {
 #[derive(Subcommand, Debug)]
 pub enum SyncOp {
     /// Write [sync] to config.toml and schedule `path sync` with launchd
-    /// (macOS) or a systemd user timer (Linux)
+    /// (macOS) or a systemd user timer (Linux). At a terminal with none of
+    /// --project-under, --all, --harness or --interval, asks for the
+    /// directories, harnesses and interval, offers to log in, and confirms
+    /// before writing anything
     Install(InstallArgs),
     /// Remove the scheduled job; config.toml and upload records stay
     Uninstall,
@@ -70,6 +77,16 @@ pub struct InstallArgs {
     /// Write the config and the job's files but do not load the job
     #[arg(long)]
     pub no_load: bool,
+}
+
+impl InstallArgs {
+    /// Whether a flag chooses what `[sync]` gets, so install does not ask.
+    fn sets_scope(&self) -> bool {
+        !self.project_under.is_empty()
+            || self.all
+            || !self.harness.is_empty()
+            || self.interval.is_some()
+    }
 }
 
 pub fn run(args: SyncArgs, config: &Config) -> Result<()> {
@@ -411,7 +428,26 @@ fn harness_env(config: &Config) -> Vec<(&'static str, String)> {
 fn install(config: &Config, args: InstallArgs) -> Result<()> {
     let binary = std::env::current_exe().context("locate the path binary")?;
     let env = harness_env(config);
-    with_host(config, |host| install_job(host, &args, &binary, &env))
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return with_host(config, |host| install_job(host, &args, &binary, &env, None));
+    }
+    let detected = crate::cmd_share::installed_harnesses(&crate::providers::harness_bundle(config));
+    let cwd = std::env::current_dir().context("read the current directory")?;
+    // One byte at a time, so the login flow, which reads its code from
+    // stdin itself, finds what was typed after the last answer.
+    let mut input = std::io::BufReader::with_capacity(1, std::io::stdin());
+    let mut output = std::io::stdout();
+    let mut log_in = |credentials: &Path| crate::cmd_auth::login(credentials, None, None);
+    let mut prompter = Prompter {
+        input: &mut input,
+        output: &mut output,
+        cwd: &cwd,
+        detected: &detected,
+        log_in: &mut log_in,
+    };
+    with_host(config, |host| {
+        install_job(host, &args, &binary, &env, Some(&mut prompter))
+    })
 }
 
 fn uninstall(config: &Config) -> Result<()> {
@@ -425,12 +461,29 @@ fn status(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Where an interactive install reads answers and writes questions.
+pub(crate) struct Prompter<'a> {
+    pub(crate) input: &'a mut dyn BufRead,
+    pub(crate) output: &'a mut dyn Write,
+    /// The directory offered when `[sync]` names none.
+    pub(crate) cwd: &'a Path,
+    pub(crate) detected: &'a [Harness],
+    /// `path auth login`, storing the credentials at the path given.
+    pub(crate) log_in: &'a mut dyn FnMut(&Path) -> Result<()>,
+}
+
+/// Install the job. With a `prompter` and no flag that sets the scope,
+/// the settings come from its answers, and declining the summary writes
+/// nothing.
 pub(crate) fn install_job(
     host: &mut Host,
     args: &InstallArgs,
     binary: &Path,
     env: &[(&str, String)],
+    prompter: Option<&mut Prompter>,
 ) -> Result<()> {
+    let mut prompter = prompter.filter(|_| !args.sets_scope());
+    let credentials = host.config_dir.join(CREDENTIALS_FILE_NAME);
     let installed = installed_job(host.scheduler, host.home);
     if let Some(job) = &installed {
         if !args.force {
@@ -448,21 +501,21 @@ pub(crate) fn install_job(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("read {}", config_path.display())),
     };
-    let include = args
-        .project_under
-        .iter()
-        .map(|dir| {
-            let dir = std::path::absolute(dir)?;
-            dir.to_str()
-                .map(String::from)
-                .with_context(|| format!("not a UTF-8 path: {}", dir.display()))
-        })
-        .collect::<Result<_>>()?;
-    let settings = InstallSettings {
-        all: args.all,
-        include,
-        harnesses: args.harness.iter().map(|h| h.name().to_string()).collect(),
-        interval: args.interval.clone(),
+    let settings = match prompter.as_deref_mut() {
+        Some(p) => {
+            let current = SyncConfig::parse(&text, &config_path.display().to_string())?;
+            ask_settings(p, current.as_ref(), &credentials)?
+        }
+        None => InstallSettings {
+            all: args.all,
+            include: args
+                .project_under
+                .iter()
+                .map(|dir| utf8(&std::path::absolute(dir)?))
+                .collect::<Result<_>>()?,
+            harnesses: args.harness.iter().map(|h| h.name().to_string()).collect(),
+            interval: args.interval.clone(),
+        },
     };
     let updated = crate::sync_config::install_config(&text, &settings)?;
     let sync = SyncConfig::parse(&updated, &config_path.display().to_string())?
@@ -474,6 +527,20 @@ pub(crate) fn install_job(
         env,
     };
     let files = host.scheduler.render(host.home, &job)?;
+    if let Some(p) = prompter {
+        writeln!(p.output)?;
+        writeln!(p.output, "Interval:  {}", sync.interval())?;
+        writeln!(
+            p.output,
+            "Scope:     {}",
+            describe_scope(&sync, Some(host.home))
+        )?;
+        writeln!(p.output, "Scheduler: {}", host.scheduler.name())?;
+        if !ask_yes(p, "Install? [Y/n] ")? {
+            writeln!(p.output, "Nothing installed.")?;
+            return Ok(());
+        }
+    }
 
     let load = !args.no_load && host.live;
     if installed.is_some() && host.live {
@@ -524,10 +591,160 @@ pub(crate) fn install_job(
         log.display()
     );
     println!("Scope: {}", describe_scope(&sync, Some(host.home)));
-    if crate::cmd_pathbase::load_session(&host.config_dir.join(CREDENTIALS_FILE_NAME))?.is_none() {
+    if crate::cmd_pathbase::load_session(&credentials)?.is_none() {
         println!("Not logged in: each pass fails until you run `path auth login`");
     }
     Ok(())
+}
+
+/// Ask for the directories, harnesses and interval, offering what
+/// `current` configures, and offer to log in when no login is stored at
+/// `credentials`.
+fn ask_settings(
+    p: &mut Prompter,
+    current: Option<&SyncConfig>,
+    credentials: &Path,
+) -> Result<InstallSettings> {
+    writeln!(
+        p.output,
+        "Set up path sync. Press Enter to accept the default in brackets."
+    )?;
+    let dirs = match current.and_then(|s| s.include.clone()) {
+        Some(include) => include,
+        None => vec![utf8(p.cwd)?],
+    };
+    let shown = if dirs.is_empty() {
+        "all".to_string()
+    } else {
+        dirs.join(", ")
+    };
+    let include = ask(
+        p,
+        &format!("Directories to upload sessions from, comma-separated, or `all` [{shown}]: "),
+        dirs,
+        |answer| {
+            if answer.eq_ignore_ascii_case("all") {
+                return Ok(Vec::new());
+            }
+            let dirs = split_list(answer);
+            if dirs.is_empty() {
+                bail!("name a directory, or `all` for every session");
+            }
+            validate_include(&dirs)?;
+            Ok(dirs)
+        },
+    )?;
+
+    let detected: Vec<String> = p.detected.iter().map(|h| h.name().to_string()).collect();
+    let harnesses = match current.and_then(|s| s.harnesses.clone()) {
+        Some(names) => names,
+        None if detected.is_empty() => Harness::ALL
+            .iter()
+            .filter(|h| h.artifact_type().is_some())
+            .map(|h| h.name().to_string())
+            .collect(),
+        None => detected.clone(),
+    };
+    writeln!(
+        p.output,
+        "Detected harnesses: {}",
+        if detected.is_empty() {
+            "none".to_string()
+        } else {
+            detected.join(", ")
+        }
+    )?;
+    let harnesses = ask(
+        p,
+        &format!(
+            "Harnesses to upload from, comma-separated [{}]: ",
+            harnesses.join(", ")
+        ),
+        harnesses,
+        |answer| {
+            let names = split_list(answer);
+            if names.is_empty() {
+                bail!("name at least one harness");
+            }
+            Ok(parse_harnesses(&names)?
+                .iter()
+                .map(|t| t.name().to_string())
+                .collect())
+        },
+    )?;
+
+    let interval = current
+        .map_or(DEFAULT_INTERVAL, SyncConfig::interval)
+        .to_string();
+    let interval = ask(
+        p,
+        &format!("How often to run a pass [{interval}]: "),
+        interval.clone(),
+        |answer| parse_interval(answer).map(|_| answer.to_string()),
+    )?;
+
+    if crate::cmd_pathbase::load_session(credentials)?.is_none()
+        && ask_yes(
+            p,
+            "Not logged in; each pass fails until you log in. Log in now? [Y/n] ",
+        )?
+        && let Err(e) = (p.log_in)(credentials)
+    {
+        writeln!(p.output, "Login failed: {e:#}")?;
+    }
+
+    Ok(InstallSettings {
+        all: include.is_empty(),
+        include,
+        harnesses,
+        interval: Some(interval),
+    })
+}
+
+/// Ask `question` until `parse` takes the answer; an empty answer is
+/// `default`.
+fn ask<T>(
+    p: &mut Prompter,
+    question: &str,
+    default: T,
+    parse: impl Fn(&str) -> Result<T>,
+) -> Result<T> {
+    loop {
+        let answer = crate::cmd_pathbase::read_answer(p.input, p.output, question)?
+            .context("no answer: input ended")?;
+        if answer.is_empty() {
+            return Ok(default);
+        }
+        match parse(&answer) {
+            Ok(value) => return Ok(value),
+            Err(e) => writeln!(p.output, "{e:#}")?,
+        }
+    }
+}
+
+fn ask_yes(p: &mut Prompter, question: &str) -> Result<bool> {
+    ask(p, question, true, |answer| {
+        match answer.to_ascii_lowercase().as_str() {
+            "y" | "yes" => Ok(true),
+            "n" | "no" => Ok(false),
+            _ => bail!("answer y or n"),
+        }
+    })
+}
+
+fn split_list(answer: &str) -> Vec<String> {
+    answer
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn utf8(dir: &Path) -> Result<String> {
+    dir.to_str()
+        .map(String::from)
+        .with_context(|| format!("not a UTF-8 path: {}", dir.display()))
 }
 
 pub(crate) fn uninstall_job(host: &mut Host) -> Result<()> {
@@ -961,8 +1178,50 @@ mod tests {
             let cfg = self.cfg.path().to_path_buf();
             let binary = std::env::current_exe().unwrap();
             self.with(scheduler, live, &cfg, &|_| false, |h| {
-                install_job(h, &args, &binary, &[])
+                install_job(h, &args, &binary, &[], None)
             })
+        }
+
+        /// Install on launchd with a prompter that reads `answers` in
+        /// `/work/here`, having detected `detected`: the result, what was
+        /// written to the prompter, and how many logins ran. A login
+        /// stores credentials unless `answers` contains `fail login`.
+        fn install_asking(
+            &mut self,
+            args: InstallArgs,
+            answers: &str,
+            detected: &[Harness],
+        ) -> (Result<()>, String, usize) {
+            let cfg = self.cfg.path().to_path_buf();
+            let binary = std::env::current_exe().unwrap();
+            let mut input = answers.as_bytes();
+            let mut output = Vec::new();
+            let mut logins = 0;
+            let result = {
+                let mut log_in = |credentials: &Path| {
+                    logins += 1;
+                    if answers.contains("fail login") {
+                        bail!("code is invalid, already used, or expired");
+                    }
+                    store_login(credentials.parent().unwrap(), "http://127.0.0.1:1");
+                    Ok(())
+                };
+                let mut prompter = Prompter {
+                    input: &mut input,
+                    output: &mut output,
+                    cwd: Path::new("/work/here"),
+                    detected,
+                    log_in: &mut log_in,
+                };
+                self.with(Scheduler::Launchd, true, &cfg, &|_| false, |h| {
+                    install_job(h, &args, &binary, &[], Some(&mut prompter))
+                })
+            };
+            (result, String::from_utf8(output).unwrap(), logins)
+        }
+
+        fn config_text(&self) -> Option<String> {
+            std::fs::read_to_string(self.cfg.path().join(CONFIG_FILE_NAME)).ok()
         }
 
         fn uninstall(&mut self, scheduler: Scheduler, live: bool, config_dir: &Path) -> Result<()> {
@@ -1054,7 +1313,7 @@ mod tests {
             ..Default::default()
         };
         a.with(Scheduler::Launchd, true, &cfg, &flaky, |h| {
-            install_job(h, &force, &binary, &[])
+            install_job(h, &force, &binary, &[], None)
         })
         .unwrap();
         assert_eq!(
@@ -1118,7 +1377,7 @@ mod tests {
             };
             let err = a
                 .with(scheduler, true, other.path(), &|_| false, |h| {
-                    install_job(h, &force, &binary, &[])
+                    install_job(h, &force, &binary, &[], None)
                 })
                 .unwrap_err();
             assert!(
@@ -1241,6 +1500,259 @@ mod tests {
         };
         write_status(cfg.path(), &status).unwrap();
         assert_eq!(read_status(cfg.path()).unwrap(), Some(status));
+    }
+
+    const DETECTED: [Harness; 2] = [Harness::Claude, Harness::Codex];
+
+    fn sync_block(a: &Account) -> SyncConfig {
+        SyncConfig::parse(&a.config_text().unwrap(), "config.toml")
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_interactive_install_with_every_default_takes_the_current_directory() {
+        let mut a = Account::new();
+        let (result, transcript, logins) =
+            a.install_asking(InstallArgs::default(), "\n\n\n\n\n", &DETECTED);
+        result.unwrap();
+        assert_eq!(
+            transcript,
+            "Set up path sync. Press Enter to accept the default in brackets.\n\
+             Directories to upload sessions from, comma-separated, or `all` [/work/here]: \
+             Detected harnesses: claude, codex\n\
+             Harnesses to upload from, comma-separated [claude, codex]: \
+             How often to run a pass [15m]: \
+             Not logged in; each pass fails until you log in. Log in now? [Y/n] \n\
+             Interval:  15m\n\
+             Scope:     /work/here; harnesses: claude, codex\n\
+             Scheduler: launchd agent\n\
+             Install? [Y/n] "
+        );
+        assert_eq!(logins, 1);
+        assert_eq!(
+            a.config_text().unwrap(),
+            "[sync]\ninclude = [\"/work/here\"]\nharnesses = [\"claude\", \"codex\"]\ninterval = \"15m\"\n"
+        );
+        assert!(a.files_exist(Scheduler::Launchd));
+        assert_eq!(a.programs(), ["launchctl bootstrap gui/501"]);
+    }
+
+    #[test]
+    fn an_interactive_install_takes_several_directories_and_home_relative_ones() {
+        let mut a = Account::new();
+        let (result, transcript, logins) = a.install_asking(
+            InstallArgs::default(),
+            "/a, ~/b ,\ncodex\n\nn\ny\n",
+            &DETECTED,
+        );
+        result.unwrap();
+        assert_eq!(logins, 0);
+        let sync = sync_block(&a);
+        assert_eq!(sync.include.as_deref().unwrap(), ["/a", "~/b"]);
+        assert_eq!(sync.harnesses.as_deref().unwrap(), ["codex"]);
+        let home = a.home.path().display();
+        assert!(
+            transcript.contains(&format!("Scope:     /a, {home}/b; harnesses: codex\n")),
+            "{transcript}"
+        );
+    }
+
+    #[test]
+    fn an_interactive_install_takes_all_for_every_session() {
+        let mut a = Account::new();
+        let (result, transcript, _) =
+            a.install_asking(InstallArgs::default(), "all\n\n1h\nn\n\n", &DETECTED);
+        result.unwrap();
+        let sync = sync_block(&a);
+        assert_eq!(sync.include.as_deref(), Some(&[][..]));
+        assert_eq!(sync.interval(), "1h");
+        assert!(
+            transcript.contains("Scope:     every session; harnesses: claude, codex\n"),
+            "{transcript}"
+        );
+    }
+
+    #[test]
+    fn an_interactive_install_asks_again_after_a_bad_answer() {
+        let mut a = Account::new();
+        store_login(a.cfg.path(), "http://127.0.0.1:1");
+        let answers = "work\n,\n/w\nvim\nclaude, vim\npi\nsoon\n0m\n90s\nmaybe\ny\n";
+        let (result, transcript, logins) =
+            a.install_asking(InstallArgs::default(), answers, &DETECTED);
+        result.unwrap();
+        assert_eq!(logins, 0);
+        assert!(!transcript.contains("Log in now?"), "{transcript}");
+        for error in [
+            "`include` directories must be absolute or start with `~/`: \"work\"\n",
+            "name a directory, or `all` for every session\n",
+            "unknown harness \"vim\"; expected one of claude, gemini, codex, opencode, cursor, pi, copilot\n",
+            "invalid interval \"soon\"; expected a duration such as 90s, 15m or 1h\n",
+            "invalid interval \"0m\"; expected a duration such as 90s, 15m or 1h\n",
+            "answer y or n\n",
+        ] {
+            assert!(transcript.contains(error), "{error:?} not in {transcript}");
+        }
+        assert_eq!(transcript.matches("Directories to upload").count(), 3);
+        assert_eq!(transcript.matches("Harnesses to upload").count(), 3);
+        assert_eq!(transcript.matches("How often").count(), 3);
+        assert_eq!(transcript.matches("Install?").count(), 2);
+        let sync = sync_block(&a);
+        assert_eq!(sync.include.as_deref().unwrap(), ["/w"]);
+        assert_eq!(sync.harnesses.as_deref().unwrap(), ["pi"]);
+        assert_eq!(sync.interval(), "90s");
+    }
+
+    #[test]
+    fn an_interactive_install_offers_the_configured_sync_block() {
+        let mut a = Account::new();
+        let text =
+            "[sync]\ninclude = ['~/work', '/srv']\nharnesses = ['gemini']\ninterval = '1h'\n";
+        std::fs::write(a.cfg.path().join(CONFIG_FILE_NAME), text).unwrap();
+        let (result, transcript, _) =
+            a.install_asking(InstallArgs::default(), "\n\n\nn\n\n", &DETECTED);
+        result.unwrap();
+        for prompt in [
+            "Directories to upload sessions from, comma-separated, or `all` [~/work, /srv]: ",
+            "Harnesses to upload from, comma-separated [gemini]: ",
+            "How often to run a pass [1h]: ",
+        ] {
+            assert!(
+                transcript.contains(prompt),
+                "{prompt:?} not in {transcript}"
+            );
+        }
+        let sync = sync_block(&a);
+        assert_eq!(sync.include.as_deref().unwrap(), ["~/work", "/srv"]);
+        assert_eq!(sync.harnesses.as_deref().unwrap(), ["gemini"]);
+        assert_eq!(sync.interval(), "1h");
+
+        let mut b = Account::new();
+        std::fs::write(
+            b.cfg.path().join(CONFIG_FILE_NAME),
+            "[sync]\ninclude = []\n",
+        )
+        .unwrap();
+        let (result, transcript, _) = b.install_asking(InstallArgs::default(), "\n", &[]);
+        assert_eq!(result.unwrap_err().to_string(), "no answer: input ended");
+        assert!(transcript.contains("or `all` [all]: "), "{transcript}");
+        assert!(
+            transcript.ends_with(
+                "Detected harnesses: none\nHarnesses to upload from, comma-separated \
+                 [claude, gemini, codex, opencode, cursor, pi, copilot]: "
+            ),
+            "{transcript}"
+        );
+        assert_eq!(b.config_text().unwrap(), "[sync]\ninclude = []\n");
+    }
+
+    #[test]
+    fn declining_the_summary_writes_nothing() {
+        let mut a = Account::new();
+        let (result, transcript, logins) =
+            a.install_asking(InstallArgs::default(), "\n\n\nn\nn\n", &DETECTED);
+        result.unwrap();
+        assert_eq!(logins, 0);
+        assert!(
+            transcript.ends_with("Install? [Y/n] Nothing installed.\n"),
+            "{transcript}"
+        );
+        assert_eq!(a.config_text(), None);
+        assert!(
+            !Scheduler::Launchd
+                .files(a.home.path())
+                .iter()
+                .any(|f| f.exists())
+        );
+        assert!(!a.cfg.path().join(CREDENTIALS_FILE_NAME).exists());
+        assert!(a.ran.is_empty(), "{:?}", a.ran);
+    }
+
+    #[test]
+    fn a_failed_login_is_reported_and_the_install_goes_on() {
+        let mut a = Account::new();
+        let (result, transcript, logins) = a.install_asking(
+            InstallArgs::default(),
+            "\n\n\ny\n\n# fail login\n",
+            &DETECTED,
+        );
+        result.unwrap();
+        assert_eq!(logins, 1);
+        assert!(
+            transcript.contains(
+                "Log in now? [Y/n] Login failed: code is invalid, already used, or expired\n"
+            ),
+            "{transcript}"
+        );
+        assert!(a.files_exist(Scheduler::Launchd));
+        assert!(!a.cfg.path().join(CREDENTIALS_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn an_installed_job_is_refused_before_anything_is_asked() {
+        let mut a = Account::new();
+        a.install(Scheduler::Launchd, true, all()).unwrap();
+        let (result, transcript, _) = a.install_asking(InstallArgs::default(), "", &DETECTED);
+        assert!(result.unwrap_err().to_string().contains("pass --force"));
+        assert_eq!(transcript, "");
+        let force = InstallArgs {
+            force: true,
+            no_load: true,
+            ..Default::default()
+        };
+        a.ran.clear();
+        let (result, _, _) = a.install_asking(force, "/w\n\n\nn\n\n", &DETECTED);
+        result.unwrap();
+        assert_eq!(sync_block(&a).include.unwrap(), ["/w"]);
+        assert_eq!(
+            a.programs(),
+            ["launchctl bootout gui/501/net.toolpath.path-sync"]
+        );
+    }
+
+    #[test]
+    fn a_scope_flag_installs_without_asking() {
+        let project_under = InstallArgs {
+            project_under: vec!["/work".into()],
+            ..Default::default()
+        };
+        let harness = InstallArgs {
+            harness: vec![Harness::Codex],
+            ..Default::default()
+        };
+        let interval = InstallArgs {
+            interval: Some("5m".into()),
+            ..Default::default()
+        };
+        for (args, installs) in [
+            (all(), true),
+            (project_under, true),
+            (harness, false),
+            (interval, false),
+        ] {
+            let mut a = Account::new();
+            let (result, transcript, _) = a.install_asking(args, "", &DETECTED);
+            assert_eq!(transcript, "");
+            if installs {
+                result.unwrap();
+                assert!(a.files_exist(Scheduler::Launchd));
+            } else {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("--project-under"), "{err}");
+                assert_eq!(a.config_text(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_prompter_or_a_scope_install_still_asks_for_a_flag() {
+        let mut a = Account::new();
+        let err = a
+            .install(Scheduler::Launchd, true, InstallArgs::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("--project-under"), "{err}");
+        assert_eq!(a.config_text(), None);
+        assert!(a.ran.is_empty());
     }
 
     #[test]

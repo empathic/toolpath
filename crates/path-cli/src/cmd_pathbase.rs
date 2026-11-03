@@ -128,14 +128,24 @@ pub(crate) fn host_of(url: &str) -> &str {
 }
 
 pub(crate) fn prompt_line(prompt: &str) -> Result<String> {
-    use std::io::{BufRead, Write};
-    let mut stdout = std::io::stdout();
-    stdout.write_all(prompt.as_bytes())?;
-    stdout.flush()?;
-    let stdin = std::io::stdin();
+    let answer = read_answer(&mut std::io::stdin().lock(), &mut std::io::stdout(), prompt)?;
+    Ok(answer.unwrap_or_default())
+}
+
+/// Write `prompt` to `output` and read one trimmed line from `input`;
+/// `None` at end of input.
+pub(crate) fn read_answer(
+    input: &mut dyn std::io::BufRead,
+    output: &mut dyn std::io::Write,
+    prompt: &str,
+) -> Result<Option<String>> {
+    output.write_all(prompt.as_bytes())?;
+    output.flush()?;
     let mut line = String::new();
-    stdin.lock().read_line(&mut line)?;
-    Ok(line.trim().to_string())
+    if input.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line.trim().to_string()))
 }
 
 // ── HTTP layer ──────────────────────────────────────────────────────────

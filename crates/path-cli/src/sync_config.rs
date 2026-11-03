@@ -108,7 +108,7 @@ fn expand_home(dir: &str, home: Option<&Path>) -> Result<PathBuf> {
     Ok(crate::share_config::expand_tilde(dir, home))
 }
 
-fn validate_include(include: &[String]) -> Result<()> {
+pub(crate) fn validate_include(include: &[String]) -> Result<()> {
     for dir in include {
         if dir.trim().is_empty() {
             bail!("an `include` directory is empty; use `include = []` for every session");
@@ -120,7 +120,7 @@ fn validate_include(include: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn parse_harnesses(names: &[String]) -> Result<Vec<ArtifactType>> {
+pub(crate) fn parse_harnesses(names: &[String]) -> Result<Vec<ArtifactType>> {
     names
         .iter()
         .map(|name| {

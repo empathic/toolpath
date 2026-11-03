@@ -257,8 +257,9 @@ and writes no record, so a later append never trusts it as a cursor.
 A timer around `path share --all`. One pass = one bulk upload over the
 configured scope, then a status line. `path sync install` writes the
 `[sync]` config and a launchd agent or systemd user timer that runs
-`path sync` by absolute path; `uninstall` removes the timer and keeps the
-records. Config, scope resolution, the upload lock and the service plumbing
+`path sync` by absolute path; at a terminal with no scope flags it asks
+for the directories, harnesses and interval, offers to log in and
+confirms first. `uninstall` removes the timer and keeps the records. Config, scope resolution, the upload lock and the service plumbing
 are lifted from the closed toolpath #268 (`sync_config.rs`,
 `sync/sources.rs`, `sync/lock.rs`, `sync/state.rs`, `sync_service.rs`);
 its activity clock, journal, segmenter and PUT classification are not.

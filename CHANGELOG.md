@@ -35,8 +35,18 @@ All notable changes to the Toolpath workspace are documented here.
   and keeps the config and upload records; `path sync status` shows
   the job's config dir, binary and interval, the scope and the last
   pass. `uninstall` and `install --force` refuse a job installed for
-  another config dir. Systemd user timers run while logged out only
-  with `loginctl enable-linger`. `path config edit` validates `[sync]`.
+  another config dir. Run at a terminal with none of `--project-under`,
+  `--all`, `--harness` or `--interval`, `path sync install` asks
+  instead: the directories (comma-separated, `~/` allowed, or `all`;
+  default the configured `include`, else the current directory), the
+  harnesses (default the configured list, else every one detected on
+  this machine), and the interval (default the configured one, else
+  15m), re-asking on an invalid answer; it offers `path auth login`
+  when no login is stored, then prints the interval, scope and
+  scheduler and installs only on a yes. Without a terminal, or with any
+  of those flags, it behaves as before. Systemd user timers run while
+  logged out only with `loginctl enable-linger`. `path config edit`
+  validates `[sync]`.
 - **`toolpath-cli`** (0.34.0): lockstep bump of the deprecated shim.
 
 ## path-cli 0.33.0 — unreleased

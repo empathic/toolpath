@@ -50,7 +50,7 @@ pub fn run(op: AuthOp) -> Result<()> {
     }
 }
 
-fn login(path: &Path, url: Option<String>, code_arg: Option<String>) -> Result<()> {
+pub(crate) fn login(path: &Path, url: Option<String>, code_arg: Option<String>) -> Result<()> {
     let base_url = resolve_url(url);
     let auth_url = format!("{base_url}/auth/cli");
 
