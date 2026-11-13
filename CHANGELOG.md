@@ -43,12 +43,16 @@ All notable changes to the Toolpath workspace are documented here.
 - **`pathbase-client`** (0.4.0): regenerate from the Pathbase branch
   that carries `path.parent` and the routes around it: the error codes
   `invalid_parent`, `parent_not_frozen`, `parent_unavailable` and
-  `inherited_step_redefined` (and the `409` on `create_graph`), the
-  step-ids route with `truncated_at`, graph meta, freeze, the graph and
-  repo dependents routes, a path's children, branch, line, composed and
-  structure views. `ApiErrorCode` gains variants, hence the minor bump.
-  `build.rs` fails the build when the spec no longer lists a field it
-  makes optional for older servers.
+  `inherited_step_redefined` (and the `409` on `create_graph` and
+  `create_anon_graph`), the step-ids route with `truncated_at`, the
+  graph summary (`GET …/graphs/{id}/summary`: the graph row with its
+  readable paths, each with `step_count` and `parent`), freeze, the
+  graph and repo dependents routes (a `DependentsResponse` capped by
+  `?limit=`), a path's children, branch, line, composed and structure
+  views. `ApiErrorCode` gains variants and `GraphSummaryResponse` a
+  required `head_paths`, hence the minor bump. `build.rs` fails the
+  build when the spec no longer lists a field it makes optional for
+  older servers.
 - **`toolpath-cli`** (0.33.0): lockstep bump of the deprecated shim.
 
 ## toolpath 0.8.0 — 2026-10-07

@@ -205,7 +205,8 @@
         "tags": [
           "Anon"
         ],
-        "summary": "Upload a graph anonymously as the `anon` user. No authentication\nrequired; the resulting graph is always `Unlisted` and reachable\nonly via the returned share URL. The graph and its paths are\ncreated `frozen`.",
+        "summary": "Upload a graph anonymously, without authentication.",
+        "description": "The graph is stored under the `anon` user. It is always `Unlisted` and\nreachable only through the share URL in the response. The graph and its\npaths are created `frozen`.\n\nA path may carry `path.parent`, under the rules for naming a parent\ndescribed under Graphs, with one difference: the parent's graph and path\nmust each be `Public` or `Unlisted`.",
         "operationId": "create_anon_graph",
         "requestBody": {
           "description": "Toolpath Graph document. The body's `visibility` field is ignored; anon uploads are always `Unlisted`.",
@@ -230,7 +231,17 @@
             }
           },
           "400": {
-            "description": "Document failed to parse as a toolpath Graph, or two of its paths have the same ID.",
+            "description": "`bad_request`: the document does not parse as a toolpath `Graph`, or two of its paths have the same ID. `invalid_document`: a path repeats a step ID, or a step cites a parent that does not come earlier in its path. `invalid_parent`: a `path.parent` is malformed, names a graph, path or step on this server that is missing or `Private`, or names a graph deleted during the upload. `inherited_step_redefined`: a path stores a step ID that is already stored in its parent chain.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`parent_not_frozen`: a parent path is not frozen yet.",
             "content": {
               "application/json": {
                 "schema": {
@@ -707,7 +718,8 @@
         "tags": [
           "Repos"
         ],
-        "summary": "The paths in other repositories whose `parent` is a path of a graph in\nthis one: deleting the repository leaves their `parent` unresolved.\nLists only the paths the caller can read.",
+        "summary": "List the paths in other repositories whose parent is a step in this repository.",
+        "description": "The response lists them oldest first, capped by `?limit=`, under the\nlisting rule described under Graphs, which also defines `parent`.\nDeleting this repository does not delete them: each keeps its `parent`\nunchanged, and the parent becomes unresolved. Paths in this repository\nare deleted with it and are not listed.",
         "operationId": "get_repo_dependents",
         "parameters": [
           {
@@ -727,18 +739,25 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Optional. Server-bounded; out-of-range values are clamped silently.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Paths in other repositories whose `parent` is a path of this repository and that the caller can read, oldest first: each child's graph and path ids, the owner and repo holding it, and the parent step as written.",
+            "description": "`items` holds, for each listed path, its graph ID and path ID, the owner and repository holding it, and the Toolpath ID of the parent step it names. `truncated` is true when more paths exist past `?limit=`.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/DependentPath"
-                  }
+                  "$ref": "#/components/schemas/DependentsResponse"
                 }
               }
             }
@@ -802,7 +821,7 @@
           {
             "name": "heads",
             "in": "query",
-            "description": "Only graphs with a path no child the caller can read continues\n(`head_paths` > 0) or with no paths, applied before `limit`; at most\nten times the maximum `limit` graphs are examined, so a page can\ncome back short.",
+            "description": "Only graphs with a path no child readable by the caller continues\n(`head_paths` > 0) or with no paths, applied before `limit`; at most\nten times the maximum `limit` graphs are examined, so a page can\ncome back short.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -811,7 +830,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Page of graphs in the repository, capped by `?limit=`. Each entry carries the graph row plus `path_count`, `head_paths` (its paths that no child path the caller can read continues from the head) and the `url` clients should link to. Owners see all graphs; other viewers see only public graphs.",
+            "description": "Page of graphs in the repository, capped by `?limit=`. Each entry carries the graph row plus `path_count`, `head_paths` (its paths that no child path readable by the caller continues from the head) and the `url` clients should link to. Owners see all graphs; other viewers see only public graphs.",
             "content": {
               "application/json": {
                 "schema": {
@@ -846,7 +865,7 @@
           "Graphs"
         ],
         "summary": "Create a graph from a multi-path toolpath document.",
-        "description": "Each entry in the document's `paths` list either carries the path's\nfull content or only its ID. Paths with content are stored; ID-only\n`$ref` entries are ignored, neither stored nor linked. A stored path\nthat carries `path.parent` descends from the step that `parent` names:\non this server, a step of a frozen path the caller can read; elsewhere,\nkept as written and not followed.\n\nThe graph and its paths are created `mutable`: the owner can append\nsteps to them and stream further paths into the graph.\n\nCaller must own `{owner}/{repo}`. The `document` field must parse\nas a toolpath v1 `Graph`.",
+        "description": "Each entry in the document's `paths` list either carries the path's\nfull content or only its ID. Paths with content are stored; ID-only\n`$ref` entries are ignored, neither stored nor linked.\n\nA path may carry `path.parent`, under the rules for naming a parent in\nthe section introduction.\n\nThe graph and its paths are created `mutable`: the owner can append\nsteps to them and stream further paths into the graph.\n\nCaller must own `{owner}/{repo}`. The `document` field must parse\nas a toolpath v1 `Graph`.",
         "operationId": "create_graph",
         "parameters": [
           {
@@ -891,7 +910,7 @@
             }
           },
           "400": {
-            "description": "Document failed to parse as a toolpath Graph, or two of its paths have the same ID; `invalid_document`: a path repeats a step id, or a step cites a parent that does not come earlier in its path; `invalid_parent`: a `path.parent` is malformed, names a graph on this server with no such readable graph, path or step, or names a graph deleted before the upload attached to it; `inherited_step_redefined`: an owned step reuses an id stored along the parent chain.",
+            "description": "`bad_request`: the document does not parse as a toolpath `Graph`, or two of its paths have the same ID. `invalid_document`: a path repeats a step ID, or a step cites a parent that does not come earlier in its path. `invalid_parent`: a `path.parent` is malformed, names a graph, path or step on this server that is missing or unreadable, or names a graph deleted during the upload. `inherited_step_redefined`: a path stores a step ID that is already stored in its parent chain.",
             "content": {
               "application/json": {
                 "schema": {
@@ -911,7 +930,7 @@
             }
           },
           "409": {
-            "description": "`parent_not_frozen`: the parent path is still mutable.",
+            "description": "`parent_not_frozen`: a parent path is not frozen yet.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1030,7 +1049,7 @@
         ],
         "responses": {
           "204": {
-            "description": "Graph deleted with its paths."
+            "description": "The graph and its paths are deleted. A path in another graph whose `parent` names a step in this graph keeps that `parent` unchanged, and the parent becomes unresolved."
           },
           "401": {
             "description": "Not authorized.",
@@ -1065,7 +1084,8 @@
         "tags": [
           "Graphs"
         ],
-        "summary": "The paths, in any graph, whose `parent` is a path of this graph:\ndeleting the graph leaves their `parent` unresolved. Lists only the\npaths the caller can read. Same read rule as `GET /graphs/{id}`.",
+        "summary": "List the paths whose parent is a step in this graph.",
+        "description": "The response lists them oldest first, capped by `?limit=`, under the\nlisting rule in the section introduction. Deleting this graph does not\ndelete them: each keeps its `parent` unchanged, and the parent becomes\nunresolved.",
         "operationId": "get_graph_dependents",
         "parameters": [
           {
@@ -1092,18 +1112,25 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Optional. Server-bounded; out-of-range values are clamped silently.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Paths whose `parent` is a path of this graph and that the caller can read, oldest first: each child's graph and path ids, the owner and repo holding it, and the parent step as written.",
+            "description": "`items` holds, for each listed path, its graph ID and path ID, the owner and repository holding it, and the Toolpath ID of the parent step it names. `truncated` is true when more paths exist past `?limit=`.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/DependentPath"
-                  }
+                  "$ref": "#/components/schemas/DependentsResponse"
                 }
               }
             }
@@ -1271,76 +1298,13 @@
         ]
       }
     },
-    "/api/v1/u/{owner}/repos/{repo}/graphs/{id}/meta": {
-      "get": {
-        "tags": [
-          "Graphs"
-        ],
-        "summary": "The graph's lean state: mutability, per-path heads and owned step\ncounts, and the first path's `parent`. No step payloads and no\ntranscript reconstruction. Same read rule as `GET /graphs/{id}`.",
-        "operationId": "get_graph_meta",
-        "parameters": [
-          {
-            "name": "owner",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Mutability, paths (Toolpath id, server id, head, owned step count), and `parent` when the first path has one.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GraphMetaResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Owner, repository, or graph not found — or graph is `Private` and the caller cannot read it.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {}
-        ]
-      }
-    },
     "/api/v1/u/{owner}/repos/{repo}/graphs/{id}/paths": {
       "get": {
         "tags": [
           "Graphs"
         ],
-        "summary": "List the paths that belong to a graph, in graph-defined order.\nIf the parent graph is readable to the caller (`Public`/`Unlisted`,\nor `Private` for viewers who reach the repo through the access\nclosure), all of its constituent paths are returned; the parent's\nUUID is the share token. A `Private` graph 404s for everyone else —\nsame as the per-graph GET.",
+        "summary": "List the paths of a graph that the caller can read, in graph order.",
+        "description": "Each entry holds the path's fields, its `step_count` (the path's own\nsteps), its `parent` when it has one, and its `url`. An unreadable graph\nis 404, and unreadable paths are left out.\n\n`?limit=` caps the number of paths considered before unreadable ones are\nleft out, so a response can hold fewer entries than the limit.",
         "operationId": "list_graph_paths",
         "parameters": [
           {
@@ -1381,7 +1345,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Page of constituent paths in graph-defined order. Each entry carries the path row, `step_count`, and the `url` clients should link to.",
+            "description": "The paths of the graph the caller can read, in graph order, capped by `?limit=`. Each entry holds the path's fields, `step_count`, `parent` when the path has one, and the `url` clients should link to.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1409,8 +1373,8 @@
         "tags": [
           "Graphs"
         ],
-        "summary": "Open a path in a mutable graph from the first chunk of a toolpath JSONL\nstream (`.path.jsonl`). Line 1 must be a `PathOpen`; once the path\nexists, the remaining lines are applied as by\n`POST .../paths/{path_id}/steps`. The `PathOpen` may carry a `parent`\n(`{uri, path, step}`), taken as `path.parent` is by `POST /graphs`.\nRequires write permission on the repo.",
-        "description": "Safe to retry: when the graph already has a path with the `PathOpen`'s\ntoolpath path ID and the same `PathOpen`, the lines are applied to that\npath and the response is `200` with its `path_id`; its `parent` is not\nlooked up again. A request refused after the path was created leaves it\nin the graph with nothing applied, and the retry resolves to it.",
+        "summary": "Open a path in a mutable graph from the first lines of a toolpath JSONL stream.",
+        "description": "The body is the first chunk of a toolpath JSONL stream (`.path.jsonl`).\nLine 1 must be a `PathOpen`. Once the path exists, the lines after it are\napplied to it with the same rules as `POST …/paths/{path_id}/steps`,\nwhich describes each line type. Requires write permission on the\nrepository.\n\nThe `PathOpen` may carry a `parent` (`{uri, path, step}`), under the\nrules for naming a parent in the section introduction.\n\nThe request is safe to retry. When the graph already has a path with the\n`PathOpen`'s path ID and the same `PathOpen`, the lines are applied to\nthat path and the response is `200` with its `path_id`; its `parent` is\nnot resolved again. A request refused after the path was created leaves\nthe path in the graph with nothing applied, and the retry resolves to it.",
         "operationId": "open_graph_path",
         "parameters": [
           {
@@ -1472,7 +1436,7 @@
             }
           },
           "400": {
-            "description": "`bad_request`: line 1 is not a `PathOpen`, a line is malformed (the message names its 1-based number), or a step `Signature` names a step that is neither stored nor earlier in the body. `invalid_document`: a step id is empty, the body carries one step ID twice with different payloads, a `Step` line re-sends a stored step with different `parents`, or a step cites a parent that is neither stored in the path nor earlier in the body. `invalid_parent`: `PathOpen.parent` is malformed, or names a graph on this server with no such readable graph, path or step. `inherited_step_redefined`: a step reuses an id stored along the parent chain. A malformed line or a refused parent is refused before anything is written; a refused `Signature` or `Step` leaves the path created with no lines applied.",
+            "description": "`bad_request`: line 1 is not a `PathOpen`, a line is malformed (the message names its 1-based line number), or a step `Signature` names a step that is neither stored nor earlier in the body. `invalid_document`: a step ID is empty, the body carries one step ID twice with different payloads, a `Step` line re-sends a stored step with different `parents`, or a step cites a parent that is neither stored in the path nor earlier in the body. `invalid_parent`: `PathOpen.parent` is malformed, names a graph, path or step on this server that is missing or unreadable, or names a graph deleted during the request. `inherited_step_redefined`: a step ID is already stored in the parent chain. A malformed line, an empty step ID, a refused parent and `inherited_step_redefined` are refused before anything is written. The other refusals of a `Signature` or `Step` line leave the new path in the graph with no lines applied.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1502,7 +1466,7 @@
             }
           },
           "409": {
-            "description": "`write_to_frozen`: the graph is frozen; its content can no longer change. `conflict`: the graph already has a path with this toolpath path ID and a different `PathOpen`. `parent_not_frozen`: the parent path is still mutable.",
+            "description": "`write_to_frozen`: the graph is frozen, so its content can no longer change. `conflict`: the graph already has a path with this path ID and a different `PathOpen`. `parent_not_frozen`: the parent path is not frozen yet.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1632,7 +1596,7 @@
         ],
         "responses": {
           "204": {
-            "description": ""
+            "description": "The path and its steps are deleted, and the path is removed from the graph."
           },
           "401": {
             "description": "",
@@ -1655,7 +1619,7 @@
             }
           },
           "409": {
-            "description": "`write_to_frozen`: the target is frozen.",
+            "description": "`write_to_frozen`: the graph or the path is frozen.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1767,7 +1731,8 @@
         "tags": [
           "Graphs"
         ],
-        "summary": "The branch merged at `step_id`, as a Toolpath `Path`: the step's\nparents after the first, walked back along first parents to the step\non the merge's own line they forked from, that step included, with the\nbranch's tip as `head`. A delegated subagent's conversation is one such\nbranch, opening with the tool-use step that spawned it. Conditional via\n`If-None-Match`.",
+        "summary": "Read one branch merged into a path, as a Toolpath `Path`.",
+        "description": "`step_id` names a merge step, one with more than one entry in its\n`parents`. The entry at index `parent` is the last step of the branch to\nreturn.\n\nThe branch is that step and its chain of first parents. The chain is\nfollowed back until it reaches a step on the merge step's own chain of\nfirst parents, which is where the branch forked. If it never reaches\none, it is followed to a step with no parents. The step where it stops\nis included.\n\nThe steps are returned oldest first. In the header, `head` is the\nbranch's last step, and `parent` is removed.\n\nA subagent's conversation recorded inside its parent's path is such a\nbranch. It forks at the tool-use step that started the subagent and is\nmerged in at the step that takes its result. A step that merges several\nsubagents has one branch for each parent after the first.",
         "operationId": "get_graph_path_branch",
         "parameters": [
           {
@@ -1807,16 +1772,28 @@
           {
             "name": "step_id",
             "in": "path",
-            "description": "Toolpath id of a step with more than one parent.",
+            "description": "Toolpath ID of a step with more than one parent.",
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "parent",
+            "in": "query",
+            "description": "Index in the merge step's `parents` of the branch to return, from 1\nto 32767. Defaults to 1. Index 0 is the main line, not a branch.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "maximum": 32767,
+              "minimum": 1
             }
           }
         ],
         "responses": {
           "200": {
-            "description": "Toolpath `Path` JSON: `{path, meta?, steps}` holding the branch only.",
+            "description": "Toolpath `Path` JSON (`{path, meta?, steps}`) holding only the branch's steps.",
             "headers": {
               "ETag": {
                 "schema": {
@@ -1833,7 +1810,7 @@
             "description": "If-None-Match matched the current ETag."
           },
           "404": {
-            "description": "Not found, or `step_id` has fewer than two parents.",
+            "description": "Owner, repository, graph or path not found, or the caller cannot read the graph or the path. Also returned when `step_id` is not a step of this path, when it has no parent at index `parent`, or when `parent` is outside 1 to 32767.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1925,7 +1902,8 @@
         "tags": [
           "Graphs"
         ],
-        "summary": "The paths, in any graph, whose `parent` is a step of this path, oldest\nfirst. One whose step is this path's head (`at_head`) continues it; the\nothers fork it. Lists only the paths the caller can read. Same read\nrule as `GET /graphs/{id}/paths/{path_id}`.",
+        "summary": "List the paths whose parent is a step of this path.",
+        "description": "The response lists the paths, in any graph, whose `parent` names a step\nof this path, oldest first and capped by `?limit=`, under the listing\nrule in the section introduction. `at_head` is true for a child that\ncontinues this path, and false for one that forks it.",
         "operationId": "get_graph_path_children",
         "parameters": [
           {
@@ -1961,11 +1939,21 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Optional. Server-bounded; out-of-range values are clamped silently.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Each child's graph and path ids, the owner and repo holding it, the parent step as written, and whether that step is this path's head.",
+            "description": "For each listed path, oldest first: its graph ID and path ID, the owner and repository holding it, the Toolpath ID of the parent step it names, and `at_head`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1978,7 +1966,7 @@
             }
           },
           "404": {
-            "description": "",
+            "description": "Owner, repository, graph or path not found, or the caller cannot read the graph or the path.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2001,7 +1989,8 @@
         "tags": [
           "Graphs"
         ],
-        "summary": "The path as a self-contained Toolpath `Path` (`document`): the history\ninherited through its `parent` (the parent path's main line through the\nparent step, recursively, in transcript order), then its own steps,\nwith explicit parent ids restored and `parent` removed. A path without\na parent is returned as stored. A parent on another host, or one that\nwas deleted, is not followed: the inherited history stops there and\n`parent` names it as written. Every graph in the chain is checked for\nthe caller at read time; a parent the caller cannot read is\n`403 parent_unavailable` — a partial transcript is never served as\ncomplete. `forks` lists the paths the caller can read that fork off a\nstep of the transcript. Conditional via `If-None-Match`.",
+        "summary": "Read a path with the history it inherits through its parent, as one Toolpath `Path`, and the paths that fork off it.",
+        "description": "`document` holds the inherited history, oldest first, followed by the\npath's own steps. A path inherits the parent step and that step's chain\nof first parents. When the parent path has a parent of its own, the\nhistory it inherits comes first, and so on up the parent chain.\n\nA root step that descends from a parent step is given that step as its\nparent. `parent` is removed from the header. A path without a parent is\nreturned as stored.\n\nThe inherited history stops at the first unresolved parent, and the\ndocument's `parent` is that parent, unchanged. A path whose own parent\nis unresolved inherits nothing.\n\nEvery parent path the history is read from, and its graph, must be\nreadable by the caller. Otherwise the response is\n`403 parent_unavailable`, and no partial history is returned.\n\n`forks` lists the paths that fork off a step of `document` and appear in\na listing for the caller.",
         "operationId": "get_graph_path_composed",
         "parameters": [
           {
@@ -2041,7 +2030,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The composed Toolpath `Path` and the forks off it.",
+            "description": "`document`, the Toolpath `Path` holding the inherited steps followed by the path's own steps, and `forks`, the paths that fork off it.",
             "headers": {
               "ETag": {
                 "schema": {
@@ -2062,7 +2051,7 @@
             "description": "If-None-Match matched the current ETag."
           },
           "403": {
-            "description": "`parent_unavailable`: a graph in the parent chain is not readable by the caller.",
+            "description": "`parent_unavailable`: the caller cannot read a parent path that the history is read from, or its graph.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2072,7 +2061,7 @@
             }
           },
           "404": {
-            "description": "",
+            "description": "Owner, repository, graph or path not found, or the caller cannot read the graph or the path.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2095,7 +2084,8 @@
         "tags": [
           "Graphs"
         ],
-        "summary": "The path's main line as a Toolpath `Path`: the first-parent chain from\nits head to a root. Branches merged into the main line are left out;\n`…/structure` names them and `…/branches/{step_id}` returns one.\nConditional via `If-None-Match`.",
+        "summary": "Read a path's main line, without merged branches, as a Toolpath `Path`.",
+        "description": "The response holds the main line, oldest first, with the path's stored\nheader. Merged branches are left out: `GET …/structure` lists the steps\nthat merge them, and `GET …/branches/{step_id}` returns each branch.\nInherited history is left out too; `GET …/composed` returns it. When the\npath has no head, or its head names no stored step, `steps` is empty.",
         "operationId": "get_graph_path_line",
         "parameters": [
           {
@@ -2135,7 +2125,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Toolpath `Path` JSON: `{path, meta?, steps}` holding the main line only.",
+            "description": "Toolpath `Path` JSON (`{path, meta?, steps}`) holding only the main line's steps.",
             "headers": {
               "ETag": {
                 "schema": {
@@ -2152,7 +2142,7 @@
             "description": "If-None-Match matched the current ETag."
           },
           "404": {
-            "description": "",
+            "description": "Owner, repository, graph or path not found, or the caller cannot read the graph or the path.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2341,8 +2331,8 @@
         "tags": [
           "Graphs"
         ],
-        "summary": "Continue a constituent path with more toolpath JSONL lines. Requires\nwrite permission on the repo. The lines are applied in order, in one\ntransaction:",
-        "description": "- `Step` is stored. One already stored is skipped when its payload is\n  identical and otherwise replaces the stored payload, keeping that\n  step's position, `parents` and signatures. Parent edges resolve\n  against steps already stored, so send parents first.\n- `Head` sets the path's head to the step ID it carries, stored as sent\n  like `path.head` of a `POST /graphs` document; the newest `Head` wins.\n  The head is empty until one arrives.\n- `PathMeta` overwrites the patched `meta` fields; `ActorDef` sets\n  `meta.actors[actor]`.\n- `Signature` is appended to the path's or the stored step's\n  `meta.signatures` unless an identical one is present.\n- `PathClose` changes nothing; unknown variants are skipped.\n\nRe-sending a request after a lost response is a no-op.",
+        "summary": "Append toolpath JSONL lines to a path in a mutable graph.",
+        "description": "Requires write permission on the repository. The lines are applied in\norder, and a request that is refused applies none of them.\n\nA `Step` line stores a step. A step's `parents` must already be stored in\nthe path or come earlier in the body. When a step with the same ID is\nalready stored, an identical payload is skipped and a different payload\nreplaces the stored one; the step keeps its position, its `parents` and\nits signatures.\n\nA `Head` line sets the path's head to the step ID it carries. The ID is\nstored as sent, even when it names no stored step, and the newest `Head`\nline wins. The path has no head until a `Head` line arrives.\n\nA `PathMeta` line overwrites the `meta` fields it carries. An `ActorDef`\nline sets `meta.actors[actor]`.\n\nA `Signature` line is appended to the `meta.signatures` of the path or\nof a stored step, unless an identical signature is already there.\n\nA `PathClose` line changes nothing, and lines with an unknown variant are\nskipped.\n\nRe-sending a request after a lost response is a no-op.",
         "operationId": "append_graph_path_steps",
         "parameters": [
           {
@@ -2393,7 +2383,7 @@
         },
         "responses": {
           "200": {
-            "description": "",
+            "description": "The lines were applied. `inserted` is the number of `Step` lines newly stored, and `head` is the path's head, or null while no `Head` line has been stored.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2403,7 +2393,7 @@
             }
           },
           "400": {
-            "description": "`bad_request`: a line is malformed (the message names its 1-based number), is a `PathOpen`, or is a step `Signature` naming a step that is neither stored nor earlier in the body. `invalid_document`: a step id is empty, the body carries one step ID twice with different payloads, a `Step` line re-sends a stored step with different `parents`, or a step cites a parent that is neither stored in the path nor earlier in the body. `inherited_step_redefined`: a step reuses an id stored along the path's parent chain. Nothing is written.",
+            "description": "`bad_request`: a line is malformed (the message names its 1-based line number), is a `PathOpen`, or is a step `Signature` naming a step that is neither stored nor earlier in the body. `invalid_document`: a step ID is empty, the body carries one step ID twice with different payloads, a `Step` line re-sends a stored step with different `parents`, or a step cites a parent that is neither stored in the path nor earlier in the body. `inherited_step_redefined`: a step ID is already stored in the parent chain. Nothing is written.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2455,7 +2445,8 @@
         "tags": [
           "Graphs"
         ],
-        "summary": "Where the path's step DAG forks, merges and dead-ends, each step with\nits actor.",
+        "summary": "List the fork, merge and dead-end steps of a path, each with its actor.",
+        "description": "`forks` are the steps with more than one child, `merges` the steps with\nmore than one parent, and `dead_ends` the steps with no child other than\nthe path's head. Each step is given by its Toolpath ID and its actor, as\n`kind:name`. Only the path's own steps are considered.\n`GET …/branches/{step_id}` returns the branches merged at a merge step.",
         "operationId": "get_graph_path_structure",
         "parameters": [
           {
@@ -2495,7 +2486,7 @@
         ],
         "responses": {
           "200": {
-            "description": "",
+            "description": "The path's fork steps (`forks`), merge steps (`merges`) and dead ends (`dead_ends`), each step with its Toolpath ID and actor.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2505,7 +2496,72 @@
             }
           },
           "404": {
-            "description": "",
+            "description": "Owner, repository, graph or path not found, or the caller cannot read the graph or the path.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ]
+      }
+    },
+    "/api/v1/u/{owner}/repos/{repo}/graphs/{id}/summary": {
+      "get": {
+        "tags": [
+          "Graphs"
+        ],
+        "summary": "Read a graph and the paths the caller can read, without their steps.",
+        "description": "The response holds the graph's fields, its `path_count`, `head_paths`\nand `url`, and `paths`: every readable path of the graph, in graph\norder, each with its fields, `step_count`, `parent` (when it has one)\nand `url`. `paths` is not capped. `step_count` counts the path's own\nsteps. `path_count` counts every path of the graph, including those\nleft out of `paths`.",
+        "operationId": "get_graph_summary",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The graph's fields, `path_count`, `head_paths`, `url`, and every path of the graph the caller can read, without step content.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphSummaryWithPathsResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Owner, repository, or graph not found — or graph is `Private` and the caller cannot read it.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2795,8 +2851,8 @@
           "not_found",
           "unauthorized",
           "bad_request",
-          "conflict",
           "invalid_document",
+          "conflict",
           "write_to_frozen",
           "invalid_parent",
           "parent_not_frozen",
@@ -3008,7 +3064,7 @@
       },
       "ChildRef": {
         "type": "object",
-        "description": "A path whose `parent` names a step of the path being read. `graph_id`\nand `path_id` are the child's Pathbase UUIDs; `owner` and `repo` name\nthe repository holding it; `step` is the parent step as written;\n`at_head` is whether that step is the read path's head, which makes the\nchild a continuation rather than a fork.",
+        "description": "A path whose `parent` names a step of the path being read. `graph_id`\nand `path_id` are the child's Pathbase UUIDs; `owner` and `repo` name\nthe repository holding it; `step` is the Toolpath ID of the parent step,\nas the child's `path.parent` names it; `at_head` is whether that step is\nthe read path's head, which makes the child a continuation rather than a\nfork.",
         "required": [
           "graph_id",
           "path_id",
@@ -3077,7 +3133,7 @@
             "items": {
               "$ref": "#/components/schemas/ForkRef"
             },
-            "description": "Paths the caller can read that diverge from a step of `document`, in\ntranscript order: children of any path on the chain, except the read\npath's own continuations and the chain's own paths."
+            "description": "Paths listed for the caller that diverge from a step of `document`, in\ntranscript order: children of any path on the chain, except the read\npath's own continuations and the chain's own paths."
           },
           "segments": {
             "type": "array",
@@ -3142,7 +3198,7 @@
       },
       "DependentPath": {
         "type": "object",
-        "description": "A path whose parent is in a graph or repo about to be deleted:\n`graph_id` and `path_id` are the child's Pathbase UUIDs, `owner` and\n`repo` name the repository holding it, and `step` is the parent step as\nwritten.",
+        "description": "A path whose `parent` names a step in the graph or repository being\nread: `graph_id` and `path_id` are the child's Pathbase UUIDs, `owner`\nand `repo` name the repository holding it, and `step` is the Toolpath ID\nof the parent step, as the child's `path.parent` names it.",
         "required": [
           "graph_id",
           "path_id",
@@ -3167,6 +3223,26 @@
           },
           "step": {
             "type": "string"
+          }
+        }
+      },
+      "DependentsResponse": {
+        "type": "object",
+        "description": "`GET …/graphs/{id}/dependents` and `GET …/repos/{repo}/dependents`: the\npaths whose `parent` would no longer resolve on this server if the graph\nor repository were deleted, capped by `?limit=`.",
+        "required": [
+          "items",
+          "truncated"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DependentPath"
+            }
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "More dependents exist past `?limit=`."
           }
         }
       },
@@ -3323,77 +3399,6 @@
         ],
         "description": "Wraps a `Graph` with its path count, reconstructed multi-path\ndocument, and the URL. Used by endpoints that promise the full\ndocument on the wire."
       },
-      "GraphMetaResponse": {
-        "type": "object",
-        "description": "The lean state view of a graph: `GET …/graphs/{id}/meta`. Never carries\nstep payloads.",
-        "required": [
-          "id",
-          "url",
-          "mutability",
-          "updated_at",
-          "paths"
-        ],
-        "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "mutability": {
-            "$ref": "#/components/schemas/Mutability"
-          },
-          "parent": {
-            "nullable": true,
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/ParentMeta"
-              }
-            ],
-            "description": "Present when this graph's first path has a `parent`."
-          },
-          "paths": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GraphPathMeta"
-            }
-          },
-          "updated_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "url": {
-            "type": "string",
-            "description": "Canonical URL; also the `uri` a child path's `parent` uses to name\nthis graph."
-          }
-        }
-      },
-      "GraphPathMeta": {
-        "type": "object",
-        "description": "One constituent path in a graph's meta view. `step_count` counts owned\nrows only; inherited history is never counted.",
-        "required": [
-          "id",
-          "server_id",
-          "step_count"
-        ],
-        "properties": {
-          "head": {
-            "type": "string",
-            "nullable": true
-          },
-          "id": {
-            "type": "string",
-            "description": "Toolpath path id."
-          },
-          "server_id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "Pathbase UUID."
-          },
-          "step_count": {
-            "type": "integer",
-            "format": "int64"
-          }
-        }
-      },
       "GraphResponse": {
         "allOf": [
           {
@@ -3429,7 +3434,7 @@
               "head_paths": {
                 "type": "integer",
                 "format": "int32",
-                "description": "Paths of this graph that no child path the caller can read\ncontinues from its head."
+                "description": "Paths of this graph that no child path readable by the caller\ncontinues from its head."
               },
               "path_count": {
                 "type": "integer",
@@ -3443,6 +3448,44 @@
           }
         ],
         "description": "Wraps a `Graph` with its path count plus the URL. Used by listing\nendpoints."
+      },
+      "GraphSummaryWithPathsResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Graph"
+          },
+          {
+            "type": "object",
+            "required": [
+              "path_count",
+              "head_paths",
+              "url",
+              "paths"
+            ],
+            "properties": {
+              "head_paths": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Paths of this graph that no child path readable by the caller\ncontinues from its head."
+              },
+              "path_count": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Number of constituent paths in this graph, including any the caller\ncannot read."
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TracePathSummaryResponse"
+                }
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "`GraphSummaryResponse` plus the graph's paths that the caller can read,\nin graph order. Carries no step payloads."
       },
       "Mutability": {
         "type": "string",
@@ -3478,7 +3521,7 @@
       },
       "ParentMeta": {
         "type": "object",
-        "description": "A path's parent as stored and as resolved on this host. `graph_id`,\n`server_path_id` and `server_step_id` are Pathbase UUIDs, null together\nwhen the parent is not a graph on this host or has been deleted; `path`\nand `step` are the Toolpath ids as written. `at_head` is whether `step`\nis the resolved parent path's head, which makes this path a\ncontinuation rather than a fork; null when unresolved.",
+        "description": "A path's parent as stored and as resolved on this server. `uri`, `path`\nand `step` are unchanged from the path's `path.parent`. `graph_id`,\n`server_path_id` and `server_step_id` are Pathbase UUIDs, null together\nwhen the parent is not a graph on this server or has been deleted.\n`at_head` is whether `step` is the resolved parent path's head, which\nmakes this path a continuation rather than a fork; null when the parent\nis unresolved.",
         "required": [
           "uri",
           "path",
@@ -3517,7 +3560,7 @@
       },
       "PathParent": {
         "type": "object",
-        "description": "`path.parent`: the step in another path that this path's root steps\ndescend from. `uri` names the document holding the parent path, with no\nfragment; `path` and `step` are Toolpath ids inside it. A path whose\n`step` is the parent path's head continues it; one rooted at any other\nstep forks it. Nothing is declared beyond the step.",
+        "description": "`path.parent`: the step in another path that this path's root steps, the\nsteps with no `parents`, descend from. `uri` names the document holding\nthe parent path, with no fragment; `path` and `step` are Toolpath IDs\ninside it. A path whose `step` is the parent path's head continues it;\none rooted at any other step forks it. No other fields are accepted.",
         "required": [
           "uri",
           "path",
@@ -3673,7 +3716,7 @@
       },
       "Segment": {
         "type": "object",
-        "description": "One graph's stretch of a composed transcript: the path on the chain it\ncame from, the repo holding it (`owner`, `repo`), the graph's display\nname (its `name`, else its `title`), its mutability, and the Toolpath id\nof its first step in the transcript with the number of steps it\ncontributed. `at_head` is whether its first step's parent is the head of\nthe previous path on the chain, which makes it a continuation rather\nthan a fork; null on the first segment, which follows no path.",
+        "description": "One graph's stretch of a composed transcript: the path on the chain it\ncame from, the repo holding it (`owner`, `repo`), the graph's display\nname (its `name`, else its `title`), its mutability, and the Toolpath ID\nof its first step in the transcript with the number of steps it\ncontributed. `at_head` is whether its first step's parent is the head of\nthe previous path on the chain, which makes it a continuation rather\nthan a fork; null on the first segment, which follows no path.",
         "required": [
           "graph_id",
           "path_id",
@@ -3796,7 +3839,7 @@
           },
           "id": {
             "type": "string",
-            "description": "Toolpath step id."
+            "description": "Toolpath step ID."
           }
         }
       },
@@ -4013,10 +4056,19 @@
               "url"
             ],
             "properties": {
+              "parent": {
+                "nullable": true,
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/ParentMeta"
+                  }
+                ],
+                "description": "The path's `parent`, unchanged from its `path.parent`, with the\nPathbase IDs it resolved to on this server. Absent when the path has\nnone."
+              },
               "step_count": {
                 "type": "integer",
                 "format": "int32",
-                "description": "Number of steps in this path."
+                "description": "Number of steps stored in this path itself; history inherited\nthrough `parent` is not counted."
               },
               "url": {
                 "type": "string"
@@ -4024,7 +4076,7 @@
             }
           }
         ],
-        "description": "Wraps a `TracePath` with its step count plus the URL. Used by\nlisting endpoints and any single-row reads that surface the count."
+        "description": "Wraps a `TracePath` with its step count, its `parent` and the URL.\nUsed by the endpoints that list a graph's paths."
       },
       "UpdateGraphPathBody": {
         "type": "object",
@@ -4217,7 +4269,7 @@
     },
     {
       "name": "Graphs",
-      "description": "Graphs — named, ordered collections of paths — and their constituent paths. Each path is an agent conversation."
+      "description": "Graphs and their paths. A graph is a named, ordered collection of paths, and each path is an agent conversation.\n\nA path can descend from a step in another path. Its `parent` field names that step with three fields. `uri` is the URL of the graph that holds the other path. `path` and `step` are the Toolpath IDs of that path and step. The path's root steps, which have no `parents`, descend from the parent step.\n\nA path whose parent step is the parent path's head continues that path. A path whose parent is any other step forks it.\n\nA parent is unresolved when its `uri` names a document on another server, or when its graph has been deleted. Reads on this server do not follow an unresolved parent.\n\nA path's parent chain is its parent path, that path's own parent path, and so on. The chain ends at a path with no parent or with an unresolved parent. The steps stored in a path are its own steps; the history it inherits through its parent is not stored in it.\n\nA step's first parent is the first entry in its `parents`. A path's main line is the chain of first parents from its head back to a step with no parents. Each further entry in a step's `parents` is the last step of a branch that is merged in at that step.\n\nA `Public` or `Unlisted` graph or path is readable by anyone. The ID of an `Unlisted` one serves as its share token. A `Private` graph or path is readable only by a caller who holds a permission on its repository, as its owner, an organization member or a grant holder. A path is readable when both it and its graph are readable.\n\nThe children and dependents listings, and the `forks` of a composed read, include a path only when it and its graph are both `Public`, or when the caller holds a permission on the repository that holds it. Other paths are left out without any sign that they exist.\n\nAn upload names a parent with `path.parent`, or with `parent` on a streamed `PathOpen`. The parent takes exactly the fields `uri`, `path` and `step`, and `uri` must be an absolute URI without a fragment. A graph on this server must be named by its `url`, spelled exactly as the server returns it. That graph must hold the named path, and that path the named step. The parent graph and path must both be frozen and readable by the caller. A parent whose `uri` names a document on another server is stored unchanged and is not followed. A path may not store a step whose ID is already stored in a path of its parent chain."
     },
     {
       "name": "Anon",
