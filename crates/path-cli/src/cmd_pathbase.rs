@@ -1377,15 +1377,15 @@ pub(crate) fn path_step_ids(
 
 /// The server's URL for the graph holding the path at the API URL
 /// `path_url`: its page, and the `uri` a child path's `parent` names it
-/// by. Read from `GET …/graphs/{id}/meta`, since only the server knows
-/// its public URL.
+/// by. Read from `GET …/graphs/{id}/summary`, since only the server
+/// knows its public URL.
 pub(crate) fn graph_url(
     base_url: &str,
     token: &str,
     path_url: &str,
 ) -> std::result::Result<String, AppendError> {
     #[derive(Deserialize)]
-    struct Meta {
+    struct Summary {
         url: String,
     }
     let graph = path_url
@@ -1394,9 +1394,11 @@ pub(crate) fn graph_url(
         .ok_or_else(|| AppendError::Other(format!("{path_url} is not a Pathbase path URL")))?;
     let client =
         BatchClient::new(base_url, token).map_err(|e| AppendError::Other(e.to_string()))?;
-    with_retries(|| block_on(client.get::<Meta>(&format!("{graph}/meta"))))
-        .map(|meta| meta.url)
-        .map_err(|f| AppendError::from_failure(base_url, "the graph meta route (GET …/meta)", f))
+    with_retries(|| block_on(client.get::<Summary>(&format!("{graph}/summary"))))
+        .map(|summary| summary.url)
+        .map_err(|f| {
+            AppendError::from_failure(base_url, "the graph summary route (GET …/summary)", f)
+        })
 }
 
 /// An error answer's body: the API's `ApiErrorResponse`, or the part of

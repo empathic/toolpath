@@ -142,8 +142,8 @@ Input: a session (harness + id), its destination, the record if any.
    whose single path carries
    `path.parent = { uri, path: <toolpath path id>, step }` on its
    `PathOpen`, where `uri` is the frozen graph's `url` as
-   `GET …/graphs/{id}/meta` reports it (only the server knows its public
-   URL), and `step` is the first new step's `parents[0]` when that id
+   `GET …/graphs/{id}/summary` reports it (only the server knows its
+   public URL), and `step` is the first new step's `parents[0]` when that id
    is in the frozen path's `O` (the server takes only a step the parent
    path owns), else `record.head`. Each step keeps only the parents
    earlier among the new steps. Create it as a new graph in the same
@@ -168,7 +168,7 @@ that way, and a step left with no parent descends from `parent.step`.
 **Unsupported server.** A `2xx` whose body is not JSON (a release
 Pathbase answers a route it lacks with its web app's page), or a `404`
 or `405` with no error code, on any sync request (append, step ids,
-graph meta) means the server does not support incremental sharing: the
+graph summary) means the server does not support incremental sharing: the
 session fails with a message naming the route, and nothing is
 recreated. An error code this client does not know is the API
 answering: the session fails with the server's code and message, and a
@@ -289,7 +289,8 @@ owns; else `400 invalid_parent` or `409 parent_not_frozen`) and stored
 unresolved when on another host (#469); `400 invalid_document` for a
 step citing a parent neither stored in the path nor earlier in the batch;
 `400 inherited_step_redefined` for an owned id stored along the parent
-chain; `GET …/graphs/{id}/meta` reporting the graph's `url`.
+chain; `GET …/graphs/{id}/summary` reporting the graph's `url` (#469,
+which replaced `GET …/graphs/{id}/meta`).
 
 ## Acceptance test
 

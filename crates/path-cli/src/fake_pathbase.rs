@@ -372,17 +372,22 @@ fn route(state: &mut State, port: u16, req: &Request) -> Response {
                 (204, String::new())
             })
         }
-        ("GET", ["api", "v1", "u", owner, "repos", repo, "graphs", g, "meta"]) => {
-            with_graph(state, owner, repo, g, |state, gi| {
-                let graph = &state.graphs[gi];
-                let body = serde_json::json!({
-                    "id": graph.id,
-                    "url": page_url(port, &graph.owner, &graph.repo, graph.id),
-                    "mutability": if graph.frozen { "frozen" } else { "mutable" },
-                });
-                (200, body.to_string())
-            })
-        }
+        (
+            "GET",
+            [
+                "api",
+                "v1",
+                "u",
+                owner,
+                "repos",
+                repo,
+                "graphs",
+                g,
+                "summary",
+            ],
+        ) => with_graph(state, owner, repo, g, |state, gi| {
+            (200, graph_summary(port, &state.graphs[gi]).to_string())
+        }),
         ("POST", ["api", "v1", "u", owner, "repos", repo, "graphs", g, "paths"]) => {
             with_graph(state, owner, repo, g, |state, gi| {
                 open_path(state, port, gi, &req.body)
@@ -517,6 +522,36 @@ fn walk<'a>(
 /// The graph page URL, which a child path's `parent.uri` names.
 fn page_url(port: u16, owner: &str, repo: &str, graph: Uuid) -> String {
     format!("http://127.0.0.1:{port}/u/{owner}/{repo}/graphs/{graph}")
+}
+
+/// `GET …/graphs/{id}/summary`: the graph row, its `path_count` and
+/// `url`, and its paths without their steps.
+fn graph_summary(port: u16, graph: &FakeGraph) -> serde_json::Value {
+    let mutability = if graph.frozen { "frozen" } else { "mutable" };
+    let mut body: serde_json::Value =
+        serde_json::from_str(&crate::cmd_pathbase::tests::graph_document_json()).unwrap();
+    body.as_object_mut().unwrap().remove("document");
+    body["id"] = serde_json::json!(graph.id);
+    body["mutability"] = serde_json::json!(mutability);
+    body["url"] = serde_json::json!(page_url(port, &graph.owner, &graph.repo, graph.id));
+    body["path_count"] = serde_json::json!(graph.paths.len());
+    body["paths"] = graph
+        .paths
+        .iter()
+        .map(|path| {
+            let mut summary = serde_json::json!({
+                "id": path.server_id,
+                "toolpath_id": path.id,
+                "mutability": mutability,
+                "step_count": path.steps.len(),
+            });
+            if let Some(parent) = &path.parent {
+                summary["parent"] = serde_json::json!(parent);
+            }
+            summary
+        })
+        .collect();
+    body
 }
 
 /// Where a parent `uri` on this host points: `Some(owner, repo, graph)`,
@@ -1013,7 +1048,7 @@ mod tests {
     }
 
     /// A graph is found only under the owner and repo it is in, and its
-    /// meta reports the URL it has there.
+    /// summary reports the URL it has there.
     #[test]
     fn a_graph_is_addressed_through_its_own_owner_and_repo() {
         let fake = FakePathbase::start();

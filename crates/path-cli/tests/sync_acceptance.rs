@@ -138,9 +138,9 @@ impl Server {
     /// The URL the server gives the graph holding `path_url`: what a
     /// child path's `parent.uri` names it by.
     fn graph_page_url(&self, path_url: &str) -> String {
-        let meta: Value = self
+        let summary: Value = self
             .http
-            .get(format!("{}/meta", graph_url(path_url)))
+            .get(format!("{}/summary", graph_url(path_url)))
             .bearer_auth(&self.token)
             .send()
             .unwrap()
@@ -148,7 +148,7 @@ impl Server {
             .unwrap()
             .json()
             .unwrap();
-        meta["url"].as_str().unwrap().to_string()
+        summary["url"].as_str().unwrap().to_string()
     }
 
     /// The stored document of the graph holding `path_url`.
