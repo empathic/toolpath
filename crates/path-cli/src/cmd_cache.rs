@@ -243,7 +243,10 @@ mod tests {
         };
         progress.tick();
         progress.tick();
-        assert_eq!(progress.line(), "claude   2/3");
+        assert_eq!(
+            progress.line(),
+            format!("{} 2/3", ArtifactType::Claude.padded_name())
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ crates/
   toolpath-github/              # derive from GitHub pull requests (REST API)
   toolpath-claude/              # derive from Claude conversation logs
   toolpath-gemini/              # derive from Gemini CLI conversation logs
+  toolpath-antigravity/         # derive from + project to Google Antigravity CLI conversations (preview)
   toolpath-codex/               # derive from Codex CLI rollout files
   toolpath-copilot/             # derive from + project to GitHub Copilot CLI session logs (preview)
   toolpath-opencode/            # derive from opencode SQLite databases
@@ -49,6 +50,7 @@ path-cli (binary: path)
  ├── toolpath-github  → toolpath
  ├── toolpath-claude  → toolpath, toolpath-convo
  ├── toolpath-gemini  → toolpath, toolpath-convo
+ ├── toolpath-antigravity → toolpath, toolpath-convo  (preview)
  ├── toolpath-codex   → toolpath, toolpath-convo
  ├── toolpath-copilot → toolpath, toolpath-convo  (preview)
  ├── toolpath-opencode → toolpath, toolpath-convo
@@ -196,13 +198,13 @@ Build the site after changes: `cd site && pnpm run build` (should produce 12 pag
 
 ## Things to know
 
-Format references for the agent on-disk formats live at `docs/agents/formats/` — Claude Code gets twelve focused docs at `docs/agents/formats/claude-code/`; single-file references cover codex, gemini, opencode, cursor, and copilot-cli. **Keep them in sync with their derive crates.** Details below are limited to what you need before opening those docs or the code.
+Format references for the agent on-disk formats live at `docs/agents/formats/` — Claude Code gets twelve focused docs at `docs/agents/formats/claude-code/`; single-file references cover antigravity, codex, gemini, opencode, cursor, pi, and copilot-cli. **Keep them in sync with their derive crates.** Details below are limited to what you need before opening those docs or the code.
 
 ### Core types
 
 - `PathOrRef::Path` is `Box<Path>` to avoid a large enum variant size difference.
 - Shared derivation: `toolpath-convo` provides the provider-agnostic `ConversationView → Path` mapping (`toolpath_convo::derive_path`). New conversation providers build on it rather than re-implementing the mapping.
-- Provider extras: `Turn.extra` and `WatcherEvent::Progress.data` use provider-namespaced keys (e.g. `extra["claude"]`, `extra["gemini"]`) so trait-only consumers can reach provider metadata without importing provider types.
+- Typed IR: `Turn` carries a closed set of typed fields (`thinking`, `thinking_signature`, `model`, `provider`, `token_usage`, `delegations`, `file_mutations`, …) — there is no untyped `Turn.extra` passthrough map. Provider details without a typed IR field are dropped and documented under "Known loss" in the format reference. `WatcherEvent::Progress.data` remains provider-namespaced for live watchers.
 - Path kinds: `PathMeta.kind` is an optional URI naming a hosted kind spec; URIs are immutable and semver-versioned. The only one defined is `https://toolpath.net/kinds/agent-coding-session/v1.1.0` (`toolpath::v1::PATH_KIND_AGENT_CODING_SESSION`); every conversation → `Path` derivation sets it. Spec sources: `site/kinds/<name>/<version>/{index.md,schema.json}` (schema.json symlinks into `crates/path-cli/kinds/`, which `p validate` bundles). RFC section: "Document Kind".
 
 ### Token accounting (kind v1.1.0)
@@ -213,7 +215,7 @@ Format references for the agent on-disk formats live at `docs/agents/formats/` �
 
 ### Providers
 
-- Data locations: claude `~/.claude/projects/` (JSONL); gemini `~/.gemini/tmp/<project>/chats/` (project slot is a friendly name or a path SHA-256; sub-agents in sibling UUID dirs); codex `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (date-bucketed, not project-keyed); copilot `~/.copilot/session-state/<id>/events.jsonl` (`COPILOT_HOME` overrides; global, not project-keyed); opencode `~/.local/share/opencode/opencode.db` (read-only SQLite); cursor `state.vscdb` global SQLite under the Cursor app-support dir; pi `~/.pi/agent/sessions/` (tree in a single file, preserved as a DAG).
+- Data locations: claude `~/.claude/projects/` (JSONL); gemini `~/.gemini/tmp/<project>/chats/` (project slot is a friendly name or a path SHA-256; sub-agents in sibling UUID dirs); antigravity `~/.gemini/antigravity-cli/conversations/<uuid>.db` (SQLite + protobuf blobs, flat, WAL mode; sub-agents in child DBs folded into `DelegatedWork.turns`); codex `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (date-bucketed, not project-keyed); copilot `~/.copilot/session-state/<id>/events.jsonl` (`COPILOT_HOME` overrides; global, not project-keyed); opencode `~/.local/share/opencode/opencode.db` (read-only SQLite); cursor `state.vscdb` global SQLite under the Cursor app-support dir; pi `~/.pi/agent/sessions/` (tree in a single file, preserved as a DAG).
 - `toolpath-claude` follows session chains by default — Claude Code rotates JSONL files on continuation while the chain keeps its oldest segment's id. `read_conversation` merges segments, `list_conversations` returns chain heads, `session_chain` resolves a chain oldest-first; `read_segment`/`list_segments` for single-file access; `ChainIndex` makes it incremental.
 - `toolpath-gemini` folds sibling sub-agent files into `DelegatedWork` with populated `turns`; `toolpath-claude` sub-agent turns live in separate session files and stay empty.
 - `toolpath-copilot` is a **preview** provider over a reverse-engineered `events.jsonl` schema; the reader is deliberately tolerant of shape variations and preserves unknown events. It is wired both directions: forward (`p import/list/show copilot`, `share`) and reverse via `CopilotProjector` (`p export copilot`, `resume` — writes `session-state/<id>/` plus a `session-store.db` row, only ever INSERTing a fresh id). The real `copilot --resume` loader is strict; its writer contract is documented in `docs/agents/formats/copilot-cli/writing-compatible.md` — follow it exactly.

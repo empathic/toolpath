@@ -18,6 +18,7 @@
 pub enum ArtifactType {
     Claude,
     Gemini,
+    Antigravity,
     Codex,
     Opencode,
     Cursor,
@@ -28,9 +29,10 @@ pub enum ArtifactType {
 
 impl ArtifactType {
     /// Every artifact type, in presentation order.
-    pub(crate) const ALL: [ArtifactType; 8] = [
+    pub(crate) const ALL: [ArtifactType; 9] = [
         ArtifactType::Claude,
         ArtifactType::Gemini,
+        ArtifactType::Antigravity,
         ArtifactType::Codex,
         ArtifactType::Opencode,
         ArtifactType::Cursor,
@@ -43,6 +45,7 @@ impl ArtifactType {
         match self {
             ArtifactType::Claude => "claude",
             ArtifactType::Gemini => "gemini",
+            ArtifactType::Antigravity => "antigravity",
             ArtifactType::Codex => "codex",
             ArtifactType::Opencode => "opencode",
             ArtifactType::Cursor => "cursor",
@@ -53,9 +56,9 @@ impl ArtifactType {
     }
 
     /// Width of the provider-name column in picker rows: the length of
-    /// the longest `name()` ("opencode"). A test asserts they stay in
+    /// the longest `name()` ("antigravity"). A test asserts they stay in
     /// sync.
-    pub(crate) const NAME_COLUMN_WIDTH: usize = 8;
+    pub(crate) const NAME_COLUMN_WIDTH: usize = 11;
 
     /// `name()` left-justified to [`Self::NAME_COLUMN_WIDTH`], so the
     /// text after it starts at the same column on every picker row.
@@ -149,6 +152,25 @@ pub(crate) fn claude_chain_stamp(
     (modified, size)
 }
 
+/// (mtime, size) of an Antigravity `.db` file combined with its `-wal`
+/// sidecar when present (writes from a running `agy` sit in the WAL until
+/// checkpoint).
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn antigravity_db_stamp(
+    db_path: &std::path::Path,
+) -> (Option<chrono::DateTime<chrono::Utc>>, Option<u64>) {
+    let (mut modified, mut size) = stat_stamp(db_path);
+    let wal = toolpath_antigravity::paths::wal_path_for(db_path);
+    let (wal_m, wal_s) = stat_stamp(&wal);
+    if let Some(m) = wal_m {
+        modified = Some(modified.map_or(m, |cur| cur.max(m)));
+    }
+    if let Some(s) = wal_s {
+        size = Some(size.unwrap_or(0) + s);
+    }
+    (modified, size)
+}
+
 #[cfg(test)]
 mod type_tests {
     use super::ArtifactType;
@@ -179,6 +201,7 @@ mod type_tests {
         assert!(ArtifactType::Gemini.path_keyed());
         assert!(ArtifactType::Pi.path_keyed());
         assert!(!ArtifactType::Codex.path_keyed());
+        assert!(!ArtifactType::Antigravity.path_keyed());
         assert!(!ArtifactType::Opencode.path_keyed());
         assert!(!ArtifactType::Cursor.path_keyed());
         assert!(ArtifactType::Git.path_keyed());

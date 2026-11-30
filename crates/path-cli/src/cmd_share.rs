@@ -10,8 +10,9 @@ use std::path::PathBuf;
 
 use crate::artifact::ArtifactType;
 use crate::harness::{
-    Harness, HarnessBundle, is_not_found_claude, is_not_found_codex, is_not_found_copilot,
-    is_not_found_cursor, is_not_found_gemini, is_not_found_opencode, is_not_found_pi,
+    Harness, HarnessBundle, is_not_found_antigravity, is_not_found_claude, is_not_found_codex,
+    is_not_found_copilot, is_not_found_cursor, is_not_found_gemini, is_not_found_opencode,
+    is_not_found_pi,
 };
 use crate::remote::RepoSpec;
 
@@ -105,6 +106,11 @@ pub(crate) fn gather_artifacts(
         && let Some(mgr) = &bundle.gemini
     {
         collect_gemini(mgr, &canonical_cwd, canonical_project.as_deref(), &mut rows);
+    }
+    if want(ArtifactType::Antigravity)
+        && let Some(mgr) = &bundle.antigravity
+    {
+        collect_antigravity(mgr, &canonical_cwd, canonical_project.as_deref(), &mut rows);
     }
     if want(ArtifactType::Pi)
         && let Some(mgr) = &bundle.pi
@@ -343,6 +349,51 @@ fn collect_codex(
                 .unwrap_or_else(|| "(no prompt)".to_string()),
             last_activity: m.last_activity,
             message_count: Some(m.line_count),
+            matches_cwd,
+        });
+    }
+}
+
+fn collect_antigravity(
+    mgr: &toolpath_antigravity::AntigravityConvo,
+    canonical_cwd: &std::path::Path,
+    project_filter: Option<&std::path::Path>,
+    out: &mut Vec<ArtifactRow>,
+) {
+    let metas = match mgr.list_sessions() {
+        Ok(m) if !m.is_empty() => m,
+        Ok(_) => return,
+        Err(e) if is_not_found_antigravity(&e) => return,
+        Err(e) => {
+            eprintln!("warning: antigravity aggregation failed: {e}");
+            return;
+        }
+    };
+    for m in metas {
+        let stored = m.working_dir.as_deref().map(std::path::PathBuf::from);
+        if let Some(filter) = project_filter {
+            match &stored {
+                Some(p) if paths_match(p, filter) => {}
+                _ => continue,
+            }
+        }
+        let matches_cwd = stored
+            .as_deref()
+            .map(|p| paths_match(p, canonical_cwd))
+            .unwrap_or(false);
+        let title = match (&m.title, &m.first_user_message) {
+            (Some(t), _) if !t.is_empty() => t.clone(),
+            (_, Some(u)) if !u.is_empty() => u.clone(),
+            _ => "(no prompt)".to_string(),
+        };
+        out.push(ArtifactRow {
+            artifact_type: ArtifactType::Antigravity,
+            path: None,
+            cwd: m.working_dir,
+            session_id: m.id,
+            title,
+            last_activity: m.last_activity,
+            message_count: Some(m.step_count),
             matches_cwd,
         });
     }
@@ -611,6 +662,10 @@ fn bail_no_sessions(
         &harness_status_gemini(bundle, home.as_deref()),
     ));
     summary.push_str(&format_status_line(
+        "antigravity",
+        &harness_status_antigravity(bundle, home.as_deref()),
+    ));
+    summary.push_str(&format_status_line(
         "codex",
         &harness_status_codex(bundle, home.as_deref()),
     ));
@@ -664,9 +719,9 @@ impl HarnessStatus {
 }
 
 /// Format a single status line, padding the harness name so that the path
-/// column lines up across all five rows. The longest name is "opencode" (8).
+/// column lines up across all rows. The longest name is "antigravity" (11).
 fn format_status_line(name: &str, status: &HarnessStatus) -> String {
-    format!("  {:<9} {}\n", format!("{name}:"), status.render())
+    format!("  {:<12} {}\n", format!("{name}:"), status.render())
 }
 
 fn harness_status_claude(bundle: &HarnessBundle, home: Option<&std::path::Path>) -> HarnessStatus {
@@ -687,6 +742,22 @@ fn harness_status_gemini(bundle: &HarnessBundle, home: Option<&std::path::Path>)
         return HarnessStatus::unresolved();
     };
     match mgr.resolver().tmp_dir() {
+        Ok(p) => HarnessStatus {
+            path: crate::config::home_relative(&p, home),
+            exists: p.exists(),
+        },
+        Err(_) => HarnessStatus::unresolved(),
+    }
+}
+
+fn harness_status_antigravity(
+    bundle: &HarnessBundle,
+    home: Option<&std::path::Path>,
+) -> HarnessStatus {
+    let Some(mgr) = &bundle.antigravity else {
+        return HarnessStatus::unresolved();
+    };
+    match mgr.resolver().conversations_dir() {
         Ok(p) => HarnessStatus {
             path: crate::config::home_relative(&p, home),
             exists: p.exists(),
@@ -1034,6 +1105,7 @@ fn derive_session(
         ArtifactType::Gemini => {
             crate::derive::derive_gemini_session(&config, project.expect("path_keyed"), session)
         }
+        ArtifactType::Antigravity => crate::derive::derive_antigravity_session(&config, session),
         ArtifactType::Copilot => crate::derive::derive_copilot_session(&config, session),
         ArtifactType::Pi => {
             crate::derive::derive_pi_session(&config, project.expect("path_keyed"), session, None)
@@ -1382,9 +1454,11 @@ mod tests {
         // the same offset.
         let claude_line = format_status_line("claude", &s);
         let opencode_line = format_status_line("opencode", &s);
+        let antigravity_line = format_status_line("antigravity", &s);
         let pi_line = format_status_line("pi", &s);
         let offset = |line: &str| line.find('~').unwrap();
         assert_eq!(offset(&claude_line), offset(&opencode_line));
+        assert_eq!(offset(&claude_line), offset(&antigravity_line));
         assert_eq!(offset(&claude_line), offset(&pi_line));
     }
 

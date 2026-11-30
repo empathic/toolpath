@@ -25,6 +25,24 @@ pub enum InceptTarget {
         #[arg(short, long, conflicts_with = "project")]
         output: Option<PathBuf>,
     },
+    /// Incept a Toolpath document into a Google Antigravity CLI (`agy`)
+    /// conversation database.
+    Antigravity {
+        /// Input toolpath document (JSON path, cache id, or `-` for
+        /// stdin). Reads stdin when omitted.
+        #[arg(short, long)]
+        input: Option<String>,
+
+        /// Target workspace directory. Defaults to the current
+        /// directory when neither --project nor --output is given.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Output the projected SQLite database to this file. Mutually
+        /// exclusive with --project.
+        #[arg(short, long, conflicts_with = "project")]
+        output: Option<PathBuf>,
+    },
     /// Incept a Toolpath document into a Cursor (IDE) composer in
     /// `state.vscdb`.
     Cursor {
@@ -62,6 +80,19 @@ pub fn run(target: InceptTarget) -> Result<()> {
                     ..Default::default()
                 },
             ))
+        }
+        InceptTarget::Antigravity {
+            input,
+            project,
+            output,
+        } => {
+            let input = resolve_input(input)?;
+            let (project, output) = default_project(project, output);
+            crate::cmd_export::run(crate::cmd_export::ExportTarget::Antigravity {
+                input,
+                project,
+                output,
+            })
         }
         InceptTarget::Cursor {
             input,

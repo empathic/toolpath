@@ -11,11 +11,13 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use std::path::{Path, PathBuf};
 
-use crate::artifact::{ArtifactRef, ArtifactType, claude_chain_stamp, stat_stamp};
+use crate::artifact::{
+    ArtifactRef, ArtifactType, antigravity_db_stamp, claude_chain_stamp, stat_stamp,
+};
 use crate::derive::{self, DerivedDoc};
 use crate::harness::{
-    HarnessBundle, is_not_found_claude, is_not_found_codex, is_not_found_cursor,
-    is_not_found_gemini, is_not_found_opencode, is_not_found_pi,
+    HarnessBundle, is_not_found_antigravity, is_not_found_claude, is_not_found_codex,
+    is_not_found_cursor, is_not_found_gemini, is_not_found_opencode, is_not_found_pi,
 };
 
 /// A source's stat-level fingerprint for one artifact: mtime (file
@@ -69,6 +71,9 @@ pub(crate) fn source_for<'a>(
     match t {
         ArtifactType::Claude => Some(Box::new(ClaudeSource(bundle.claude.as_ref()?))),
         ArtifactType::Gemini => Some(Box::new(GeminiSource(bundle.gemini.as_ref()?))),
+        ArtifactType::Antigravity => {
+            Some(Box::new(AntigravitySource(bundle.antigravity.as_ref()?)))
+        }
         ArtifactType::Codex => Some(Box::new(CodexSource(bundle.codex.as_ref()?))),
         ArtifactType::Opencode => Some(Box::new(OpencodeSource(bundle.opencode.as_ref()?))),
         ArtifactType::Cursor => Some(Box::new(CursorSource(bundle.cursor.as_ref()?))),
@@ -545,6 +550,60 @@ impl ArtifactSource for CopilotSource<'_> {
                     })
             })
         })
+    }
+}
+
+// ── antigravity ───────────────────────────────────────────────────
+
+struct AntigravitySource<'a>(&'a toolpath_antigravity::AntigravityConvo);
+
+impl ArtifactSource for AntigravitySource<'_> {
+    /// Scan `conversations/*.db`, skipping sub-agent child databases (folded
+    /// into their parent on derive). Fingerprints combine `.db` and `.db-wal`
+    /// so writes held in the WAL still trigger re-derivation.
+    fn enumerate(&self, _project_under: Option<&Path>) -> Vec<ArtifactRef> {
+        let mut out = Vec::new();
+        let files = match self.0.resolver().list_db_files() {
+            Ok(f) => f,
+            Err(e) if is_not_found_antigravity(&e) => return out,
+            Err(e) => {
+                eprintln!("warning: antigravity enumeration failed: {e}");
+                return out;
+            }
+        };
+        for file in files {
+            let Some(id) = toolpath_antigravity::paths::db_stem(&file).map(String::from) else {
+                continue;
+            };
+            if toolpath_antigravity::ConversationReader::is_subagent(&file).unwrap_or(false) {
+                continue;
+            }
+            let (modified, size) = antigravity_db_stamp(&file);
+            out.push(ArtifactRef {
+                artifact_type: ArtifactType::Antigravity,
+                id,
+                path: None,
+                modified,
+                size,
+            });
+        }
+        out
+    }
+
+    fn stamp(&self, _project: Option<&str>, id: &str) -> Option<Stamp> {
+        let file = self.0.resolver().find_db_file(id).ok()?;
+        Some(antigravity_db_stamp(&file))
+    }
+
+    fn derive(&self, artifact: &ArtifactRef) -> Result<DerivedDoc> {
+        derive::derive_antigravity_session_with(self.0, &artifact.id)
+    }
+
+    fn peek_dir(&self, id: &str) -> Option<String> {
+        let file = self.0.resolver().find_db_file(id).ok()?;
+        toolpath_antigravity::ConversationReader::peek_working_dir(&file)
+            .ok()
+            .flatten()
     }
 }
 

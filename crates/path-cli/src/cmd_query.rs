@@ -27,7 +27,7 @@ pub struct QueryArgs {
     filter: String,
 
     /// Select cached files by source prefix
-    /// (claude/gemini/codex/opencode/cursor/pi/git/github).
+    /// (claude/gemini/antigravity/codex/copilot/opencode/cursor/pi/git/github).
     #[arg(long)]
     source: Option<String>,
 

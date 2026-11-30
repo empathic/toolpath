@@ -14,6 +14,15 @@ culting.
 
 ## Contents
 
+- **[`antigravity.md`](antigravity.md)** — Google's Antigravity CLI
+  (`agy`), whose conversations live under
+  `~/.gemini/antigravity-cli/conversations/<uuid>.db`: one SQLite
+  database per conversation holding protobuf steps, a rebuildable
+  `conversation_summaries.db` listing, and sub-agents in child databases
+  folded into the parent's `DelegatedWork.turns`. Pinned to `agy`
+  1.5.18 / 1.5.19 and sample-grounded, with every claim tagged by how it
+  was verified; includes the token-accounting rules, the write contract
+  a projector must follow, and a field-survival table.
 - **[`claude-code/`](claude-code/README.md)** — Claude Code
   (`~/.claude/projects/…` JSONL). Split into focused docs covering
   directory layout, the JSONL line envelope, entry types, the `message`

@@ -35,6 +35,16 @@ pub enum ShowSource {
         #[arg(short, long)]
         session: String,
     },
+    /// Show a Google Antigravity CLI (`agy`) session as a markdown summary (preview)
+    Antigravity {
+        /// Session UUID or unique prefix
+        #[arg(short, long)]
+        session: String,
+
+        /// Compatibility shim for the unified `path share` preview template; ignored.
+        #[arg(long, hide = true)]
+        project: Option<std::path::PathBuf>,
+    },
     /// Show a Codex CLI session as a markdown summary
     Codex {
         /// Session id, UUID, or filename stem
@@ -130,6 +140,17 @@ fn derive_one(source: ShowSource, config: &Config) -> Result<toolpath::v1::Path>
                 include_thinking: false,
             };
             Ok(toolpath_gemini::derive::derive_path(&convo, &cfg))
+        }
+        ShowSource::Antigravity {
+            session,
+            project: _,
+        } => {
+            let manager = providers::antigravity_convo(config);
+            let convo = manager
+                .read_session(&session)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let cfg = toolpath_antigravity::derive::DeriveConfig::default();
+            Ok(toolpath_antigravity::derive::derive_path(&convo, &cfg))
         }
         ShowSource::Codex {
             session,

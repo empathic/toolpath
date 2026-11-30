@@ -186,6 +186,43 @@ pub(crate) fn derive_codex_session_with(
     })
 }
 
+/// Derive a single Antigravity CLI session given an explicit session id (or prefix).
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn derive_antigravity_session(config: &Config, session: &str) -> Result<DerivedDoc> {
+    derive_antigravity_session_with(&providers::antigravity_convo(config), session)
+}
+
+/// [`derive_antigravity_session`] against a caller-supplied manager.
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn derive_antigravity_session_with(
+    manager: &toolpath_antigravity::AntigravityConvo,
+    session: &str,
+) -> Result<DerivedDoc> {
+    let (modified, size) = manager
+        .resolver()
+        .find_db_file(session)
+        .map(|p| crate::artifact::antigravity_db_stamp(&p))
+        .unwrap_or((None, None));
+    let convo = manager
+        .read_session(session)
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let canonical_id = convo.id.clone();
+    let cfg = toolpath_antigravity::derive::DeriveConfig::default();
+    let path = toolpath_antigravity::derive::derive_path(&convo, &cfg);
+    let cache_id = make_id(ArtifactType::Antigravity.name(), &path.path.id);
+    Ok(DerivedDoc {
+        cache_id,
+        doc: Graph::from_path(path),
+        provenance: Some(ArtifactRef {
+            artifact_type: ArtifactType::Antigravity,
+            id: canonical_id,
+            path: None,
+            modified,
+            size,
+        }),
+    })
+}
+
 /// Derive a single Copilot session given an explicit session id.
 pub(crate) fn derive_copilot_session(config: &Config, session: &str) -> Result<DerivedDoc> {
     derive_copilot_session_with(&providers::copilot_convo(config), session)

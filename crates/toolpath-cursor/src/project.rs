@@ -452,16 +452,22 @@ fn normalize_input_for_cursor(tool_id: u32, input: &Value) -> Value {
     };
 
     let renames: &[(&str, &str)] = match tool_id {
-        crate::types::TOOL_RUN_TERMINAL_COMMAND_V2 => &[("description", "commandDescription")],
+        crate::types::TOOL_RUN_TERMINAL_COMMAND_V2 => &[
+            ("CommandLine", "command"),
+            ("description", "commandDescription"),
+            ("toolSummary", "commandDescription"),
+        ],
         crate::types::TOOL_EDIT_FILE_V2 => &[
             ("file_path", "relativeWorkspacePath"),
             ("filePath", "relativeWorkspacePath"),
             ("path", "relativeWorkspacePath"),
+            ("Path", "relativeWorkspacePath"),
         ],
         crate::types::TOOL_READ_FILE_V2 => &[
             ("file_path", "targetFile"),
             ("filePath", "targetFile"),
             ("path", "targetFile"),
+            ("Path", "targetFile"),
         ],
         crate::types::TOOL_GLOB_FILE_SEARCH => &[
             ("pattern", "globPattern"),
@@ -475,7 +481,7 @@ fn normalize_input_for_cursor(tool_id: u32, input: &Value) -> Value {
             ("target_directory", "path"),
             ("case_insensitive", "caseInsensitive"),
         ],
-        crate::types::TOOL_TASK_V2 => &[("subagent_type", "subagentType")],
+        crate::types::TOOL_TASK_V2 => &[("subagent_type", "subagentType"), ("Prompt", "prompt")],
         _ => &[],
     };
 

@@ -10,7 +10,7 @@ allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/ensure-path.sh:*)
 
 ## Your task
 
-Answer the user's question by querying the local Toolpath cache — the on-disk archive of their agent coding sessions (Claude Code, Gemini CLI, Codex, Copilot, opencode, Cursor, Pi) and derived git/GitHub history. Translate plain English into a jaq (jq-compatible) filter; run a filter verbatim if the user already wrote one.
+Answer the user's question by querying the local Toolpath cache — the on-disk archive of their agent coding sessions (Claude Code, Gemini CLI, Antigravity CLI, Codex, Copilot, opencode, Cursor, Pi) and derived git/GitHub history. Translate plain English into a jaq (jq-compatible) filter; run a filter verbatim if the user already wrote one.
 
 User arguments: $ARGUMENTS
 
@@ -40,7 +40,7 @@ Always invoke the CLI through the wrapper (it resolves or installs the binary re
 
 ### Scoping and freshness
 
-- `--source claude|gemini|codex|copilot|opencode|cursor|pi|git|github` narrows by harness, `--project <dir>` by project, `--kind <selector>` by path kind, `--id <cache-id>` by document; `--input <file>` queries a file without touching the cache.
+- `--source claude|gemini|antigravity|codex|copilot|opencode|cursor|pi|git|github` narrows by harness, `--project <dir>` by project, `--kind <selector>` by path kind, `--id <cache-id>` by document; `--input <file>` queries a file without touching the cache.
 - `-r` prints raw strings (like `jq -r`); `-c` forces compact output.
 - path-cli 0.16+ auto-syncs the queried scope from the installed harnesses before running. On older versions, if results look empty or stale, fill the cache first with `exec p cache sync` (0.16+) or `exec p import claude --project <absolute cwd> --force`, and inspect it with `exec p cache ls`. Always write `--project` as a literal absolute path — `$PWD` fails the permission check, and relative paths match nothing.
 

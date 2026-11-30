@@ -32,9 +32,10 @@ Before starting:
 
 - `Provider::to_view` exists and populates `ToolInvocation.category`
   (this is what the projector routes on for cross-harness translation).
-- Provider-specific data that doesn't fit `Turn` lives under
-  `Turn.extra["<harness>"]`. The forward path stashed it there;
-  the projector pulls it back out.
+- The IR (`Turn`) is a closed set of typed fields — there is no untyped
+  `Turn.extra` passthrough map. Provider-specific details that don't have a
+  typed IR field are dropped and documented under "Known loss" in the format
+  doc (or proposed as a new typed optional field on `Turn`).
 - The on-disk format is reasonably documented at
   `docs/agents/formats/<harness>.md`. If not, write that first —
   the projector is the place where every quirk shows up.
@@ -87,29 +88,23 @@ pub struct HarnessProjector {
 impl ConversationProjector for HarnessProjector {
     type Output = NativeConversation;
     fn project(&self, view: &ConversationView) -> Result<Self::Output> {
-        // Walk view.turns → produce native messages.
+        // Walk view.turns() → produce native messages.
         // Walk turn.delegations → produce native sub-agent files (if applicable).
-        // Pull harness-specific data from Turn.extra["<harness>"].
+        // Read only typed IR fields; never smuggle data through untyped maps.
     }
 }
 ```
 
 Three things the projector MUST do:
 
-1. **Drop foreign-namespace extras.** When projecting Claude's
-   conversation into Gemini, `Turn.extra["claude"]` is meaningless and
-   pollutes the output JSON. Read only `Turn.extra["<your-harness>"]`;
-   discard everything else. See
-   `toolpath-gemini::project::split_gemini_extras` for the pattern.
+1. **Stay on typed IR fields.** Never rely on untyped passthrough maps or
+   leak foreign harness details into the target format.
 2. **Remap tool names through `category` + `native_name(args)`** when
    the source name isn't already one of yours. Pass through verbatim
    when it is, so same-harness round-trips don't churn names.
 3. **Synthesize required UI fields** (description, displayName, render
    hints, etc.) from `args` + `result.content` when not present in the
-   IR. For Gemini→Gemini round-trips, `Turn.extra["gemini"]` carries
-   the originals; for cross-harness, you have to make them up from
-   what's available. See
-   `toolpath-gemini::project::synthesize_description` for the
+   IR. See `toolpath-gemini::project::synthesize_description` for the
    per-tool-name dispatch and `generic_description_fallback` for the
    foreign-tool last-resort.
 

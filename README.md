@@ -34,6 +34,7 @@ one format and writes them back. With everything in one format you can:
 |---|:-:|:-:|:-:|---|
 | Claude Code | ✓ | ✓ | ✓ `claude -r` | Rotated session files merged into one chain; projected sessions load in Claude Code |
 | Gemini CLI | ✓ | ✓ | ✓ `gemini --resume` | Sub-agent sessions folded in; reasoning tokens round-trip losslessly |
+| Antigravity CLI | ✓ | ✓ | ✓ `agy --conversation` | Preview (`agy` 1.5.18/1.5.19); SQLite + protobuf store, sub-agent DBs folded in |
 | Codex CLI | ✓ | ✓ | ✓ `codex resume` | Real unified diffs on every file change; per-step token attribution |
 | Copilot CLI | ✓ | ✓ | ✓ `copilot --resume` | Preview; projected sessions verified to resume in copilot 1.0.67 |
 | opencode | ✓ | ✓ | ✓ `opencode --session` | File diffs recovered from opencode's git snapshots |
@@ -280,34 +281,37 @@ path
     list
       git       [--repo PATH] [--remote NAME] [--format pretty|json|tsv]
       github    --repo OWNER/REPO [--format ...]
-      claude    [--project PATH] [--format ...]
-      gemini    [--project PATH] [--format ...]
-      codex     [--format ...]
-      copilot   [--format ...]
-      opencode  [--project ID] [--format ...]
-      cursor    [--project PATH] [--format ...]
-      pi        [--project PATH] [--base DIR] [--format ...]
+      claude      [--project PATH] [--format ...]
+      gemini      [--project PATH] [--format ...]
+      antigravity [--format ...]
+      codex       [--format ...]
+      copilot     [--format ...]
+      opencode    [--project ID] [--format ...]
+      cursor      [--project PATH] [--format ...]
+      pi          [--project PATH] [--base DIR] [--format ...]
     import                                            # writes to ~/.toolpath/documents/ by default
-      git       --repo PATH --branch NAME[:START] [--base COMMIT] [--remote NAME] [--title TEXT]
-      github    --repo OWNER/REPO --pr NUMBER [--no-ci] [--no-comments]
-      claude    [--project PATH] [--session ID] [--all]
-      gemini    [--project PATH] [--session UUID] [--all]
-      codex     [--session UUID|STEM] [--all]
-      copilot   [--session ID] [--all]
-      opencode  [--session ID] [--all] [--project ID] [--no-snapshot-diffs]
-      cursor    [--session UUID] [--all] [--project PATH]
-      pi        [--project PATH] [--session ID] [--all] [--base DIR]
-      pathbase  TRACE-ID-OR-URL [--url URL]
+      git         --repo PATH --branch NAME[:START] [--base COMMIT] [--remote NAME] [--title TEXT]
+      github      --repo OWNER/REPO --pr NUMBER [--no-ci] [--no-comments]
+      claude      [--project PATH] [--session ID] [--all]
+      gemini      [--project PATH] [--session UUID] [--all]
+      antigravity [--session UUID] [--all]
+      codex       [--session UUID|STEM] [--all]
+      copilot     [--session ID] [--all]
+      opencode    [--session ID] [--all] [--project ID] [--no-snapshot-diffs]
+      cursor      [--session UUID] [--all] [--project PATH]
+      pi          [--project PATH] [--session ID] [--all] [--base DIR]
+      pathbase    TRACE-ID-OR-URL [--url URL]
                                                       # global: [--force] [--no-cache]
     export
-      claude    --input REF [--project DIR | --output FILE]
-      gemini    --input REF [--project DIR | --output FILE]
-      codex     --input REF [--project DIR | --output FILE]
-      opencode  --input REF [--project DIR | --output FILE]
-      copilot   --input REF [--project DIR | --output FILE]
-      cursor    --input REF [--project DIR | --output FILE]
-      pi        --input REF [--project DIR | --output FILE]
-      pathbase  --input REF [--url URL]
+      claude      --input REF [--project DIR | --output FILE]
+      gemini      --input REF [--project DIR | --output FILE]
+      antigravity --input REF [--project DIR | --output FILE]
+      codex       --input REF [--project DIR | --output FILE]
+      opencode    --input REF [--project DIR | --output FILE]
+      copilot     --input REF [--project DIR | --output FILE]
+      cursor      --input REF [--project DIR | --output FILE]
+      pi          --input REF [--project DIR | --output FILE]
+      pathbase    --input REF [--url URL]
     cache
       ls | rm CACHE-ID | sync [TYPE...]
     render
@@ -317,7 +321,7 @@ path
     validate    --input FILE
     derive      # stdout-JSON sibling of import (same sources, --no-cache implied)
     project     # narrower file-shaped sibling of export
-    incept      # file/stdin-shaped sibling of `export <provider> --project` (claude, cursor)
+    incept      # file/stdin-shaped sibling of `export <provider> --project` (claude, antigravity, cursor)
     track
       init      --file PATH --actor ACTOR [--title TEXT] [--base-uri URI] [--base-ref REF]
       step      --session FILE --seq N [--actor ACTOR] [--intent TEXT]
@@ -395,9 +399,10 @@ crates/
   toolpath-convo/     Provider-agnostic conversation types, traits, and Toolpath-Path derivation
   toolpath-git/       Derive from git repository history
   toolpath-github/    Derive from GitHub pull requests
-  toolpath-claude/    Derive from Claude conversation logs
-  toolpath-gemini/    Derive from Gemini CLI conversation logs
-  toolpath-codex/     Derive from Codex CLI rollout files
+  toolpath-claude/       Derive from Claude conversation logs
+  toolpath-gemini/       Derive from Gemini CLI conversation logs
+  toolpath-antigravity/  Derive from and project to Google Antigravity CLI conversations (preview)
+  toolpath-codex/        Derive from Codex CLI rollout files
   toolpath-copilot/   Derive from GitHub Copilot CLI session logs (preview)
   toolpath-opencode/  Derive from opencode SQLite databases
   toolpath-cursor/    Derive from Cursor (IDE) state.vscdb bubble store
