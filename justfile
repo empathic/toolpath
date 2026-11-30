@@ -2,6 +2,10 @@
 help:
     @just --list
 
+# Install the path CLI from this checkout
+install:
+    cargo install --locked --path crates/path-cli
+
 # Run clippy lints across the workspace
 clippy:
     cargo clippy --workspace -- -D warnings
