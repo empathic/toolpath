@@ -41,6 +41,7 @@ pub enum ListSource {
         project: Option<String>,
     },
     /// List Google Antigravity CLI (`agy`) sessions (global, newest first; preview)
+    #[command(visible_alias = "agy")]
     Antigravity {},
     /// List Codex CLI sessions (global, newest first)
     Codex {},

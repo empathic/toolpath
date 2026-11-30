@@ -17,6 +17,7 @@ use crate::artifact::ArtifactType;
 pub enum Harness {
     Claude,
     Gemini,
+    #[value(alias = "agy")]
     Antigravity,
     Codex,
     Opencode,

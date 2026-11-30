@@ -27,7 +27,7 @@ pub struct QueryArgs {
     filter: String,
 
     /// Select cached files by source prefix
-    /// (claude/gemini/antigravity/codex/copilot/opencode/cursor/pi/git/github).
+    /// (claude/gemini/antigravity|agy/codex/copilot/opencode/cursor/pi/git/github).
     #[arg(long)]
     source: Option<String>,
 
@@ -100,7 +100,20 @@ Examples:
   path query -r '.[].cache_id' | sort -u            # raw ids, pipeable to xargs/grep
   path query -r '.[0].change[].structural.text'     # read a turn's text, unescaped";
 
-pub fn run(args: QueryArgs, pretty: bool, config: &Config) -> Result<()> {
+/// Canonicalize `--source` aliases (e.g. `agy` → `antigravity`) so cache
+/// filename prefix filtering matches the canonical provider prefix while
+/// passing non-`ArtifactType` sources (like `pathbase` or `github`) through.
+fn normalize_source(source: Option<String>) -> Option<String> {
+    source.map(|s| {
+        crate::artifact::ArtifactType::parse(&s)
+            .map(|t| t.name().to_string())
+            .unwrap_or(s)
+    })
+}
+
+pub fn run(mut args: QueryArgs, pretty: bool, config: &Config) -> Result<()> {
+    args.source = normalize_source(args.source);
+
     #[cfg(not(target_os = "emscripten"))]
     if !args.no_sync {
         sync_query_scope(&args, config);
@@ -224,6 +237,18 @@ mod tests {
         assert_eq!(
             sync_types_for(Some("claude"), &[], &[]),
             vec![ArtifactType::Claude]
+        );
+        assert_eq!(
+            sync_types_for(Some("agy"), &[], &[]),
+            vec![ArtifactType::Antigravity]
+        );
+        assert_eq!(
+            super::normalize_source(Some("agy".to_string())).as_deref(),
+            Some("antigravity")
+        );
+        assert_eq!(
+            super::normalize_source(Some("pathbase".to_string())).as_deref(),
+            Some("pathbase")
         );
         assert!(
             sync_types_for(Some("pathbase"), &[], &[]).is_empty(),

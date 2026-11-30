@@ -117,6 +117,7 @@ pub enum ImportSource {
         all: bool,
     },
     /// Import from Google Antigravity CLI (`agy`) conversations (preview)
+    #[command(visible_alias = "agy")]
     Antigravity {
         /// Session UUID or unique prefix (default: interactive pick or most recent)
         #[arg(short, long)]

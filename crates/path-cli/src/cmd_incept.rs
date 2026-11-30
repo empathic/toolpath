@@ -27,6 +27,7 @@ pub enum InceptTarget {
     },
     /// Incept a Toolpath document into a Google Antigravity CLI (`agy`)
     /// conversation database.
+    #[command(visible_alias = "agy")]
     Antigravity {
         /// Input toolpath document (JSON path, cache id, or `-` for
         /// stdin). Reads stdin when omitted.

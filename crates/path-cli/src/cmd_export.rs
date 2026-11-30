@@ -110,6 +110,7 @@ pub enum ExportTarget {
         output: Option<PathBuf>,
     },
     /// Project a toolpath document into a Google Antigravity CLI (`agy`) conversation (preview)
+    #[command(visible_alias = "agy")]
     Antigravity {
         /// Input: cache id (e.g. `claude-abc`) or path to a toolpath JSON file
         #[arg(short, long)]

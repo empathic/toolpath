@@ -36,6 +36,7 @@ pub enum ShowSource {
         session: String,
     },
     /// Show a Google Antigravity CLI (`agy`) session as a markdown summary (preview)
+    #[command(visible_alias = "agy")]
     Antigravity {
         /// Session UUID or unique prefix
         #[arg(short, long)]

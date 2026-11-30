@@ -18,6 +18,7 @@
 pub enum ArtifactType {
     Claude,
     Gemini,
+    #[value(alias = "agy")]
     Antigravity,
     Codex,
     Opencode,
@@ -212,6 +213,7 @@ mod type_tests {
         for t in ArtifactType::ALL {
             assert_eq!(ArtifactType::parse(t.name()), Some(t));
         }
+        assert_eq!(ArtifactType::parse("agy"), Some(ArtifactType::Antigravity));
         assert_eq!(ArtifactType::parse("frobnicate"), None);
     }
 }
