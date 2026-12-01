@@ -47,6 +47,13 @@ for meta in convo.list_sessions()? {
   missing result or non-error).
 - Numeric `stop_reason` enum values, system-message kind labels, and sub-step
   completion timestamps.
+- Checkpoint (context compaction) steps travel as `step.checkpoint` events
+  carrying their summary and are written back as checkpoint steps; the
+  summarizing request's token usage and the checkpoint's UI sections are not
+  carried. Writing a checkpoint back is not yet verified by a resume.
+- Step types the reader does not decode surface as data-free `step.<name>`
+  events (names from the `agy` 1.5.20 step type table) and are not written
+  back.
 - Under `agent-coding-session/v1.1.0`, a derived path's per-step token sum
   covers the main-line turns; folded sub-agent turns carry their own per-turn
   `token_usage` inside `extra["delegations"]` until `toolpath-convo` emits

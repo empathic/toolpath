@@ -20,6 +20,10 @@ All notable changes to the Toolpath workspace are documented here.
     from `gen_metadata`, `FileEdit` unified diffs, error details, and
     annotation titles. Drops response/thought signatures in 0.1 as documented
     known loss.
+  - Decodes checkpoint steps (`agy`'s context compaction) and carries each as
+    a `step.checkpoint` event with its summary, written back as a checkpoint
+    step; surfaces every other undecoded step type as a data-free
+    `step.<name>` event named from the `agy` 1.5.20 step type table.
 - **`path-cli`** (0.33.0): wire Antigravity end-to-end across `p import`,
   `p list`, `show`, `share`, `p cache sync` (with `.db` + `-wal` stat stamps
   and `--project-under` workspace peeks), `query`, `p export`, `p incept`,

@@ -11,7 +11,9 @@ in [`gemini.md`](gemini.md) applies to the records below.
 
 ## Sourcing posture
 
-Verified on **`agy` 1.5.18 / 1.5.19**, date **2026-11-28**, macOS. Evidence:
+Verified on **`agy` 1.5.18 / 1.5.19**, date **2026-11-28**, macOS; the
+checkpoint step, the step type table and the 1.5.20 survey on **`agy`
+1.5.20**, **2026-12-01**. Evidence:
 
 1. Read-only surveys of a real store: originally 41 conversation databases
    (480 steps, 186 model requests) on `agy` 1.5.18, re-verified on `agy`
@@ -27,14 +29,29 @@ Verified on **`agy` 1.5.18 / 1.5.19**, date **2026-11-28**, macOS. Evidence:
    1.1.13 without a real conversation. Its field and message names come
    from protobuf descriptors embedded in the 1.1.13 binary. Where those
    names are used below for field numbers we observed, they are tagged
-   **binary**; we did not extract the descriptors ourselves.
+   **binary**; we did not extract those descriptors ourselves.
+4. Descriptors we extracted from the `agy` 1.5.20 macOS arm64 binary
+   (2026-12-01): the `exa.cortex_pb.CortexStepType` enum, the
+   `gemini_coder.Step` message, `exa.cortex_pb.CortexStepCheckpoint`,
+   `exa.cortex.core.tools.FileEdit` and the `SearchWeb` and
+   `AskQuestion` typed results. A Go protobuf binary embeds each
+   `FileDescriptorProto` as bytes; we located a message by its
+   `DescriptorProto.name` and decoded its fields. Tagged **descriptor**.
+5. A read-only re-survey of the store on 1.5.20 (2026-12-01): 49
+   conversation databases, 1,271 steps (80 user inputs, 401 planner
+   responses, 1 checkpoint, 130 system messages, 659 tool steps). Counts
+   from this survey say "1.5.20 survey"; other counts are from the
+   1.5.18 / 1.5.19 samples.
 
 Every claim carries one of these tags:
 
-- **observed**: read from the 1.5.18 / 1.5.19 store, with counts;
+- **observed**: read from the store, with counts (the 1.5.18 / 1.5.19
+  samples, or the 1.5.20 survey where it says so);
 - **spike**: verified by a headless resume run of 1.5.18;
 - **binary**: name from the 1.1.13 binary's descriptors as reported by
   the earlier draft (not verified by us);
+- **descriptor**: name or number we extracted from the 1.5.20 binary's
+  descriptors;
 - **docs**: Antigravity documentation or the upstream changelog, as cited
   in the earlier draft;
 - **inferred**: our reading of the evidence, stated as such.
@@ -44,8 +61,18 @@ sample, not a guarantee about the format.
 
 Not verified:
 
-- compaction or checkpoint steps (none in the sample);
-- search, web, browser or notebook tools (none in the sample);
+- that `agy` honours a projected checkpoint on resume (replaces the
+  covered steps with the summary), and which checkpoint body fields it
+  needs for that. A projected database with a checkpoint was loaded by
+  `agy` 1.5.20 at startup, but the resume stopped at sign-in (see
+  [writing a checkpoint](#writing-a-checkpoint));
+- checkpoints beyond the one sample: whether `included_step_index_end`
+  always equals the checkpoint's own `idx`, whether
+  `captured_user_requests` holds every earlier user input or only those
+  since a previous checkpoint, and what the other body fields hold when
+  set;
+- browser or notebook tools (none in the sample); `search_web` and
+  `ask_question` appear in the 1.5.20 survey (2 and 1 calls);
 - images or media on user input (none in the sample; the one image seen
   is on a tool result);
 - sub-agents nested more than one level (4 depth-1 sub-agents in the
@@ -55,12 +82,18 @@ Not verified:
 - writing signatures or any typed tool result other than `FileEdit` and
   `InvokeSubagent`;
 - the contents of `implicit/*.pb`;
-- whether `agy` loads a written database at startup without a model
-  request (every spike made one model call);
-- any `agy` version other than 1.5.18 / 1.5.19, and Linux or Windows paths.
+- what `agy` checks when it loads a written database at startup: 1.5.20
+  loads one and builds its summaries row before signing in, with no model
+  request (one run), but a load that succeeds there is not a resume;
+- any `agy` version other than 1.5.18 / 1.5.19 / 1.5.20, and Linux or
+  Windows paths.
 
 `agy` changes quickly (1.1.13 in October 2026, 1.5.18/1.5.19 in November
-2026). Re-verify on the version a reader will run.
+2026, 1.5.20 and 1.5.21 by 2026-12-01). `agy` updates itself: a run in a
+throwaway `HOME` on 2026-12-01 spawned the updater, which replaced the
+installed 1.5.20 binary with 1.5.21. The 1.5.21 descriptors add step
+type 141 `CONFIG` and leave `CortexStepCheckpoint` unchanged
+(descriptor). Re-verify on the version a reader will run.
 
 ## Storage root
 
@@ -304,11 +337,12 @@ is the source; `agy` rebuilds history from it (spike).
 
 | Field | Content | Observed |
 |---|---|---|
-| 1 | step type: 14 user input, 15 planner response, 101 system message, 132 tool | 56 / 186 / 80 / 158 |
+| 1 | step type (`CortexStepType`, see [step types](#step-type-numbers)): 14 user input, 15 planner response, 23 checkpoint, 101 system message, 132 tool | 56 / 186 / 0 / 80 / 158; 1.5.20 survey 80 / 401 / 1 / 130 / 659 |
 | 4 | status | 480/480 |
 | 5 | metadata (`CortexStepMetadata`, binary) | 480/480 |
 | 19 | user input body | 56/56 type-14 steps |
 | 20 | planner response body | 186/186 type-15 steps |
+| 30 | checkpoint body (`checkpoint`, descriptor) | the one type-23 step in the 1.5.20 survey |
 | 31 | error details | 7 tool steps |
 | 114 | system message body | 80/80 type-101 steps |
 | 133 | granted permission | 1 tool step |
@@ -316,10 +350,68 @@ is the source; `agy` rebuilds history from it (spike).
 | 147 | permission request and the user's answer | 2 tool steps |
 | 148 | background task details | 27 tool steps |
 
-No other top-level fields appear. The earlier draft lists about 130 typed
-body fields from the 1.1.13 descriptors (`run_command` 28, `view_file`
-14, `file_change` 98, `mcp_tool` 47, `checkpoint` 30, and so on); none
-of them appear in the 1.5.18 sample, where every tool step uses field 140.
+No other top-level fields appear. The `gemini_coder.Step` descriptor
+(1.5.20) has a body oneof `step` with about 130 typed body fields
+(`run_command` 28, `view_file` 14, `file_change` 98, `mcp_tool` 47,
+`checkpoint` 30, `generic` 140, and so on). Of them only the five above
+appear in the store; every tool step uses `generic` (140).
+
+### Step type numbers
+
+`exa.cortex_pb.CortexStepType`, 118 values in the 1.5.20 binary
+(descriptor; the `CORTEX_STEP_TYPE_` prefix is removed below). The same
+table is in `crates/toolpath-antigravity/src/step_types.rs`. Numbers 11,
+12, 16, 18 to 20, 22, 26, 30, 35 to 37, 43, 44, 46, 48, 50, 58, 69 to 72
+and 115 are not assigned.
+
+```
+0    UNSPECIFIED                                 1    DUMMY                                       2    FINISH
+3    PLAN_INPUT                                  4    MQUERY                                      5    CODE_ACTION
+6    GIT_COMMIT                                  7    GREP_SEARCH                                 8    VIEW_FILE
+9    LIST_DIRECTORY                              10   COMPILE                                     13   VIEW_CODE_ITEM
+14   USER_INPUT                                  15   PLANNER_RESPONSE                            17   ERROR_MESSAGE
+21   RUN_COMMAND                                 23   CHECKPOINT                                  24   PROPOSE_CODE
+25   FIND                                        27   SUGGESTED_RESPONSES                         28   COMMAND_STATUS
+29   MEMORY                                      31   READ_URL_CONTENT                            32   VIEW_CONTENT_CHUNK
+33   SEARCH_WEB                                  34   RETRIEVE_MEMORY                             38   MCP_TOOL
+39   MANAGER_FEEDBACK                            40   TOOL_CALL_PROPOSAL                          41   TOOL_CALL_CHOICE
+42   TRAJECTORY_CHOICE                           45   CLIPBOARD                                   47   VIEW_FILE_OUTLINE
+49   POST_PR_REVIEW                              51   LIST_RESOURCES                              52   READ_RESOURCE
+53   LINT_DIFF                                   54   FIND_ALL_REFERENCES                         55   BRAIN_UPDATE
+56   OPEN_BROWSER_URL                            57   RUN_EXTENSION_CODE                          59   PROPOSAL_FEEDBACK
+60   TRAJECTORY_SEARCH                           61   EXECUTE_BROWSER_JAVASCRIPT                  62   LIST_BROWSER_PAGES
+63   CAPTURE_BROWSER_SCREENSHOT                  64   CLICK_BROWSER_PIXEL                         65   READ_TERMINAL
+66   CAPTURE_BROWSER_CONSOLE_LOGS                67   READ_BROWSER_PAGE                           68   BROWSER_GET_DOM
+73   CODE_SEARCH                                 74   BROWSER_INPUT                               75   BROWSER_MOVE_MOUSE
+76   BROWSER_SELECT_OPTION                       77   BROWSER_SCROLL_UP                           78   BROWSER_SCROLL_DOWN
+79   BROWSER_CLICK_ELEMENT                       80   BROWSER_PRESS_KEY                           81   TASK_BOUNDARY
+82   NOTIFY_USER                                 83   CODE_ACKNOWLEDGEMENT                        84   INTERNAL_SEARCH
+85   BROWSER_SUBAGENT                            86   FILE_CHANGE                                 87   MOVE
+88   BROWSER_SCROLL                              89   KNOWLEDGE_GENERATION                        90   EPHEMERAL_MESSAGE
+91   GENERATE_IMAGE                              92   DELETE_DIRECTORY                            93   COMPILE_APPLET
+94   INSTALL_APPLET_DEPENDENCIES                 95   INSTALL_APPLET_PACKAGE                      96   BROWSER_RESIZE_WINDOW
+97   BROWSER_DRAG_PIXEL_TO_PIXEL                 98   CONVERSATION_HISTORY                        99   KNOWLEDGE_ARTIFACTS
+100  SEND_COMMAND_INPUT                          101  SYSTEM_MESSAGE                              102  WAIT
+103  AGENCY_TOOL_CALL                            104  CIDER_AGENT_DUMMY                           105  BUILD_CLEANER
+106  BLAZE_BUILD_TARGETS                         107  BLAZE_TEST_TARGETS                          108  SET_UP_FIREBASE
+109  MOMA                                        110  RESTART_DEV_SERVER                          111  DEPLOY_FIREBASE
+112  SHELL_EXEC                                  113  BROWSER_MOUSE_WHEEL                         114  LINT_APPLET
+116  KI_INSERTION                                117  RETRIEVE_CONTENT                            118  CRITIQUE
+119  FINDINGS                                    120  BROWSER_MOUSE_UP                            121  BROWSER_MOUSE_DOWN
+122  WORKSPACE_API                               123  BROWSER_LIST_NETWORK_REQUESTS               124  BROWSER_GET_NETWORK_REQUEST
+125  BROWSER_REFRESH_PAGE                        126  EDIT_NOTEBOOK                               127  INVOKE_SUBAGENT
+128  WRITE_BLOB                                  129  READ_NOTEBOOK                               130  PROPOSE_AI_COMMENTS
+131  START_CODE_REVIEW                           132  GENERIC                                     133  SET_UP_CLOUD_SQL
+134  EXECUTE_NOTEBOOK                            135  CLOUD_SQL_UPDATE_SCHEMA                     136  RPC_ACTION
+137  CLOUD_SQL_EXECUTE_SQL                       138  ASK_QUESTION                                139  DIRECTORY_RULES
+140  TOOL_SEARCH
+```
+
+Five of these occur in the store (observed): 14, 15, 23, 101 and 132.
+A reader decodes those five. Any other number is surfaced as an event
+named `step.<name>` (lowercase, prefix removed), or `step.type_<n>` for a
+number the table does not list, with no data; see
+[field survival](#field-survival).
 
 ### Step status and source
 
@@ -424,6 +516,50 @@ Observed kinds: `work_efficiently_reminder` 27, `task_notification` 24,
 headless resume `agy` appends a kindless system step announcing that
 background tasks were stopped by a restart (spike).
 
+### Checkpoint (type 23, body field 30)
+
+`CortexStepCheckpoint` (descriptor). `agy`'s context compaction: a
+model-written summary that stands in for the steps it covers in later
+prompts. One sample in the 1.5.20 survey: `idx` 364 of a 506-step
+conversation. Evidence that it is compaction (observed): the last
+planner step before it (`idx` 362) read 506,263 cache tokens and 2,256
+input tokens; the first planner step after it (`idx` 365) read 19,273
+input tokens and no cache, and the following steps grow from there.
+
+Step: `{1 23, 4 3, 5 metadata, 30 body}`. Metadata source is 5 (system).
+The metadata carries model usage (`input` 5,692, `output` 3,543,
+`cache_read` 508,520, `thinking` 73) under a provider message id that no
+planner step uses, and `gen_metadata` has no row for it (observed); this
+is the summarizing request. See [token accounting](#token-accounting).
+
+Body fields present in the sample (names: descriptor; values: observed):
+
+| Field | Name | Content in the sample |
+|---|---|---|
+| 5 | `session_summary` | the summary, `<summary>\n### 1. Task Overview…</summary>` |
+| 12 | `included_step_index_end` | 364, the checkpoint's own `idx` |
+| 24 | `render_latest_checkpoint` | 1 |
+| 26 | `accumulated_sections` | repeated `{1 key, 2 title, 4 items {1 id, 2 google.protobuf.Any, 3 render info}}`; three sections, keys `background_tasks`, `skill_used` (title "Skills Used"), `file_diffs` (title "Agent Edits") |
+| 27 | `total_subagent_count` | 0 (a proto3 `optional`, so 0 is written) |
+| 28 | `summary_prompt_content_id` | 32 hex characters |
+| 29 | `summary_content_id` | 32 hex characters |
+| 30 | `captured_user_requests` | repeated `{1 text, 2 media}`; 6 entries equal to the text of the 6 user inputs before the checkpoint, in order (6/6) |
+
+The descriptor defines further fields that the sample does not set:
+`checkpoint_index` 1, `included_step_indices` 3, `user_intent` 4,
+`code_change_summary` 6, `edited_file_map` 7, `memory_summary` 8,
+`intent_only` 9, `conversation_title` 10, `included_step_index_start` 11,
+`artifact_snapshots` 14, `conversation_log_uris` 15,
+`model_summarization_failed` 16, `used_fallback_summary` 17,
+`trajectory_file_diffs` 18, `user_requests` 19, `subagent_snapshots` 20,
+`running_task_snapshots` 21, `render_user_message_step_index` 25,
+`captured_parent_messages` 31.
+
+The binary holds the prompt text "The following background tasks were
+running at the time this checkpoint was created." (observed in the
+binary's strings), so the `background_tasks` section is probably rendered
+into the post-checkpoint prompt (inferred).
+
 ### Tool step (type 132, body field 140)
 
 All 158 tool steps use one generic body (observed):
@@ -508,26 +644,39 @@ From the planner's tool calls (observed, 159 calls):
 `<server>` is the server name from the user's MCP configuration. An MCP
 tool is reached either through the generic `call_mcp_tool` or under its
 own `mcp_<server>_<tool>` name; only the generic route gets a typed
-result. No search or web tool appears in the sample.
+result. No search or web tool appears in the 1.5.18 / 1.5.19 sample; the
+1.5.20 survey adds `search_web` (2 results, typed result `SearchWeb`)
+and `ask_question` (1 result, typed result `AskQuestion`).
 
 ### Typed results (result field 6)
 
 `google.protobuf.Any` `{1 type URL, 2 value}`, type URLs under
 `type.googleapis.com/exa.cortex.core.tools.` (observed: `ReadFile` 29,
 `RunCommand` 20, `McpTool` 17, `ManageTask` 2, `FileEdit` 2,
-`SendMessage` 1, `InvokeSubagent` 1). Field meanings below are inferred
-from the values and their relation to the arguments and result text.
+`SendMessage` 1, `InvokeSubagent` 1; 1.5.20 survey: `ReadFile` 185,
+`FileEdit` 172, `RunCommand` 144, `McpTool` 17, `ManageTask` 7,
+`InvokeSubagent` 4, `SearchWeb` 2, `SendMessage` 2, `AskQuestion` 1).
+Field meanings below are inferred from the values and their relation to
+the arguments and result text unless tagged descriptor. A reader keeps
+the result text of every typed result; it decodes the value of
+`FileEdit` and `InvokeSubagent` only.
 
 **`FileEdit`** (2 samples: one create, one modify):
 
 ```
-{ 1: kind               // 1 create, 3 modify
+{ 1: kind               // Kind (descriptor): 1 CREATE, 2 OVERWRITE, 3 EDIT
   2: path               // absolute path
   3 { 2: line count of the old file (modify only)
       3 { 3 { 1: line text  2: tag } ... } }   // every line of the file, in order; tag 1 added, 2 removed, 3 unchanged
   4 { 1: lines added  2: lines removed }        // counters omitted when zero
   6: 1 }
 ```
+
+Kinds in the 1.5.20 survey (observed, 172 results): 1 `CREATE` 37, all
+from `write_file`; 2 `OVERWRITE` 1, from `write_file`, with lines tagged
+added (124), removed (27) and unchanged (178), so `write_file` over an
+existing file (inferred from the one sample); 3 `EDIT` 134, all from
+`edit_file`.
 
 The create sample has 1,555 lines, all tag 1, and `4 {1: 1555}`. The
 modify sample lists all 1,555 lines of the old file: 1,550 tag 3 and 5
@@ -568,6 +717,18 @@ the result text in 14/14 and equal to it in 5 (observed).
 
 **`ManageTask`** (2): `{1 action, 2 task id}`, the two arguments.
 **`SendMessage`** (1): `{1 UUID, 2 recipient, 3 message}` (observed).
+
+**`SearchWeb`** (2, 1.5.20 survey): descriptor fields `query` 1,
+`domain` 2, `web_documents` 3 (repeated `KnowledgeBaseItem`), `summary`
+4, `third_party_config` 5. Both samples set all five; `web_documents`
+entries hold grounding-redirect URLs and a site name (observed). The
+result text (3.6 KB and 4.8 KB) is what the model saw.
+
+**`AskQuestion`** (1, 1.5.20 survey): descriptor `{1 questions}`, each an
+`AskQuestionEntry` `{1 question, 2 options, 3 is_multi_select,
+4 selected_option_ids, 5 write_in_response, 6 skipped}`. The sample has
+one question, three options shaped `{1 "1", 2 option text}` and
+`selected_option_ids` `"3"` (observed); the result text is 158 bytes.
 
 **Media.** One `read_file` result of a PNG file carries `4 {1
 "image/png", 2 <51,241 bytes>}` next to a 115-byte result text and a
@@ -637,8 +798,12 @@ chat model message, keeps it and appends its own rows after it (spike).
 ## Token accounting
 
 Usage lives in step metadata field 9 (`ModelUsageStats`, binary), on
-planner steps only: 186 of 186 planner steps, including the one canceled
-step; no other step type carries it (observed).
+planner steps: 186 of 186 planner steps, including the one canceled
+step (observed). In the 1.5.18 / 1.5.19 sample no other step type
+carries it. In the 1.5.20 survey the one checkpoint step also carries
+usage, for the summarizing request, and `gen_metadata` has no row for
+it; in that conversation the sum of step usage exceeds the sum of
+`gen_metadata` usage by exactly the checkpoint's counts (observed).
 
 | Field | Name (binary) | Meaning | Observed |
 |---|---|---|---|
@@ -680,7 +845,9 @@ Rules for a reader:
 
 1. Read usage from step metadata field 9 only, once per planner step,
    whatever the step's status. Do not also add `gen_metadata` usage; it
-   is the same spend.
+   is the same spend. A checkpoint step's usage is real spend that no
+   planner step records; this crate does not carry it (known loss, see
+   [field survival](#field-survival)).
 2. `input_tokens` = field 2; `cache_read_tokens` = field 5;
    `cache_write_tokens` = field 4; `output_tokens` = field 3, which already
    includes thinking; the reasoning breakdown
@@ -802,7 +969,44 @@ and `path p validate`.
 **Not verified when written:** typed results other than `FileEdit` and
 `InvokeSubagent`; written signatures; the system-message kind string; model
 enum numbers; `annotations/` titles; rendering in the interactive TUI; any
-model family other than Gemini 3.8 Flash, Gemini 4 Neon and Claude Sonnet 5.5.
+model family other than Gemini 3.8 Flash, Gemini 4 Neon and Claude Sonnet 5.5;
+a resume of a conversation with a written checkpoint (below).
+
+### Writing a checkpoint
+
+The projector writes a `step.checkpoint` event as a type-23 step, built
+the way the one observed checkpoint is (observed sample; not verified by
+a resume):
+
+```
+Step         {1 23, 4 3, 5 {1 created-at, 3 5}, 30 body}
+body (30)    {5 summary, 12 own idx, 24 1, 30 {1 text} ...}
+```
+
+The summary comes from the event. The rest is rebuilt at projection:
+`included_step_index_end` is the step's own `idx` in the written file,
+`captured_user_requests` holds the text of every user-input step written
+before it, in order, and `render_latest_checkpoint` is 1. No usage is
+written (the IR event carries none). `accumulated_sections`,
+`total_subagent_count` and the two content ids are not written.
+
+What was checked against the real `agy` (1.5.20, 2026-12-01, throwaway
+`HOME`, no model request): a database projected by `path p export
+antigravity --project` from a hand-written document (user input,
+planner with a 135 KB `read_file` result, planner, checkpoint; 5 steps)
+was loaded at startup by `agy --conversation <uuid> -p … --output-format
+json`. The log shows `GetConversationDetail: found conversation <uuid>`
+and a summaries reconcile that restored 1 conversation; `agy` wrote a
+summaries row with `step_count` 5 and the first user text as preview,
+and `cache/conversation_metadata.json` with `NumSteps` 5, `Loaded` true
+and `UpdatedAt` equal to the checkpoint step's created-at. Print mode
+then stopped: `silent auth failed`, interactive OAuth, `authentication
+failed or timed out`, envelope `status` `ERROR` with zero usage. `agy
+acp` answers `session/load` with `Authentication required` before
+replaying history. So whether `agy` replaces the covered steps with the
+written summary, and whether it needs `included_step_index_end`,
+`captured_user_requests` or `render_latest_checkpoint` for that, is not
+verified.
 
 ## Field survival
 
@@ -844,8 +1048,8 @@ string-keyed map. Resume works without every field in the third group
 
 | Native field | Disposition | Notes |
 |---|---|---|
-| `idx`, step order | Carried | turn order |
-| `step_type` | Carried | turn role and tool structure |
+| `idx`, step order | Carried | item order |
+| `step_type` | Carried | turn role and tool structure; for a step type the reader does not decode, the event name `step.<name>` |
 | `metadata` column, `step_type` column | Regenerated | copies of payload fields 5 and 1 |
 | `has_subtrajectory`, `step_format`, `render_info`, `permissions` columns | Regenerated | defaults or NULL in 480/480 |
 | status 3 done | Carried | default |
@@ -899,6 +1103,18 @@ string-keyed map. Resume works without every field in the third group
 | `error_details` (payload 31) | Carried | `ToolResult.content` with `is_error` true; the only error text in 6 of 7 error steps |
 | `task_details` (payload 148) | Dropped | background-task bookkeeping: the final output is written into the step's result text, the completion notice is a system turn, and the log URI points into the source machine's `brain/` |
 | permission request (147), granted permission (133) | Dropped | interactive permission prompts of the source machine; a denial shows as an error result |
+| `SearchWeb`, `AskQuestion` typed results | Dropped | the result text is carried as `ToolResult.content`; the query, documents, domain, options and selections are not |
+| checkpoint step (type 23) position and timestamp | Carried | a `ConversationEvent` with `event_type` `step.checkpoint`, at the step's place in the item stream, `parent_id` the item before it; written back as a type-23 step |
+| checkpoint 5 `session_summary` | Carried | event `data["session_summary"]`, the only data key |
+| checkpoint 12 `included_step_index_end` | Regenerated | the written step's own `idx` (equal in 1/1) |
+| checkpoint 30 `captured_user_requests` | Regenerated | the text of the user inputs written before the checkpoint (equal in 6/6); media on a request is not carried |
+| checkpoint 24 `render_latest_checkpoint` | Regenerated | constant 1 (1/1) |
+| checkpoint metadata usage | Dropped (known loss) | the summarizing request's spend (5,692 input, 3,543 output, 508,520 cache read, 73 thinking in the sample); `ConversationEvent` has no token field, so this spend is not counted in a derived path and a written-back checkpoint carries no usage |
+| checkpoint 26 `accumulated_sections` | Dropped (known loss) | UI sections of the source machine (background tasks, skills used, file diffs); the background-task section may feed the post-checkpoint prompt (inferred) |
+| checkpoint 27 `total_subagent_count`, 28 and 29 content ids | Dropped (known loss) | meaning beyond the descriptor names unknown |
+| checkpoint metadata ids and timestamps other than created-at | Dropped | as for other steps |
+| a checkpoint or undecoded step inside a sub-agent database | Dropped (known loss) | `DelegatedWork.turns` holds turns only, so a child conversation's events are not carried |
+| any other step type (undecoded) | Carried as a name only | a `ConversationEvent` named `step.<name>` from the `CortexStepType` table (`step.type_<n>` for an unlisted number), at its place, with no data; the body and any usage are not carried, and the event is not written back (known loss) |
 
 ## Resume and headless usage
 
