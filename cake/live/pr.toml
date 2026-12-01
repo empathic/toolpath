@@ -1,0 +1,12 @@
+# This wip's cake plan. Nothing is cut into slices yet: everything on wip/bdelanghe that is not
+# on the base sits in the fridge, and the plan itself is never served.
+# To plan a change: add a [[slice]] that takes its paths, then `cake ice`.
+[meta]
+base = "origin/main"
+trunk = "main"
+branch = "stack/{n}-{slug}"
+
+[fridge]
+take = ["**"]
+why = "not planned yet: the whole wip waits in the fridge"
+never = ["cake/live/**"]
