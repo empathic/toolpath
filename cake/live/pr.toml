@@ -386,7 +386,6 @@ title = "ci: gate matrix in parallel, release gated on the full gates, concurren
 
 [[slice]]
 assignees = ["bdelanghe"]
-base = "pr/08-resume-opencode"
 draft = true
 id = "pr/16-antigravity-adapter"
 outcome = "Read Antigravity CLI sessions"
