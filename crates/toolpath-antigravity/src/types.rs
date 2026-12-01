@@ -11,6 +11,7 @@ use std::path::PathBuf;
 pub mod step_type {
     pub const USER_INPUT: i64 = 14;
     pub const PLANNER_RESPONSE: i64 = 15;
+    pub const CHECKPOINT: i64 = 23;
     pub const SYSTEM_MESSAGE: i64 = 101;
     pub const TOOL: i64 = 132;
 }
@@ -32,9 +33,10 @@ pub mod step_source {
     pub const SYSTEM_HOOK: i64 = 6;
 }
 
-/// `FileEdit` kind constants observed in `exa.cortex.core.tools.FileEdit` field 1.
+/// `exa.cortex.core.tools.FileEdit.Kind` (field 1); the binary names 3 `EDIT`.
 pub mod file_edit_kind {
     pub const CREATE: u64 = 1;
+    pub const OVERWRITE: u64 = 2;
     pub const MODIFY: u64 = 3;
 }
 
@@ -239,8 +241,36 @@ pub enum StepBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<ToolStepResult>,
     },
-    /// Any unrecognized step type, preserved so listing and counts stay accurate.
+    /// Type 23, payload field 30 (`CortexStepCheckpoint`): a context compaction.
+    Checkpoint(CheckpointBody),
+    /// Any step type the reader does not decode; its body is not kept.
     Unknown { step_type: i64 },
+}
+
+/// Decoded `CortexStepCheckpoint` (payload field 30). Field names are from the
+/// descriptor embedded in the `agy` 1.5.20 binary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointBody {
+    /// `session_summary` (5): the model-written summary that replaces the
+    /// covered steps in later prompts.
+    pub session_summary: String,
+    /// `included_step_index_start` (11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub included_step_index_start: Option<u32>,
+    /// `included_step_index_end` (12); equal to the checkpoint's own `idx` in
+    /// the one observed sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub included_step_index_end: Option<u32>,
+    /// Text of each `captured_user_requests` entry (30); every user input
+    /// before the checkpoint, in order, in the one observed sample.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captured_user_requests: Vec<String>,
+    /// `render_latest_checkpoint` (24).
+    #[serde(default)]
+    pub render_latest_checkpoint: bool,
+    /// `total_subagent_count` (27), a proto3 `optional` with explicit presence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_subagent_count: Option<u32>,
 }
 
 /// Decoded generic tool result (`Step` field 140.2).

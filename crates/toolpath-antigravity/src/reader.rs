@@ -4,10 +4,10 @@ use crate::error::{AntigravityError, Result};
 use crate::paths::{db_stem, read_annotation_title_from_path};
 use crate::proto;
 use crate::types::{
-    Conversation, DEFAULT_TRAJECTORY_SOURCE, DEFAULT_TRAJECTORY_TYPE, DiffLine, FileEditResult,
-    GenMetadata, InvokeSubagentResult, ModelUsage, SessionMetadata, Step, StepBody, StepMetadata,
-    ToolCall, ToolStepResult, TrajectoryMetadata, TypedToolResult, step_type, strip_file_uri,
-    type_url,
+    CheckpointBody, Conversation, DEFAULT_TRAJECTORY_SOURCE, DEFAULT_TRAJECTORY_TYPE, DiffLine,
+    FileEditResult, GenMetadata, InvokeSubagentResult, ModelUsage, SessionMetadata, Step, StepBody,
+    StepMetadata, ToolCall, ToolStepResult, TrajectoryMetadata, TypedToolResult, step_type,
+    strip_file_uri, type_url,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -418,6 +418,10 @@ pub(crate) fn decode_step(
                 tool_calls: Vec::new(),
             },
         },
+        step_type::CHECKPOINT => match proto::last_bytes(&f, 30) {
+            Some(b) => StepBody::Checkpoint(decode_checkpoint(b)?),
+            None => StepBody::Checkpoint(CheckpointBody::default()),
+        },
         step_type::SYSTEM_MESSAGE => match proto::last_bytes(&f, 114) {
             Some(b) => decode_system_message(b)?,
             None => StepBody::SystemMessage {
@@ -552,6 +556,23 @@ fn decode_system_message(buf: &[u8]) -> Result<StepBody> {
     Ok(StepBody::SystemMessage { text, message_kind })
 }
 
+pub(crate) fn decode_checkpoint(buf: &[u8]) -> Result<CheckpointBody> {
+    let f = proto::fields(buf)?;
+    let mut captured_user_requests = Vec::new();
+    for req in proto::repeated_bytes(&f, 30) {
+        let rf = proto::fields(req)?;
+        captured_user_requests.push(proto::last_str(&rf, 1).unwrap_or_default());
+    }
+    Ok(CheckpointBody {
+        session_summary: proto::last_str(&f, 5).unwrap_or_default(),
+        included_step_index_start: proto::last_varint(&f, 11).map(|v| v as u32),
+        included_step_index_end: proto::last_varint(&f, 12).map(|v| v as u32),
+        captured_user_requests,
+        render_latest_checkpoint: proto::last_varint(&f, 24).is_some_and(|v| v != 0),
+        total_subagent_count: proto::last_varint(&f, 27).map(|v| v as u32),
+    })
+}
+
 fn decode_tool_step(buf: &[u8]) -> Result<StepBody> {
     let f = proto::fields(buf)?;
     let mut args = Vec::new();
@@ -658,4 +679,71 @@ fn collect_subagent_ids(steps: &[Step]) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checkpoint_payload() -> Vec<u8> {
+        let mut body = Vec::new();
+        proto::put_string(&mut body, 5, "<summary>\n### 1. Task Overview\n</summary>");
+        proto::put_varint_field(&mut body, 12, 7);
+        proto::put_varint_field(&mut body, 24, 1);
+        let mut section = Vec::new();
+        proto::put_string(&mut section, 1, "background_tasks");
+        proto::put_bytes(&mut body, 26, &section);
+        proto::put_varint_field(&mut body, 27, 0);
+        proto::put_string(&mut body, 28, "2dbe93195fef45faa1bd38a524f1b04c");
+        proto::put_string(&mut body, 29, "e70e0a82dfd2431cbf05314bee236969");
+        for text in ["first request", "second request"] {
+            let mut req = Vec::new();
+            proto::put_string(&mut req, 1, text);
+            proto::put_bytes(&mut body, 30, &req);
+        }
+
+        let mut meta = Vec::new();
+        let mut ts = Vec::new();
+        proto::put_varint_field(&mut ts, 1, 1_796_058_261);
+        proto::put_bytes(&mut meta, 1, &ts);
+        proto::put_varint_field(&mut meta, 3, 5);
+
+        let mut payload = Vec::new();
+        proto::put_varint_field(&mut payload, 1, 23);
+        proto::put_varint_field(&mut payload, 4, 3);
+        proto::put_bytes(&mut payload, 5, &meta);
+        proto::put_bytes(&mut payload, 30, &body);
+        payload
+    }
+
+    #[test]
+    fn decodes_checkpoint_step() {
+        let step = decode_step(7, 23, 3, None, None, &checkpoint_payload()).unwrap();
+        assert_eq!(step.step_type, step_type::CHECKPOINT);
+        assert_eq!(step.metadata.source, Some(5));
+        let StepBody::Checkpoint(cp) = step.body else {
+            panic!("expected a checkpoint body, got {:?}", step.body);
+        };
+        assert_eq!(
+            cp,
+            CheckpointBody {
+                session_summary: "<summary>\n### 1. Task Overview\n</summary>".into(),
+                included_step_index_start: None,
+                included_step_index_end: Some(7),
+                captured_user_requests: vec!["first request".into(), "second request".into()],
+                render_latest_checkpoint: true,
+                total_subagent_count: Some(0),
+            }
+        );
+    }
+
+    #[test]
+    fn undecoded_step_type_keeps_only_its_number() {
+        let mut payload = Vec::new();
+        proto::put_varint_field(&mut payload, 1, 33);
+        proto::put_varint_field(&mut payload, 4, 3);
+        proto::put_bytes(&mut payload, 42, b"\x0a\x05query");
+        let step = decode_step(0, 33, 3, None, None, &payload).unwrap();
+        assert!(matches!(step.body, StepBody::Unknown { step_type: 33 }));
+    }
 }

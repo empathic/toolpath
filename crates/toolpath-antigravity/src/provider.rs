@@ -3,15 +3,17 @@
 
 use crate::io::ConvoIO;
 use crate::paths::PathResolver;
+use crate::step_types::step_event_type;
 use crate::types::{
     Conversation, DiffLine, FileEditResult, ModelUsage, SessionMetadata, Step, StepBody,
-    TypedToolResult, diff_line_tag, file_edit_kind, step_status,
+    TypedToolResult, diff_line_tag, file_edit_kind, step_status, step_type,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use toolpath_convo::{
-    ConversationMeta, ConversationProvider, ConversationView, DelegatedWork, FileMutation, Item,
-    ProducerInfo, Role, SessionBase, TokenUsage, ToolCategory, ToolInvocation, ToolResult, Turn,
+    ConversationEvent, ConversationMeta, ConversationProvider, ConversationView, DelegatedWork,
+    FileMutation, Item, ProducerInfo, Role, SessionBase, TokenUsage, ToolCategory, ToolInvocation,
+    ToolResult, Turn,
 };
 
 /// Provider identity used for `path-<provider>-…` ids and dispatch.
@@ -19,6 +21,12 @@ pub const PROVIDER_ID: &str = "antigravity";
 
 /// Producer name recorded on the derived `Path`.
 pub const PRODUCER_NAME: &str = "antigravity-cli";
+
+/// `event_type` of the event a checkpoint step (type 23) becomes.
+pub const CHECKPOINT_EVENT_TYPE: &str = "step.checkpoint";
+
+/// Key of the checkpoint event's summary in `ConversationEvent::data`.
+pub const CHECKPOINT_SUMMARY_KEY: &str = "session_summary";
 
 /// Classify an Antigravity tool name into Toolpath's [`ToolCategory`] ontology.
 ///
@@ -77,8 +85,10 @@ pub fn native_name(category: ToolCategory, input: &Value) -> &'static str {
 
 /// Convert a parsed Antigravity [`Conversation`] into a [`ConversationView`].
 ///
-/// Emits only `Item::Turn` items (zero `ConversationEvent`s); no Antigravity-specific
-/// passthrough data is placed in untyped maps.
+/// User, planner and system steps become turns; tool steps join their planner
+/// turn. A checkpoint step becomes a [`CHECKPOINT_EVENT_TYPE`] event carrying
+/// its summary, and any other step type becomes an event named by
+/// [`step_event_type`] with no data. Every item is chained to the one before it.
 pub fn to_view(convo: &Conversation) -> ConversationView {
     // Build step-index -> model name and model-enum -> model name lookup tables
     // from `gen_metadata`. Preference: API-style model id (field 19) over display name (field 21).
@@ -118,7 +128,7 @@ pub fn to_view(convo: &Conversation) -> ConversationView {
         .map(|sub| (sub.id.as_str(), sub))
         .collect();
 
-    let mut turns: Vec<Turn> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
     for step in &convo.steps {
         let ts = step
             .metadata
@@ -129,7 +139,7 @@ pub fn to_view(convo: &Conversation) -> ConversationView {
 
         match &step.body {
             StepBody::UserInput { text } => {
-                turns.push(Turn {
+                items.push(Item::Turn(Turn {
                     id: turn_id,
                     parent_id: None,
                     group_id: None,
@@ -147,10 +157,10 @@ pub fn to_view(convo: &Conversation) -> ConversationView {
                     environment: None,
                     delegations: Vec::new(),
                     file_mutations: Vec::new(),
-                });
+                }));
             }
             StepBody::SystemMessage { text, .. } => {
-                turns.push(Turn {
+                items.push(Item::Turn(Turn {
                     id: turn_id,
                     parent_id: None,
                     group_id: None,
@@ -168,7 +178,7 @@ pub fn to_view(convo: &Conversation) -> ConversationView {
                     environment: None,
                     delegations: Vec::new(),
                     file_mutations: Vec::new(),
-                });
+                }));
             }
             StepBody::PlannerResponse {
                 response,
@@ -265,7 +275,7 @@ pub fn to_view(convo: &Conversation) -> ConversationView {
                     });
                 }
 
-                turns.push(Turn {
+                items.push(Item::Turn(Turn {
                     id: turn_id,
                     parent_id: None,
                     group_id: None,
@@ -284,21 +294,52 @@ pub fn to_view(convo: &Conversation) -> ConversationView {
                     environment: None,
                     delegations,
                     file_mutations,
-                });
+                }));
             }
-            // Tool steps are joined onto their originating planner turn by call id;
-            // unknown step types are skipped in the turn stream.
-            StepBody::Tool { .. } | StepBody::Unknown { .. } => {}
+            StepBody::Checkpoint(cp) => {
+                let mut data = HashMap::new();
+                data.insert(
+                    CHECKPOINT_SUMMARY_KEY.to_string(),
+                    Value::String(cp.session_summary.clone()),
+                );
+                items.push(Item::Event(ConversationEvent {
+                    id: turn_id,
+                    timestamp: ts,
+                    parent_id: None,
+                    event_type: step_event_type(step_type::CHECKPOINT),
+                    data,
+                }));
+            }
+            StepBody::Unknown { step_type } => {
+                items.push(Item::Event(ConversationEvent {
+                    id: turn_id,
+                    timestamp: ts,
+                    parent_id: None,
+                    event_type: step_event_type(*step_type),
+                    data: HashMap::new(),
+                }));
+            }
+            // Joined onto the originating planner turn by call id.
+            StepBody::Tool { .. } => {}
         }
     }
 
-    // Chain turns sequentially so `derive_path` builds a single linear main chain.
     let mut prev: Option<String> = None;
-    for turn in &mut turns {
-        turn.parent_id = prev.clone();
-        prev = Some(turn.id.clone());
+    for item in &mut items {
+        let (id, parent_id) = match item {
+            Item::Turn(t) => (&t.id, &mut t.parent_id),
+            Item::Event(e) => (&e.id, &mut e.parent_id),
+        };
+        *parent_id = prev.replace(id.clone());
     }
 
+    let turns: Vec<&Turn> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Turn(t) => Some(t),
+            Item::Event(_) => None,
+        })
+        .collect();
     let total_usage = sum_usage(&turns);
     let files_changed = extract_files_changed(&turns);
     let base = convo.working_dir().map(|wd| SessionBase {
@@ -312,7 +353,7 @@ pub fn to_view(convo: &Conversation) -> ConversationView {
         id: convo.id.clone(),
         started_at: convo.started_at(),
         last_activity: convo.last_activity(),
-        items: turns.into_iter().map(Item::Turn).collect(),
+        items,
         total_usage,
         provider_id: Some(PROVIDER_ID.to_string()),
         files_changed,
@@ -394,7 +435,7 @@ fn convert_model_usage(u: &ModelUsage) -> Option<TokenUsage> {
     })
 }
 
-fn sum_usage(turns: &[Turn]) -> Option<TokenUsage> {
+fn sum_usage(turns: &[&Turn]) -> Option<TokenUsage> {
     let mut total = TokenUsage::default();
     let mut any = false;
     for turn in turns {
@@ -433,10 +474,10 @@ fn add_usage(total: &mut TokenUsage, u: &TokenUsage) {
 }
 
 fn file_edit_to_mutation(fe: &FileEditResult, tool_id: &str) -> FileMutation {
-    let operation = if fe.kind == file_edit_kind::CREATE {
-        "add"
-    } else {
-        "update"
+    let operation = match fe.kind {
+        file_edit_kind::CREATE => "add",
+        file_edit_kind::OVERWRITE | file_edit_kind::MODIFY => "update",
+        _ => "update",
     };
     let raw_diff = build_unified_diff(&fe.path, fe.kind, &fe.lines);
     FileMutation {
@@ -563,7 +604,7 @@ pub fn build_unified_diff(path: &str, kind: u64, lines: &[DiffLine]) -> String {
     out
 }
 
-fn extract_files_changed(turns: &[Turn]) -> Vec<String> {
+fn extract_files_changed(turns: &[&Turn]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut visit = |turn: &Turn| {
@@ -718,6 +759,144 @@ fn to_convo_meta(m: SessionMetadata) -> ConversationMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{CheckpointBody, StepMetadata};
+
+    fn step(idx: i64, step_type: i64, body: StepBody) -> Step {
+        Step {
+            idx,
+            step_type,
+            status: step_status::DONE,
+            metadata: StepMetadata::default(),
+            error_details: None,
+            body,
+        }
+    }
+
+    fn planner(text: &str) -> StepBody {
+        StepBody::PlannerResponse {
+            response: text.into(),
+            thinking: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    fn conversation(steps: Vec<Step>) -> Conversation {
+        Conversation {
+            id: "c".into(),
+            steps,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn checkpoint_becomes_event_in_place_and_chained() {
+        let convo = conversation(vec![
+            step(
+                0,
+                step_type::USER_INPUT,
+                StepBody::UserInput { text: "a".into() },
+            ),
+            step(1, step_type::PLANNER_RESPONSE, planner("b")),
+            step(
+                2,
+                step_type::CHECKPOINT,
+                StepBody::Checkpoint(CheckpointBody {
+                    session_summary: "<summary>s</summary>".into(),
+                    included_step_index_end: Some(2),
+                    captured_user_requests: vec!["a".into()],
+                    render_latest_checkpoint: true,
+                    ..Default::default()
+                }),
+            ),
+            step(
+                3,
+                step_type::USER_INPUT,
+                StepBody::UserInput { text: "c".into() },
+            ),
+            step(4, step_type::PLANNER_RESPONSE, planner("d")),
+        ]);
+        let view = to_view(&convo);
+
+        let ids: Vec<&str> = view
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Turn(t) => t.id.as_str(),
+                Item::Event(e) => e.id.as_str(),
+            })
+            .collect();
+        assert_eq!(ids, ["step-0", "step-1", "step-2", "step-3", "step-4"]);
+
+        let Item::Event(event) = &view.items[2] else {
+            panic!("item 2 must be the checkpoint event");
+        };
+        assert_eq!(event.event_type, CHECKPOINT_EVENT_TYPE);
+        assert_eq!(event.parent_id.as_deref(), Some("step-1"));
+        assert_eq!(event.data.len(), 1);
+        assert_eq!(
+            event.data[CHECKPOINT_SUMMARY_KEY],
+            Value::String("<summary>s</summary>".into())
+        );
+        let Item::Turn(after) = &view.items[3] else {
+            panic!("item 3 must be a turn");
+        };
+        assert_eq!(after.parent_id.as_deref(), Some("step-2"));
+        assert_eq!(view.turns().count(), 4);
+    }
+
+    #[test]
+    fn undecoded_step_types_become_named_events_without_data() {
+        let convo = conversation(vec![
+            step(
+                0,
+                step_type::USER_INPUT,
+                StepBody::UserInput { text: "a".into() },
+            ),
+            step(1, 33, StepBody::Unknown { step_type: 33 }),
+            step(2, 999, StepBody::Unknown { step_type: 999 }),
+            step(3, step_type::PLANNER_RESPONSE, planner("b")),
+        ]);
+        let view = to_view(&convo);
+        let events: Vec<_> = view.events().collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event_type, "step.search_web");
+        assert_eq!(events[0].parent_id.as_deref(), Some("step-0"));
+        assert!(events[0].data.is_empty());
+        assert_eq!(events[1].event_type, "step.type_999");
+        assert_eq!(events[1].parent_id.as_deref(), Some("step-1"));
+        assert!(events[1].data.is_empty());
+        let last = view.turns().last().unwrap();
+        assert_eq!(last.parent_id.as_deref(), Some("step-2"));
+    }
+
+    #[test]
+    fn checkpoint_event_type_is_the_step_type_name() {
+        assert_eq!(
+            step_event_type(step_type::CHECKPOINT),
+            CHECKPOINT_EVENT_TYPE
+        );
+    }
+
+    #[test]
+    fn file_edit_overwrite_is_an_update() {
+        let fe = FileEditResult {
+            kind: file_edit_kind::OVERWRITE,
+            path: "/w/a.txt".into(),
+            lines: vec![
+                DiffLine {
+                    text: "old".into(),
+                    tag: diff_line_tag::REMOVED,
+                },
+                DiffLine {
+                    text: "new".into(),
+                    tag: diff_line_tag::ADDED,
+                },
+            ],
+        };
+        let m = file_edit_to_mutation(&fe, "call_1");
+        assert_eq!(m.operation.as_deref(), Some("update"));
+        assert!(m.raw_diff.unwrap().contains("-old\n+new\n"));
+    }
 
     #[test]
     fn tool_category_and_native_name_round_trip() {
