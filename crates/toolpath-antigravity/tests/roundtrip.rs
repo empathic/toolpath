@@ -2,9 +2,10 @@ use chrono::{TimeZone, Utc};
 use tempfile::TempDir;
 use toolpath::v1::{Graph, PATH_KIND_AGENT_CODING_SESSION};
 use toolpath_antigravity::{
-    AntigravityConvo, AntigravityError, AntigravityProjector, Conversation, ConversationReader,
-    DiffLine, FileEditResult, GenMetadata, InvokeSubagentResult, ModelUsage, PathResolver, Step,
-    StepBody, StepMetadata, ToolCall, ToolStepResult, TrajectoryMetadata, TypedToolResult,
+    AntigravityConvo, AntigravityError, AntigravityProjector, CHECKPOINT_EVENT_TYPE,
+    CHECKPOINT_SUMMARY_KEY, CheckpointBody, Conversation, ConversationReader, DiffLine,
+    FileEditResult, GenMetadata, InvokeSubagentResult, ModelUsage, PathResolver, Step, StepBody,
+    StepMetadata, ToolCall, ToolStepResult, TrajectoryMetadata, TypedToolResult,
     derive::{DeriveConfig, derive_path},
     to_view,
     types::{
@@ -13,7 +14,7 @@ use toolpath_antigravity::{
     },
     write_conversation_db, write_conversation_tree,
 };
-use toolpath_convo::{ConversationProjector, Role, extract_conversation};
+use toolpath_convo::{ConversationProjector, Item, Role, extract_conversation};
 
 fn build_rich_conversation() -> Conversation {
     let t0 = Utc.with_ymd_and_hms(2026, 11, 28, 10, 0, 0).unwrap();
@@ -350,7 +351,7 @@ fn full_sqlite_to_path_to_sqlite_roundtrip_and_survival() {
     assert_eq!(
         view1.events().count(),
         0,
-        "provider must not emit ConversationEvent passthrough items"
+        "a conversation with no checkpoint or undecoded step yields no events"
     );
     assert_eq!(
         view1.base.as_ref().unwrap().working_dir.as_deref(),
@@ -528,11 +529,226 @@ fn unknown_step_and_missing_tool_result_are_handled_gracefully() {
     ));
 
     let view = to_view(&read);
+    let events: Vec<_> = view.events().collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "step.type_999");
+    assert!(events[0].data.is_empty());
     let turns: Vec<_> = view.turns().collect();
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].role, Role::Assistant);
     assert_eq!(turns[0].tool_uses.len(), 1);
     assert!(turns[0].tool_uses[0].result.is_none());
+}
+
+fn checkpoint_conversation() -> Conversation {
+    let t = |s| Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, s).unwrap();
+    let call = ToolCall {
+        id: "call_1".into(),
+        name: "read_file".into(),
+        arguments_json: r#"{"Path":"/work/demo/notes.txt"}"#.into(),
+    };
+    let meta = |ts, source| StepMetadata {
+        created_at: Some(ts),
+        source: Some(source),
+        ..Default::default()
+    };
+    let steps = vec![
+        Step {
+            idx: 0,
+            step_type: step_type::USER_INPUT,
+            status: step_status::DONE,
+            metadata: meta(t(0), step_source::USER),
+            error_details: None,
+            body: StepBody::UserInput {
+                text: "Read notes.txt.".into(),
+            },
+        },
+        Step {
+            idx: 1,
+            step_type: step_type::PLANNER_RESPONSE,
+            status: step_status::DONE,
+            metadata: meta(t(5), step_source::MODEL),
+            error_details: None,
+            body: StepBody::PlannerResponse {
+                response: "Reading.".into(),
+                thinking: None,
+                tool_calls: vec![call.clone()],
+            },
+        },
+        Step {
+            idx: 2,
+            step_type: step_type::TOOL,
+            status: step_status::DONE,
+            metadata: StepMetadata {
+                tool_call: Some(call),
+                ..meta(t(6), step_source::MODEL)
+            },
+            error_details: None,
+            body: StepBody::Tool {
+                args: vec![("Path".into(), "/work/demo/notes.txt".into())],
+                result: Some(ToolStepResult {
+                    text: Some("1: notes".into()),
+                    typed: None,
+                }),
+            },
+        },
+        Step {
+            idx: 3,
+            step_type: step_type::CHECKPOINT,
+            status: step_status::DONE,
+            metadata: meta(t(20), step_source::SYSTEM),
+            error_details: None,
+            body: StepBody::Checkpoint(CheckpointBody {
+                session_summary: "<summary>\n### 1. Task Overview\n- Read notes.txt.\n</summary>"
+                    .into(),
+                included_step_index_start: None,
+                included_step_index_end: Some(3),
+                captured_user_requests: vec!["Read notes.txt.".into()],
+                render_latest_checkpoint: true,
+                total_subagent_count: Some(0),
+            }),
+        },
+        Step {
+            idx: 4,
+            step_type: 33,
+            status: step_status::DONE,
+            metadata: meta(t(25), step_source::MODEL),
+            error_details: None,
+            body: StepBody::Unknown { step_type: 33 },
+        },
+        Step {
+            idx: 5,
+            step_type: step_type::USER_INPUT,
+            status: step_status::DONE,
+            metadata: meta(t(30), step_source::USER),
+            error_details: None,
+            body: StepBody::UserInput {
+                text: "Now summarise it.".into(),
+            },
+        },
+        Step {
+            idx: 6,
+            step_type: step_type::PLANNER_RESPONSE,
+            status: step_status::DONE,
+            metadata: meta(t(35), step_source::MODEL),
+            error_details: None,
+            body: StepBody::PlannerResponse {
+                response: "It holds one line.".into(),
+                thinking: None,
+                tool_calls: vec![],
+            },
+        },
+    ];
+    Conversation {
+        id: "55555555-5555-4555-8555-555555555555".into(),
+        trajectory_id: "66666666-6666-4666-8666-666666666666".into(),
+        trajectory_type: DEFAULT_TRAJECTORY_TYPE,
+        source: DEFAULT_TRAJECTORY_SOURCE,
+        metadata: TrajectoryMetadata {
+            workspace_uris: vec!["file:///work/demo".into()],
+            created_at: Some(t(0)),
+            ..Default::default()
+        },
+        steps,
+        gen_metadata: vec![],
+        title: None,
+        subagents: vec![],
+        db_path: None,
+    }
+}
+
+#[test]
+fn checkpoint_survives_read_view_project_read() {
+    let dir1 = TempDir::new().unwrap();
+    let db1 = dir1.path().join("in.db");
+    write_conversation_db(&checkpoint_conversation(), &db1).unwrap();
+    let read1 = ConversationReader::read_db(&db1).unwrap();
+
+    let view1 = to_view(&read1);
+    let kinds: Vec<String> = view1
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Turn(t) => t.role.to_string(),
+            Item::Event(e) => e.event_type.clone(),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user",
+            "assistant",
+            CHECKPOINT_EVENT_TYPE,
+            "step.search_web",
+            "user",
+            "assistant"
+        ]
+    );
+
+    let path = derive_path(&read1, &DeriveConfig::default());
+    let json = Graph::from_path(path).to_json().unwrap();
+    let reparsed = Graph::from_json(&json).unwrap();
+    let extracted = extract_conversation(reparsed.single_path().unwrap());
+    let checkpoint_event = extracted
+        .events()
+        .find(|e| e.event_type == CHECKPOINT_EVENT_TYPE)
+        .expect("checkpoint event survives the path");
+    assert_eq!(
+        checkpoint_event.data[CHECKPOINT_SUMMARY_KEY],
+        serde_json::Value::String(
+            "<summary>\n### 1. Task Overview\n- Read notes.txt.\n</summary>".into()
+        )
+    );
+
+    let projected = AntigravityProjector::new().project(&extracted).unwrap();
+    let dir2 = TempDir::new().unwrap();
+    let db2 = dir2.path().join("out.db");
+    write_conversation_db(&projected, &db2).unwrap();
+    let read2 = ConversationReader::read_db(&db2).unwrap();
+
+    let types: Vec<i64> = read2.steps.iter().map(|s| s.step_type).collect();
+    assert_eq!(
+        types,
+        [
+            step_type::USER_INPUT,
+            step_type::PLANNER_RESPONSE,
+            step_type::TOOL,
+            step_type::CHECKPOINT,
+            step_type::USER_INPUT,
+            step_type::PLANNER_RESPONSE,
+        ],
+        "the checkpoint keeps its place; the undecoded step is not written back"
+    );
+    let checkpoint = &read2.steps[3];
+    assert_eq!(checkpoint.status, step_status::DONE);
+    assert_eq!(checkpoint.metadata.source, Some(step_source::SYSTEM));
+    assert_eq!(
+        checkpoint.metadata.created_at,
+        Some(Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 20).unwrap())
+    );
+    let StepBody::Checkpoint(cp) = &checkpoint.body else {
+        panic!("step 3 must decode as a checkpoint");
+    };
+    assert_eq!(
+        cp,
+        &CheckpointBody {
+            session_summary: "<summary>\n### 1. Task Overview\n- Read notes.txt.\n</summary>"
+                .into(),
+            included_step_index_start: None,
+            included_step_index_end: Some(3),
+            captured_user_requests: vec!["Read notes.txt.".into()],
+            render_latest_checkpoint: true,
+            total_subagent_count: None,
+        }
+    );
+
+    let view2 = to_view(&read2);
+    let events2: Vec<_> = view2.events().collect();
+    assert_eq!(events2.len(), 1);
+    assert_eq!(events2[0].data, checkpoint_event.data);
+    let turns1: Vec<_> = view1.turns().map(|t| (&t.role, &t.text)).collect();
+    let turns2: Vec<_> = view2.turns().map(|t| (&t.role, &t.text)).collect();
+    assert_eq!(turns1, turns2);
 }
 
 #[test]

@@ -6,6 +6,8 @@
 //! - All seven tables created with verbatim DDL + `PRAGMA user_version = 1`.
 //! - `trajectory_meta.cascade_id` equals the `.db` filename stem.
 //! - `steps.step_type` and `steps.metadata` mirror payload fields 1 and 5.
+//! - A [`CHECKPOINT_EVENT_TYPE`] event is written as a checkpoint step (type 23);
+//!   no other event is written.
 //! - Sub-agent delegations with turns are projected as child [`Conversation`]s
 //!   with `parent_conversation_id`, `root_conversation_id`, and `nesting_depth`,
 //!   written alongside the parent by [`write_conversation_tree`].
@@ -13,12 +15,13 @@
 
 use crate::error::{AntigravityError, Result};
 use crate::proto;
-use crate::provider::{native_name, tool_category};
+use crate::provider::{CHECKPOINT_EVENT_TYPE, CHECKPOINT_SUMMARY_KEY, native_name, tool_category};
 use crate::types::{
-    Conversation, DEFAULT_PROJECT_ID, DEFAULT_TRAJECTORY_SOURCE, DEFAULT_TRAJECTORY_TYPE, DiffLine,
-    FileEditResult, GenMetadata, InvokeSubagentResult, ModelUsage, Step, StepBody, StepMetadata,
-    ToolCall, ToolStepResult, TrajectoryMetadata, TypedToolResult, diff_line_tag, file_edit_kind,
-    step_source, step_status, step_type, to_file_uri, type_url,
+    CheckpointBody, Conversation, DEFAULT_PROJECT_ID, DEFAULT_TRAJECTORY_SOURCE,
+    DEFAULT_TRAJECTORY_TYPE, DiffLine, FileEditResult, GenMetadata, InvokeSubagentResult,
+    ModelUsage, Step, StepBody, StepMetadata, ToolCall, ToolStepResult, TrajectoryMetadata,
+    TypedToolResult, diff_line_tag, file_edit_kind, step_source, step_status, step_type,
+    to_file_uri, type_url,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
@@ -26,8 +29,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use toolpath_convo::{
-    ConversationProjector, ConversationView, DelegatedWork, FileMutation, Role, TokenUsage,
-    ToolCategory, Turn,
+    ConversationEvent, ConversationProjector, ConversationView, DelegatedWork, FileMutation, Item,
+    Role, TokenUsage, ToolCategory, Turn,
 };
 
 /// Verbatim seven-table DDL created by `agy` 1.5.18 / 1.5.19.
@@ -43,6 +46,12 @@ CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT "main",`data` blob,PR
 CREATE TABLE `battle_mode_infos` (`idx` integer,`data` blob,PRIMARY KEY (`idx`));
 PRAGMA user_version = 1;
 "#;
+
+#[derive(Clone, Copy)]
+enum Entry<'a> {
+    Turn(&'a Turn),
+    Event(&'a ConversationEvent),
+}
 
 /// Projects a [`ConversationView`] into a native Antigravity [`Conversation`]
 /// (including any folded child sub-agent conversations).
@@ -81,7 +90,7 @@ impl AntigravityProjector {
         nesting_depth: u32,
         working_dir: Option<String>,
         started_at: Option<DateTime<Utc>>,
-        turns: &[Turn],
+        entries: &[Entry<'_>],
     ) -> Conversation {
         let mut steps: Vec<Step> = Vec::new();
         let mut gen_metadata: Vec<GenMetadata> = Vec::new();
@@ -94,10 +103,25 @@ impl AntigravityProjector {
             .unwrap_or_default();
 
         let first_ts = started_at
-            .or_else(|| turns.iter().find_map(|t| parse_ts(&t.timestamp)))
+            .or_else(|| {
+                entries.iter().find_map(|e| match e {
+                    Entry::Turn(t) => parse_ts(&t.timestamp),
+                    Entry::Event(ev) => parse_ts(&ev.timestamp),
+                })
+            })
             .or_else(|| Some(Utc::now()));
 
-        for turn in turns {
+        for entry in entries {
+            let turn = match entry {
+                Entry::Turn(turn) => *turn,
+                Entry::Event(event) => {
+                    let ts = parse_ts(&event.timestamp).or(first_ts);
+                    if let Some(step) = checkpoint_step(event, &steps, ts) {
+                        steps.push(step);
+                    }
+                    continue;
+                }
+            };
             let ts = parse_ts(&turn.timestamp).or(first_ts);
             match &turn.role {
                 Role::User => {
@@ -211,7 +235,7 @@ impl AntigravityProjector {
                                         nesting_depth + 1,
                                         working_dir.clone(),
                                         ts,
-                                        &d.turns,
+                                        &turn_entries(&d.turns),
                                     );
                                     subagents.push(child);
                                 }
@@ -296,7 +320,7 @@ impl AntigravityProjector {
                                 nesting_depth + 1,
                                 working_dir.clone(),
                                 ts,
-                                &d.turns,
+                                &turn_entries(&d.turns),
                             );
                             subagents.push(child);
                         }
@@ -410,7 +434,14 @@ impl ConversationProjector for AntigravityProjector {
             .working_dir
             .clone()
             .or_else(|| view.base.as_ref().and_then(|b| b.working_dir.clone()));
-        let turns: Vec<Turn> = view.turns().cloned().collect();
+        let entries: Vec<Entry<'_>> = view
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Turn(t) => Entry::Turn(t),
+                Item::Event(e) => Entry::Event(e),
+            })
+            .collect();
         Ok(self.project_turns(
             id.clone(),
             id,
@@ -418,7 +449,7 @@ impl ConversationProjector for AntigravityProjector {
             0,
             working_dir,
             view.started_at,
-            &turns,
+            &entries,
         ))
     }
 }
@@ -660,7 +691,31 @@ fn encode_step(step: &Step, meta_bytes: &[u8], err_bytes: Option<&[u8]>) -> Vec<
             }
             proto::put_bytes(&mut out, 140, &body);
         }
-        StepBody::Checkpoint(_) | StepBody::Unknown { .. } => {}
+        StepBody::Checkpoint(cp) => {
+            let mut body = Vec::new();
+            if !cp.session_summary.is_empty() {
+                proto::put_string(&mut body, 5, &cp.session_summary);
+            }
+            if let Some(n) = cp.included_step_index_start.filter(|&n| n > 0) {
+                proto::put_varint_field(&mut body, 11, u64::from(n));
+            }
+            if let Some(n) = cp.included_step_index_end.filter(|&n| n > 0) {
+                proto::put_varint_field(&mut body, 12, u64::from(n));
+            }
+            if cp.render_latest_checkpoint {
+                proto::put_varint_field(&mut body, 24, 1);
+            }
+            if let Some(n) = cp.total_subagent_count {
+                proto::put_varint_field(&mut body, 27, u64::from(n));
+            }
+            for text in &cp.captured_user_requests {
+                let mut req = Vec::new();
+                proto::put_string(&mut req, 1, text);
+                proto::put_bytes(&mut body, 30, &req);
+            }
+            proto::put_bytes(&mut out, 30, &body);
+        }
+        StepBody::Unknown { .. } => {}
     }
     out
 }
@@ -821,6 +876,51 @@ fn encode_gen_metadata(gm: &GenMetadata) -> Vec<u8> {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
+
+fn turn_entries(turns: &[Turn]) -> Vec<Entry<'_>> {
+    turns.iter().map(Entry::Turn).collect()
+}
+
+/// The checkpoint step for a [`CHECKPOINT_EVENT_TYPE`] event, placed after `steps`.
+fn checkpoint_step(
+    event: &ConversationEvent,
+    steps: &[Step],
+    ts: Option<DateTime<Utc>>,
+) -> Option<Step> {
+    if event.event_type != CHECKPOINT_EVENT_TYPE {
+        return None;
+    }
+    let summary = event.data.get(CHECKPOINT_SUMMARY_KEY)?.as_str()?;
+    let idx = steps.len() as i64;
+    let captured_user_requests = steps
+        .iter()
+        .filter_map(|s| match &s.body {
+            StepBody::UserInput { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    Some(Step {
+        idx,
+        step_type: step_type::CHECKPOINT,
+        status: step_status::DONE,
+        metadata: StepMetadata {
+            created_at: ts,
+            source: Some(step_source::SYSTEM),
+            tool_call: None,
+            model_usage: None,
+            generator_model: None,
+        },
+        error_details: None,
+        body: StepBody::Checkpoint(CheckpointBody {
+            session_summary: summary.to_string(),
+            included_step_index_start: None,
+            included_step_index_end: Some(idx as u32),
+            captured_user_requests,
+            render_latest_checkpoint: true,
+            total_subagent_count: None,
+        }),
+    })
+}
 
 fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
     if s.is_empty() {
