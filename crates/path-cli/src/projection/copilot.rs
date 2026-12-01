@@ -12,15 +12,25 @@ pub(crate) fn build_copilot_session(
     path: &toolpath::v1::Path,
     project_dir: &std::path::Path,
 ) -> Result<toolpath_copilot::Session> {
+    build_copilot_session_with_id(path, project_dir, None)
+}
+
+/// [`build_copilot_session`] with the session id given; `None` derives it from the
+/// document ([`toolpath_copilot::project::session_id_for`]: the same document, the same id).
+fn build_copilot_session_with_id(
+    path: &toolpath::v1::Path,
+    project_dir: &std::path::Path,
+    id: Option<String>,
+) -> Result<toolpath_copilot::Session> {
     use toolpath_convo::ConversationProjector;
     let project_dir = std::fs::canonicalize(project_dir)
         .with_context(|| format!("resolve project path {}", project_dir.display()))?;
     let cwd_str = project_dir.to_string_lossy().to_string();
 
     let mut view = toolpath_convo::extract_conversation(path);
-    // Fresh session id so we never clobber an existing Copilot session; root
+    // The id comes from the document, so exporting it twice names one session; root
     // the session at the resume directory.
-    view.id = uuid::Uuid::new_v4().to_string();
+    view.id = id.unwrap_or_else(|| toolpath_copilot::project::session_id_for(&view.id));
     let base = view.base.get_or_insert_with(Default::default);
     base.working_dir = Some(cwd_str);
 
