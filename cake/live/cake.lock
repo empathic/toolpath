@@ -1,0 +1,73 @@
+plan_sha256 = "2f9e45a8ed2a8f4a1b59ac74fc491e0cfc1da814178df1a126756ba435496faf"
+base = "05aae5c73134a6995404a86364a98359a560ab9a"
+wip = "73dbd8f24bbe0d3b2521fdb036d71c867213c396"
+final_tree = "4d4ad415955752307f5ed2cc42400ffe49463a46"
+
+[[steps]]
+owner = "pr/02-goldens-core"
+tree = "b9337ecd73143d3bb33b4e81b647c678754fd007"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/06-resume-fixes"
+tree = "e26be1dc877ac5763e7f2f47423287ff1a1fc39f"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/08-resume-opencode"
+tree = "6de4bf3834c190a8e2b9ec5efca15179e38b3585"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/09-antigravity-format"
+tree = "b988554c694130585bdd4d1b429f180b9bbd59d0"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/11-harness-formats"
+tree = "645561f93861ef4a30fc669edfeb3f9d993fe805"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/13-webmock"
+tree = "d50b0a0f821a1ffae83209397ab4c02f1e11843e"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/14-claims-audit"
+tree = "c02272449aff971d766b54bab5c77aa2a3997a76"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/15-no-secrets"
+tree = "f0c5339d9f1f3acaafe3f489e66fd380b9c8c1bf"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/07-insta-goldens"
+tree = "3794d84c05c3a55f9247c472439751e6d7ddece6"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/12-goldens-all-harnesses"
+tree = "4b2a38335236f9cf416134ec600feb379f9a15b7"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/119-verify-quickstart"
+tree = "96350e5c5f38dd7ce6b34f7148cf23f1e902fbd7"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/118-ci-hardening"
+tree = "6753e97252b728053b776b9edcaef2348f63f2e7"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/120-ci-contract"
+tree = "6306870dec6e811e1c9ec949f9bda47cee3da58c"
+baked = 1796157223
+
+[[steps]]
+owner = "fridge"
+tree = "4d4ad415955752307f5ed2cc42400ffe49463a46"
