@@ -1,11 +1,11 @@
-plan_sha256 = "2f9e45a8ed2a8f4a1b59ac74fc491e0cfc1da814178df1a126756ba435496faf"
+plan_sha256 = "bf57d4953aae90c3159346e6c0174f9f7ed13fd3013a86cf518034b210396ba0"
 base = "05aae5c73134a6995404a86364a98359a560ab9a"
-wip = "73dbd8f24bbe0d3b2521fdb036d71c867213c396"
-final_tree = "4d4ad415955752307f5ed2cc42400ffe49463a46"
+wip = "f54faf68af8f0724198f2a05a6d533889e65be26"
+final_tree = "80ea2b71ed8ed7b9e24604cf8b95913a6f757737"
 
 [[steps]]
 owner = "pr/02-goldens-core"
-tree = "b9337ecd73143d3bb33b4e81b647c678754fd007"
+tree = "09857a5131414f199c1a1f129d08001f3ca61ef7"
 baked = 1796157223
 
 [[steps]]
@@ -25,49 +25,54 @@ baked = 1796157223
 
 [[steps]]
 owner = "pr/11-harness-formats"
-tree = "645561f93861ef4a30fc669edfeb3f9d993fe805"
+tree = "a3b0852997eb6d79d9e776637fa44e3dcb159200"
 baked = 1796157223
 
 [[steps]]
 owner = "pr/13-webmock"
-tree = "d50b0a0f821a1ffae83209397ab4c02f1e11843e"
+tree = "e8b77ae9fa17836287c2a7c58dc44a13e9fab39d"
 baked = 1796157223
 
 [[steps]]
 owner = "pr/14-claims-audit"
-tree = "c02272449aff971d766b54bab5c77aa2a3997a76"
+tree = "e5a86457854feb0ed84cea50cc69d909d3bb5127"
 baked = 1796157223
 
 [[steps]]
 owner = "pr/15-no-secrets"
-tree = "f0c5339d9f1f3acaafe3f489e66fd380b9c8c1bf"
+tree = "1b61adf144d83903990104881aaa2d73a59f32a0"
 baked = 1796157223
 
 [[steps]]
 owner = "pr/07-insta-goldens"
-tree = "3794d84c05c3a55f9247c472439751e6d7ddece6"
+tree = "ba170efbb18ca99bb7a87a90c1231e45933ec006"
 baked = 1796157223
 
 [[steps]]
 owner = "pr/12-goldens-all-harnesses"
-tree = "4b2a38335236f9cf416134ec600feb379f9a15b7"
+tree = "8eab286cfc1bfe2b26a70549ed9496d6f391ddd8"
 baked = 1796157223
 
 [[steps]]
 owner = "pr/119-verify-quickstart"
-tree = "96350e5c5f38dd7ce6b34f7148cf23f1e902fbd7"
-baked = 1796157223
-
-[[steps]]
-owner = "pr/118-ci-hardening"
-tree = "6753e97252b728053b776b9edcaef2348f63f2e7"
+tree = "38da87f8a51a1a389a6eb26e2b9332c6e217dbbd"
 baked = 1796157223
 
 [[steps]]
 owner = "pr/120-ci-contract"
-tree = "6306870dec6e811e1c9ec949f9bda47cee3da58c"
+tree = "9089073f415b8f26e701f4e99a4a98c1cadfcbe4"
 baked = 1796157223
 
 [[steps]]
+owner = "pr/118-ci-hardening"
+tree = "4a0e4847d349cf6856ab46371668b311f2cb92c0"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/16-antigravity-adapter"
+tree = "9979c5fa1d12176d37535934ce1f3b1110a0f8ae"
+baked = 1796157843
+
+[[steps]]
 owner = "fridge"
-tree = "4d4ad415955752307f5ed2cc42400ffe49463a46"
+tree = "80ea2b71ed8ed7b9e24604cf8b95913a6f757737"
