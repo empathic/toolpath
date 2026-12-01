@@ -2,6 +2,21 @@
 
 All notable changes to the Toolpath workspace are documented here.
 
+## toolpath-antigravity 0.1.0 — unreleased
+
+A new crate for Antigravity CLI (`agy`), the agent Google moved individual
+Gemini CLI accounts to.
+
+- **`toolpath-antigravity`** (new): reads the flat
+  `~/.gemini/antigravity-cli/conversations/` store (SQLite with protobuf
+  blobs, or one serialized message on older builds), implements
+  `ConversationProvider`, and derives a `Path` through `toolpath-convo`.
+  `AntigravityProjector` implements `ConversationProjector` and writes the
+  conversation database, its summaries row and the last-conversations cache.
+  Fixtures are under `test-fixtures/antigravity/`.
+- **`path-cli`**: builds the provider into `HarnessBundle`, unused for now.
+  There is no `--harness antigravity` and no artifact type yet.
+
 ## cursor-agent resume target — unreleased
 
 `path resume --harness cursor-agent` writes the Cursor CLI's chat store for

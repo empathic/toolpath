@@ -31,7 +31,7 @@ done
 
 SANDBOX="$(mktemp -d)"
 cleanup() {
-    [ -n "${PB_PID:-}" ] && kill "$PB_PID" 2>/dev/null || true
+    if [ -n "${PB_PID:-}" ]; then kill "$PB_PID" 2>/dev/null || true; fi
     rm -rf "$SANDBOX"
 }
 trap cleanup EXIT
@@ -154,8 +154,8 @@ p() { "$PATH_BIN" "$@"; }
 # store is a database or keyed index (Gemini CLI, opencode, Cursor).
 PROJ="$SANDBOX/proj"
 mkdir -p "$PROJ"
-claude_cwd="$(grep -o '"cwd":"[^"]*"' test-fixtures/claude/convo.jsonl | head -1 | sed 's/"cwd":"\(.*\)"/\1/')"
-claude_sid="$(grep -o '"sessionId":"[^"]*"' test-fixtures/claude/convo.jsonl | head -1 | sed 's/.*:"\(.*\)"/\1/')"
+claude_cwd="$(grep -m1 -o '"cwd":"[^"]*"' test-fixtures/claude/convo.jsonl | head -1 | sed 's/"cwd":"\(.*\)"/\1/')"
+claude_sid="$(grep -m1 -o '"sessionId":"[^"]*"' test-fixtures/claude/convo.jsonl | head -1 | sed 's/.*:"\(.*\)"/\1/')"
 claude_slug="$(printf '%s' "$claude_cwd" | tr '/_.' '---')"
 mkdir -p "$HOME/.claude/projects/$claude_slug"
 cp test-fixtures/claude/convo.jsonl "$HOME/.claude/projects/$claude_slug/$claude_sid.jsonl"
@@ -170,7 +170,7 @@ pi_dir="--$(printf '%s' "${pi_cwd#/}" | tr '/' '-')--"
 mkdir -p "$HOME/.pi/agent/sessions/$pi_dir"
 cp test-fixtures/pi/convo.jsonl "$HOME/.pi/agent/sessions/$pi_dir/2026-05-07T18-36-14-561Z_$pi_id.jsonl"
 
-copilot_sid="$(grep -o '"sessionId":"[^"]*"' test-fixtures/copilot/convo.jsonl | head -1 | sed 's/.*:"\(.*\)"/\1/')"
+copilot_sid="$(grep -m1 -o '"sessionId":"[^"]*"' test-fixtures/copilot/convo.jsonl | head -1 | sed 's/.*:"\(.*\)"/\1/')"
 mkdir -p "$HOME/.copilot/session-state/$copilot_sid"
 cp test-fixtures/copilot/convo.jsonl "$HOME/.copilot/session-state/$copilot_sid/events.jsonl"
 
