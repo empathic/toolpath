@@ -8,7 +8,9 @@ All notable changes to the Toolpath workspace are documented here.
   provenance documents from Google's Antigravity CLI (`agy`) SQLite + protobuf
   conversation databases (`~/.gemini/antigravity-cli/conversations/<uuid>.db`),
   and project Toolpath documents back into resumable SQLite databases. Verified
-  against `agy` 1.5.18 / 1.5.19 (`docs/agents/formats/antigravity.md`):
+  against `agy` 1.5.18 / 1.5.19 (`docs/agents/formats/antigravity.md`), and
+  tested on three real `agy` 1.4.8 stores from PR #387
+  (`test-fixtures/antigravity/`):
   - Hand-written protobuf wire codec (`proto.rs`) and read-only SQLite reader
     (`reader.rs`) tolerating live WAL sidecars.
   - Folds child sub-agent databases into `DelegatedWork.turns` (matching

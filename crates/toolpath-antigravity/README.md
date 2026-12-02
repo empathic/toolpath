@@ -5,8 +5,9 @@ Google's Antigravity CLI (`agy`) conversations, and project Toolpath documents
 back into Antigravity conversation databases.
 
 > **Preview provider:** `agy` is a closed-source binary whose on-disk format
-> evolves rapidly. This crate is verified against `agy` 1.5.18 / 1.5.19 on macOS
-> (see `docs/agents/formats/antigravity.md`).
+> evolves rapidly. This crate is verified against `agy` 1.5.18 / 1.5.19 on macOS,
+> and its tests read three real `agy` 1.4.8 stores captured on Linux
+> (`test-fixtures/antigravity/`; see `docs/agents/formats/antigravity.md`).
 
 ## Overview
 

@@ -42,11 +42,18 @@ checkpoint step, the step type table and the 1.5.20 survey on **`agy`
    responses, 1 checkpoint, 130 system messages, 659 tool steps). Counts
    from this survey say "1.5.20 survey"; other counts are from the
    1.5.18 / 1.5.19 samples.
+6. Three stores written by `agy` 1.4.8 on Linux aarch64, captured by the
+   author of PR #387 and committed under `test-fixtures/antigravity/`
+   (`plain`, `tool`, `multi`; 19 steps in all). How they were captured
+   and the JSON envelope `agy` printed for each run are in
+   `test-fixtures/antigravity/SOURCE.md`. We decoded them with `protoc
+   --decode_raw`. Counts from them say "1.4.8 fixtures"; see
+   [`agy` 1.4.8](#agy-148).
 
 Every claim carries one of these tags:
 
 - **observed**: read from the store, with counts (the 1.5.18 / 1.5.19
-  samples, or the 1.5.20 survey where it says so);
+  samples, the 1.5.20 survey, or the 1.4.8 fixtures where it says so);
 - **spike**: verified by a headless resume run of 1.5.18;
 - **binary**: name from the 1.1.13 binary's descriptors as reported by
   the earlier draft (not verified by us);
@@ -65,7 +72,9 @@ Not verified:
   covered steps with the summary), and which checkpoint body fields it
   needs for that. A projected database with a checkpoint was loaded by
   `agy` 1.5.20 at startup, but the resume stopped at sign-in (see
-  [writing a checkpoint](#writing-a-checkpoint));
+  [writing a checkpoint](#writing-a-checkpoint)); the API-key sign-in
+  used on 1.4.8 (see [resume and headless usage](#resume-and-headless-usage))
+  has not been tried on 1.5.x;
 - checkpoints beyond the one sample: whether `included_step_index_end`
   always equals the checkpoint's own `idx`, whether
   `captured_user_requests` holds every earlier user input or only those
@@ -85,8 +94,9 @@ Not verified:
 - what `agy` checks when it loads a written database at startup: 1.5.20
   loads one and builds its summaries row before signing in, with no model
   request (one run), but a load that succeeds there is not a resume;
-- any `agy` version other than 1.5.18 / 1.5.19 / 1.5.20, and Linux or
-  Windows paths.
+- any `agy` version other than 1.5.18 / 1.5.19 / 1.5.20, except what
+  the three small 1.4.8 fixtures show; Linux paths beyond those
+  fixtures; Windows paths.
 
 `agy` changes quickly (1.1.13 in October 2026, 1.5.18/1.5.19 in November
 2026, 1.5.20 and 1.5.21 by 2026-12-01). `agy` updates itself: a run in a
@@ -408,9 +418,10 @@ and 115 are not assigned.
 ```
 
 Five of these occur in the store (observed): 14, 15, 23, 101 and 132.
-A reader decodes those five. Any other number is surfaced as an event
-named `step.<name>` (lowercase, prefix removed), or `step.type_<n>` for a
-number the table does not list, with no data; see
+The 1.4.8 fixtures add 17 `ERROR_MESSAGE` (see [`agy` 1.4.8](#agy-148)).
+A reader decodes the first five. Any other number is surfaced as an
+event named `step.<name>` (lowercase, prefix removed), or
+`step.type_<n>` for a number the table does not list, with no data; see
 [field survival](#field-survival).
 
 A step whose payload does not parse (or, for a row with no payload, whose
@@ -898,6 +909,53 @@ samples on 1.5.19):
   and `agent_message` system steps (2, one of them the child's prompt)
   carry messages between conversations (inferred from their fields).
 
+## `agy` 1.4.8
+
+The three 1.4.8 fixtures (`test-fixtures/antigravity/`, see
+[sourcing](#sourcing-posture)) hold 19 steps: 4 user inputs, 4 planner
+responses, 1 tool step (`read_file`), 1 system message and 9 type-17
+error steps. This crate's reader reads them without change, and in each
+the summed step usage equals the `input_tokens` and `output_tokens` of
+the envelope `agy` printed (`crates/toolpath-antigravity/tests/real_fixture.rs`).
+Compared with the 1.5.x tables above (1.4.8 fixtures):
+
+- The same: the conversation database DDL, `user_version` 1 and WAL
+  mode; `trajectory_meta` type 4 and source 17; the user input (19),
+  planner (20), system message (114) and tool (140) body layouts, with
+  the user text at field 2 and field 1 unset; usage fields 1, 2, 3, 7 and
+  10; the `ReadFile` typed result; the tool step joined to its call by
+  id; the kindless restart notice as a system step after a
+  `--conversation` resume (`multi`).
+- Type 17 `ERROR_MESSAGE` occurs: 9 steps, none in the 1.5.18 / 1.5.19
+  sample or the 1.5.20 survey. Source 5, status 3, body field 24:
+  `{3 {1 short message, 2 error text, 3 error text with a stack trace,
+  6 "<trajectory id>-<n>", 7 HTTP status, 9 error text}, 5 varint}`. In
+  `plain`, `agy` wrote one per retry of a 503 between the user input and
+  the answer (8 steps, "API error (attempt N)" for N 1 to 8, inner fields
+  2 and 6 only); in `multi`, one for the 429 that ended the run (all six
+  inner fields, field 5 = 1). The reader does not decode it; it becomes a
+  `step.error_message` event with no data.
+- The `render_info` column is set on the tool step, byte-equal to its
+  result field 2.3 (1/1; NULL in 480/480 on 1.5.18).
+- The planner step with a tool call carries a signature on field 14 and
+  another on the call's field 7 (1/1); in the 1.5.18 / 1.5.19 sample a
+  step never has both. The three planner steps without calls carry field
+  14 only.
+- Absent here, set on 1.5.18 / 1.5.19: planner field 15 (0/4; 186/186
+  there); usage fields 6, 8, 11 and 12 (0/4; 186/186 there); trajectory
+  blob field 25 (0/3; 41/41 there), field 15 (0/3; 40/41 there) and
+  workspace field 1.2 (0/3; 41/41 there), so the blob's field 1 is
+  `{1 uri, 3 ""}`.
+- No usage has thinking tokens, so `output_tokens` equals
+  `response_output_tokens` (4/4).
+- `conversation_summaries.db` has `user_version` 3 and the same
+  `conversation_summaries` DDL, and none of the other tables
+  (`conversation_parents`, `search_schema_version`, the FTS index).
+- Model enum 1073, `gen_metadata` id `gemini-3.6-flash`, display name
+  `Gemini 3.6 Flash (Low)`, for runs with `--model gemini-3.6-flash-low`.
+  `multi` has a second `gen_metadata` row for the failed generation, with
+  no usage, no step indices, and the error text in field 5.
+
 ## Writing a compatible database
 
 Verified by the spikes (headless, `agy` 1.5.18). A projector must create
@@ -1018,6 +1076,12 @@ replaying history. So whether `agy` replaces the covered steps with the
 written summary, and whether it needs `included_step_index_end`,
 `captured_user_requests` or `render_latest_checkpoint` for that, is not
 verified.
+
+The run used no API key. The headless sign-in that PR #387 used on 1.4.8
+(`"modelProvider": "gemini"` in the throwaway `HOME`'s
+`antigravity-cli/settings.json` plus `GEMINI_API_KEY`; see
+[resume and headless usage](#resume-and-headless-usage)) has not been
+tried for this check, or on any 1.5.x.
 
 ## Field survival
 
@@ -1156,7 +1220,20 @@ string-keyed map. Resume works without every field in the third group
 - Sign-in is an interactive Google OAuth flow stored in the OS keychain,
   so `HOME` override alone isolates the store but not the credentials
   (docs). The spikes ran with an overridden `HOME` and the keychain
-  sign-in of the machine (spike). `agy` cannot run in CI.
+  sign-in of the machine (spike). On 1.5.20 a run in a throwaway `HOME`
+  stopped at interactive sign-in (see
+  [writing a checkpoint](#writing-a-checkpoint)).
+- Headless sign-in with an API key: the author of PR #387 ran `agy`
+  1.4.8 on Linux aarch64 in a throwaway `HOME` with no browser sign-in by
+  setting `"modelProvider": "gemini"` in
+  `<HOME>/.gemini/antigravity-cli/settings.json` and putting an AI Studio
+  key in `GEMINI_API_KEY` in the environment; no browser opened
+  (`test-fixtures/antigravity/SOURCE.md`, which also gives the commands).
+  We have not tried this on 1.5.x, so whether 1.5.x still honours
+  `modelProvider` and `GEMINI_API_KEY` is not known. If it does, the
+  checkpoint resume check could run in a throwaway `HOME` without the
+  machine's keychain sign-in (inferred). Until a headless sign-in is
+  shown to work on the version in use, `agy` cannot run in CI.
 
 ## References
 
