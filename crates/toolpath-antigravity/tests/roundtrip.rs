@@ -380,8 +380,10 @@ fn full_sqlite_to_path_to_sqlite_roundtrip_and_survival() {
     let reparsed = Graph::from_json(&json).unwrap();
     let reparsed_path = reparsed.single_path().unwrap();
 
-    // Path per-step token sum equals main-line spend (2000 in, 210 out);
-    // nested sub-agent turns hold their own spend inside delegations.
+    // Nested sub-agent turns hold their own spend inside delegations, so
+    // the path sums to the main-line spend only.
+    assert_eq!(step_usage(&read1), (2000, 210, 1200));
+    assert_eq!(path_usage(reparsed_path), step_usage(&read1));
     let extracted = extract_conversation(reparsed_path);
 
     // 3. Project from extracted view ONLY -> write new SQLite tree -> re-read -> view2
@@ -908,80 +910,49 @@ fn checkpoint_survives_read_view_project_read() {
     assert_eq!(turns1, turns2);
 }
 
+/// `(input, output, cache_read)` summed over every step's `model_usage`.
+fn step_usage(convo: &Conversation) -> (u64, u64, u64) {
+    let mut sum = (0, 0, 0);
+    for u in convo
+        .steps
+        .iter()
+        .filter_map(|s| s.metadata.model_usage.as_ref())
+    {
+        sum.0 += u.input_tokens.unwrap_or(0);
+        sum.1 += u.output_tokens.unwrap_or(0);
+        sum.2 += u.cache_read_tokens.unwrap_or(0);
+    }
+    sum
+}
+
+/// `(input, output, cache_read)` summed over the `token_usage` of every
+/// `conversation.append` change in the path.
+fn path_usage(path: &toolpath::v1::Path) -> (u64, u64, u64) {
+    let field = |u: &serde_json::Value, key: &str| u.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut sum = (0, 0, 0);
+    for change in path.steps.iter().flat_map(|s| s.change.values()) {
+        if let Some(sc) = &change.structural
+            && sc.change_type == "conversation.append"
+            && let Some(u) = sc.extra.get("token_usage")
+        {
+            sum.0 += field(u, "input_tokens");
+            sum.1 += field(u, "output_tokens");
+            sum.2 += field(u, "cache_read_tokens");
+        }
+    }
+    sum
+}
+
 #[test]
-fn real_session_sanity() {
-    let resolver = PathResolver::new();
-    let Ok(conv_dir) = resolver.conversations_dir() else {
-        return;
-    };
-    let Ok(files) = resolver.list_db_files() else {
-        return;
-    };
-    if !conv_dir.exists() || files.is_empty() {
-        return;
-    }
+fn generated_fixture_path_usage_matches_step_usage() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-fixtures/antigravity/convo.db");
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("convo.db");
+    std::fs::copy(&src, &db).unwrap();
+    let convo = ConversationReader::read_db(&db).unwrap();
 
-    for db in &files {
-        let convo = ConversationReader::read_db(db)
-            .unwrap_or_else(|e| panic!("failed to decode {}: {e}", db.display()));
-
-        // Step usage sum must equal gen_metadata usage sum for every conversation.
-        let mut step_in = 0u64;
-        let mut step_out = 0u64;
-        let mut step_cr = 0u64;
-        let mut step_think = 0u64;
-        for s in &convo.steps {
-            if let Some(u) = &s.metadata.model_usage {
-                step_in += u.input_tokens.unwrap_or(0);
-                step_out += u.output_tokens.unwrap_or(0);
-                step_cr += u.cache_read_tokens.unwrap_or(0);
-                step_think += u.thinking_output_tokens.unwrap_or(0);
-            }
-        }
-        let mut gm_in = 0u64;
-        let mut gm_out = 0u64;
-        let mut gm_cr = 0u64;
-        let mut gm_think = 0u64;
-        for gm in &convo.gen_metadata {
-            if let Some(u) = &gm.usage {
-                gm_in += u.input_tokens.unwrap_or(0);
-                gm_out += u.output_tokens.unwrap_or(0);
-                gm_cr += u.cache_read_tokens.unwrap_or(0);
-                gm_think += u.thinking_output_tokens.unwrap_or(0);
-            }
-        }
-        assert_eq!(
-            (step_in, step_out, step_cr, step_think),
-            (gm_in, gm_out, gm_cr, gm_think),
-            "usage mismatch between steps and gen_metadata in {}",
-            db.display()
-        );
-
-        // Derived path step sum must equal main-line step usage.
-        let path = derive_path(&convo, &DeriveConfig::default());
-        let mut path_in = 0u64;
-        let mut path_out = 0u64;
-        let mut path_cr = 0u64;
-        for st in &path.steps {
-            for ch in st.change.values() {
-                if let Some(sc) = &ch.structural
-                    && sc.change_type == "conversation.append"
-                    && let Some(u) = sc.extra.get("token_usage")
-                {
-                    path_in += u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    path_out += u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    path_cr += u
-                        .get("cache_read_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                }
-            }
-        }
-        assert_eq!(
-            (path_in, path_out, path_cr),
-            (step_in, step_out, step_cr),
-            "derived path step sum mismatch in {}",
-            db.display()
-        );
-    }
+    let path = derive_path(&convo, &DeriveConfig::default());
+    assert_eq!(step_usage(&convo), (1850, 215, 2100));
+    assert_eq!(path_usage(&path), step_usage(&convo));
 }

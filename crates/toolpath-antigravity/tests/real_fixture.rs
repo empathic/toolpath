@@ -6,8 +6,12 @@
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
+use toolpath::v1::Path as ToolPath;
 use toolpath_antigravity::{
-    AntigravityConvo, Conversation, PathResolver, StepBody, to_view, types::step_status,
+    AntigravityConvo, Conversation, PathResolver, StepBody,
+    derive::{DeriveConfig, derive_path},
+    to_view,
+    types::step_status,
 };
 use toolpath_convo::{ConversationView, Role, ToolCategory, Turn};
 
@@ -220,5 +224,64 @@ fn fixtures_list_through_the_session_listing() {
             Some(format!("/tmp/agy/{name}/work").as_str())
         );
         assert!(!meta.is_subagent);
+    }
+}
+
+/// `(input, output, cache_read, thinking)` summed over every step's
+/// `model_usage`.
+fn step_usage(convo: &Conversation) -> (u64, u64, u64, u64) {
+    let mut sum = (0, 0, 0, 0);
+    for u in convo
+        .steps
+        .iter()
+        .filter_map(|s| s.metadata.model_usage.as_ref())
+    {
+        sum.0 += u.input_tokens.unwrap_or(0);
+        sum.1 += u.output_tokens.unwrap_or(0);
+        sum.2 += u.cache_read_tokens.unwrap_or(0);
+        sum.3 += u.thinking_output_tokens.unwrap_or(0);
+    }
+    sum
+}
+
+/// `(input, output, cache_read, thinking)` summed over every `gen_metadata`
+/// row's usage.
+fn gen_metadata_usage(convo: &Conversation) -> (u64, u64, u64, u64) {
+    let mut sum = (0, 0, 0, 0);
+    for u in convo.gen_metadata.iter().filter_map(|g| g.usage.as_ref()) {
+        sum.0 += u.input_tokens.unwrap_or(0);
+        sum.1 += u.output_tokens.unwrap_or(0);
+        sum.2 += u.cache_read_tokens.unwrap_or(0);
+        sum.3 += u.thinking_output_tokens.unwrap_or(0);
+    }
+    sum
+}
+
+/// `(input, output, cache_read)` summed over the `token_usage` of every
+/// `conversation.append` change in the path.
+fn path_usage(path: &ToolPath) -> (u64, u64, u64) {
+    let field = |u: &serde_json::Value, key: &str| u.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut sum = (0, 0, 0);
+    for change in path.steps.iter().flat_map(|s| s.change.values()) {
+        if let Some(sc) = &change.structural
+            && sc.change_type == "conversation.append"
+            && let Some(u) = sc.extra.get("token_usage")
+        {
+            sum.0 += field(u, "input_tokens");
+            sum.1 += field(u, "output_tokens");
+            sum.2 += field(u, "cache_read_tokens");
+        }
+    }
+    sum
+}
+
+#[test]
+fn step_usage_matches_gen_metadata_and_the_derived_path() {
+    for (name, id) in [("plain", PLAIN_ID), ("tool", TOOL_ID), ("multi", MULTI_ID)] {
+        let (_tmp, convo) = read_fixture(name, id);
+        let steps = step_usage(&convo);
+        assert_eq!(steps, gen_metadata_usage(&convo), "{name}");
+        let path = derive_path(&convo, &DeriveConfig::default());
+        assert_eq!(path_usage(&path), (steps.0, steps.1, steps.2), "{name}");
     }
 }
