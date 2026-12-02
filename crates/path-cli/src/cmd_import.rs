@@ -32,7 +32,10 @@ use crate::derive::{
     derive_gemini_session_with, derive_pi_session_with,
 };
 #[cfg(not(target_os = "emscripten"))]
-use crate::derive::{derive_cursor_session_with, derive_opencode_session_with, doc_inner_id};
+use crate::derive::{
+    derive_antigravity_session_with, derive_cursor_session_with, derive_opencode_session_with,
+    doc_inner_id,
+};
 use crate::providers;
 
 #[derive(Subcommand, Debug)]
@@ -110,6 +113,17 @@ pub enum ImportSource {
         session: Option<String>,
 
         /// Process all sessions in the project
+        #[arg(long)]
+        all: bool,
+    },
+    /// Import from Google Antigravity CLI (`agy`) conversations (preview)
+    #[command(visible_alias = "agy")]
+    Antigravity {
+        /// Session UUID or unique prefix (default: interactive pick or most recent)
+        #[arg(short, long)]
+        session: Option<String>,
+
+        /// Process all sessions (emits one Path per session)
         #[arg(long)]
         all: bool,
     },
@@ -320,6 +334,7 @@ fn derive(source: ImportSource, config: &Config) -> Result<Vec<DerivedDoc>> {
             all,
         } => derive_gemini(project, session, all, config),
         ImportSource::Codex { session, all } => derive_codex(session, all, config),
+        ImportSource::Antigravity { session, all } => derive_antigravity(session, all, config),
         ImportSource::Copilot { session, all } => derive_copilot(session, all, config),
         ImportSource::Opencode {
             session,
@@ -938,6 +953,119 @@ fn pick_codex(manager: &toolpath_codex::CodexConvo) -> Result<Option<Vec<String>
         prompt: "codex session> ",
         preview: Some("{exe} show --ansi codex --session {1}"),
         header: Some("pick a Codex session (TAB = multi-select, Enter = confirm)"),
+        preview_window: "right:60%:wrap-word",
+        tiebreak: "index",
+        multi: true,
+    };
+    let selected = match fuzzy::pick(&lines, &opts)? {
+        fuzzy::PickResult::Selected(v) => v,
+        fuzzy::PickResult::NoMatch | fuzzy::PickResult::Cancelled => Vec::new(),
+    };
+    Ok(Some(parse_single_id(&selected)))
+}
+
+fn derive_antigravity(
+    session: Option<String>,
+    all: bool,
+    config: &Config,
+) -> Result<Vec<DerivedDoc>> {
+    #[cfg(target_os = "emscripten")]
+    {
+        let _ = (session, all, config);
+        anyhow::bail!(
+            "'path import antigravity' requires a native environment (SQLite not available under wasm)"
+        );
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let manager = providers::antigravity_convo(config);
+
+        let session_ids: Vec<String> = match (session, all) {
+            (Some(s), _) => vec![s],
+            (None, true) => {
+                let metas = manager
+                    .list_sessions()
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                if metas.is_empty() {
+                    anyhow::bail!(
+                        "No Antigravity sessions found in ~/.gemini/antigravity-cli/conversations"
+                    );
+                }
+                let mut docs = Vec::with_capacity(metas.len());
+                for m in &metas {
+                    match derive_antigravity_session_with(&manager, &m.id) {
+                        Ok(doc) => docs.push(doc),
+                        Err(e) => eprintln!("Warning: skipping session {}: {e}", m.id),
+                    }
+                }
+                return Ok(docs);
+            }
+            (None, false) => match pick_antigravity(&manager)? {
+                Some(picks) => picks,
+                None => {
+                    let s = manager
+                        .most_recent_session()
+                        .map_err(|e| anyhow::anyhow!("{}", e))?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "No Antigravity sessions found in ~/.gemini/antigravity-cli/conversations"
+                            )
+                        })?;
+                    return Ok(vec![derive_antigravity_session_with(&manager, &s.id)?]);
+                }
+            },
+        };
+
+        let mut docs = Vec::with_capacity(session_ids.len());
+        for sid in &session_ids {
+            docs.push(derive_antigravity_session_with(&manager, sid)?);
+        }
+        Ok(docs)
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn pick_antigravity(
+    manager: &toolpath_antigravity::AntigravityConvo,
+) -> Result<Option<Vec<String>>> {
+    if !fuzzy::available() {
+        return Ok(None);
+    }
+    let metas = manager
+        .list_sessions()
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    if metas.is_empty() {
+        return Ok(None);
+    }
+    let lines: Vec<String> = metas
+        .iter()
+        .map(|m| {
+            let cwd_short = m.working_dir.as_deref().map(project_short);
+            let title = m
+                .title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(m.first_user_message.as_deref())
+                .unwrap_or("(no prompt)");
+            format!(
+                "{}\t{}",
+                tab_safe(&m.id),
+                render_row(
+                    None,
+                    m.last_activity,
+                    &count(m.step_count, "steps"),
+                    cwd_short.as_deref(),
+                    title,
+                ),
+            )
+        })
+        .collect();
+    let opts = fuzzy::PickOptions {
+        with_nth: "2",
+        prompt: "antigravity session> ",
+        preview: Some("{exe} show --ansi antigravity --session {1}"),
+        header: Some("pick an Antigravity session (TAB = multi-select, Enter = confirm)"),
         preview_window: "right:60%:wrap-word",
         tiebreak: "index",
         multi: true,

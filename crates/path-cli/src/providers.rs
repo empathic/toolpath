@@ -47,6 +47,15 @@ pub(crate) fn gemini_convo(config: &Config) -> toolpath_gemini::GeminiConvo {
     toolpath_gemini::GeminiConvo::with_resolver(resolver)
 }
 
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn antigravity_convo(config: &Config) -> toolpath_antigravity::AntigravityConvo {
+    let mut resolver = toolpath_antigravity::PathResolver::new();
+    if let Some(home) = config.home_dir() {
+        resolver = resolver.with_home(home);
+    }
+    toolpath_antigravity::AntigravityConvo::with_resolver(resolver)
+}
+
 pub(crate) fn codex_convo(config: &Config) -> toolpath_codex::CodexConvo {
     let mut resolver = toolpath_codex::PathResolver::new();
     if let Some(home) = config.home_dir() {
@@ -115,6 +124,7 @@ pub(crate) fn harness_bundle(config: &Config) -> HarnessBundle {
     HarnessBundle {
         claude: Some(claude_convo(config)),
         gemini: Some(gemini_convo(config)),
+        antigravity: Some(antigravity_convo(config)),
         codex: Some(codex_convo(config)),
         copilot: Some(copilot_convo(config)),
         opencode: Some(opencode_convo(config)),
@@ -168,6 +178,15 @@ mod tests {
         assert_eq!(
             manager.resolver().gemini_dir().unwrap(),
             PathBuf::from("/home/jailed/.gemini")
+        );
+    }
+
+    #[test]
+    fn antigravity_convo_roots_at_config_home() {
+        let manager = antigravity_convo(&config_with_home());
+        assert_eq!(
+            manager.resolver().conversations_dir().unwrap(),
+            PathBuf::from("/home/jailed/.gemini/antigravity-cli/conversations")
         );
     }
 

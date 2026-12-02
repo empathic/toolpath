@@ -173,3 +173,117 @@ pub fn run() -> Result<()> {
         Commands::P { command } => cmd_p::run(command, cli.pretty, &config),
     }
 }
+
+#[cfg(all(test, not(target_os = "emscripten")))]
+mod cli_alias_tests {
+    use super::*;
+    use crate::artifact::ArtifactType;
+    use crate::harness::Harness;
+
+    #[test]
+    fn agy_alias_works_across_all_antigravity_cli_commands() {
+        // `path p list agy`
+        let cli = Cli::try_parse_from(["path", "p", "list", "agy"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::P {
+                command: cmd_p::PCommand::List {
+                    source: cmd_list::ListSource::Antigravity {},
+                    ..
+                }
+            }
+        ));
+
+        // `path show agy --session abc`
+        let cli = Cli::try_parse_from(["path", "show", "agy", "--session", "abc"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Show {
+                source: cmd_show::ShowSource::Antigravity { .. },
+                ..
+            }
+        ));
+
+        // `path p import agy --session abc`
+        let cli = Cli::try_parse_from(["path", "p", "import", "agy", "--session", "abc"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::P {
+                command: cmd_p::PCommand::Import {
+                    args: cmd_import::ImportArgs {
+                        source: cmd_import::ImportSource::Antigravity { .. },
+                        ..
+                    }
+                }
+            }
+        ));
+
+        // `path p derive agy --session abc`
+        let cli = Cli::try_parse_from(["path", "p", "derive", "agy", "--session", "abc"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::P {
+                command: cmd_p::PCommand::Derive {
+                    source: cmd_import::ImportSource::Antigravity { .. }
+                }
+            }
+        ));
+
+        // `path p export agy --input foo`
+        let cli = Cli::try_parse_from(["path", "p", "export", "agy", "--input", "foo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::P {
+                command: cmd_p::PCommand::Export {
+                    target: cmd_export::ExportTarget::Antigravity { .. }
+                }
+            }
+        ));
+
+        // `path p incept agy`
+        let cli = Cli::try_parse_from(["path", "p", "incept", "agy"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::P {
+                command: cmd_p::PCommand::Incept {
+                    target: cmd_incept::InceptTarget::Antigravity { .. }
+                }
+            }
+        ));
+
+        // `path p cache sync agy`
+        let cli = Cli::try_parse_from(["path", "p", "cache", "sync", "agy"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::P {
+                command: cmd_p::PCommand::Cache {
+                    op: cmd_cache::CacheOp::Sync { ref types, .. }
+                }
+            } if types == &[ArtifactType::Antigravity]
+        ));
+
+        // `path share --harness agy`
+        let cli = Cli::try_parse_from(["path", "share", "--harness", "agy"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Share {
+                args: cmd_share::ShareArgs {
+                    harness: Some(Harness::Antigravity),
+                    ..
+                }
+            }
+        ));
+
+        // `path resume --harness agy`
+        let cli = Cli::try_parse_from(["path", "resume", "--harness", "agy"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Resume {
+                args: cmd_resume::ResumeArgs {
+                    harness: Some(Harness::Antigravity),
+                    ..
+                }
+            }
+        ));
+    }
+}

@@ -1214,6 +1214,112 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_syncs_scopes_and_skips_subagents() {
+        with_cfg(|home, config_dir| {
+            let conv_dir = home.join(".gemini/antigravity-cli/conversations");
+            let parent_id = "11111111-1111-4111-8111-111111111111";
+            let child_id = "22222222-2222-4222-8222-222222222222";
+            let child = toolpath_antigravity::Conversation {
+                id: child_id.to_string(),
+                trajectory_id: "t-child".into(),
+                trajectory_type: toolpath_antigravity::types::DEFAULT_TRAJECTORY_TYPE,
+                source: toolpath_antigravity::types::DEFAULT_TRAJECTORY_SOURCE,
+                metadata: toolpath_antigravity::TrajectoryMetadata {
+                    workspace_uris: vec!["file:///work/proj".into()],
+                    parent_conversation_id: Some(parent_id.into()),
+                    root_conversation_id: Some(parent_id.into()),
+                    nesting_depth: 1,
+                    ..Default::default()
+                },
+                steps: vec![toolpath_antigravity::Step {
+                    idx: 0,
+                    step_type: toolpath_antigravity::types::step_type::SYSTEM_MESSAGE,
+                    status: toolpath_antigravity::types::step_status::DONE,
+                    metadata: Default::default(),
+                    error_details: None,
+                    body: toolpath_antigravity::StepBody::SystemMessage {
+                        text: "subagent".into(),
+                        message_kind: None,
+                    },
+                }],
+                ..Default::default()
+            };
+            let parent = toolpath_antigravity::Conversation {
+                id: parent_id.to_string(),
+                trajectory_id: "t-parent".into(),
+                trajectory_type: toolpath_antigravity::types::DEFAULT_TRAJECTORY_TYPE,
+                source: toolpath_antigravity::types::DEFAULT_TRAJECTORY_SOURCE,
+                metadata: toolpath_antigravity::TrajectoryMetadata {
+                    workspace_uris: vec!["file:///work/proj".into()],
+                    root_conversation_id: Some(parent_id.into()),
+                    ..Default::default()
+                },
+                steps: vec![toolpath_antigravity::Step {
+                    idx: 0,
+                    step_type: toolpath_antigravity::types::step_type::USER_INPUT,
+                    status: toolpath_antigravity::types::step_status::DONE,
+                    metadata: Default::default(),
+                    error_details: None,
+                    body: toolpath_antigravity::StepBody::UserInput {
+                        text: "hello antigravity".into(),
+                    },
+                }],
+                subagents: vec![child],
+                ..Default::default()
+            };
+            toolpath_antigravity::write_conversation_tree(&parent, &conv_dir).unwrap();
+
+            let resolver = toolpath_antigravity::PathResolver::new().with_home(home);
+            let bundle = HarnessBundle {
+                antigravity: Some(toolpath_antigravity::AntigravityConvo::with_resolver(
+                    resolver,
+                )),
+                ..Default::default()
+            };
+
+            // Out-of-scope run peeks workspace URI and skips the subagent DB.
+            let (_, out) = sync_bundle(
+                config_dir,
+                &bundle,
+                &[ArtifactType::Antigravity],
+                Some(Path::new("/elsewhere")),
+                &mut (),
+            )
+            .unwrap()[0];
+            assert_eq!(out.out_of_scope, 1);
+            assert_eq!(out.new, 0);
+            let manifest = load_manifest(config_dir).unwrap();
+            assert!(manifest["antigravity"].contains_key(parent_id));
+            assert!(!manifest["antigravity"].contains_key(child_id));
+            assert_eq!(
+                manifest["antigravity"][parent_id].path.as_deref(),
+                Some("/work/proj")
+            );
+
+            // In-scope run derives the parent once and skips it on the next pass.
+            let (_, out2) = sync_bundle(
+                config_dir,
+                &bundle,
+                &[ArtifactType::Antigravity],
+                Some(Path::new("/work/proj")),
+                &mut (),
+            )
+            .unwrap()[0];
+            assert_eq!(out2.updated, 1);
+            let (_, out3) = sync_bundle(
+                config_dir,
+                &bundle,
+                &[ArtifactType::Antigravity],
+                Some(Path::new("/work/proj")),
+                &mut (),
+            )
+            .unwrap()[0];
+            assert_eq!(out3.unchanged, 1);
+            assert_eq!(out3.updated, 0);
+        });
+    }
+
+    #[test]
     fn newest_first_orders_by_mtime_with_unstamped_last() {
         let mut old = make_ref(ArtifactType::Claude, "old");
         old.modified = Some("2026-01-01T00:00:00Z".parse().unwrap());

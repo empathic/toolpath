@@ -221,6 +221,7 @@ pub(crate) fn infer_source_harness(path: &TPath) -> Option<Harness> {
         match source {
             "claude-code" => return Some(Harness::Claude),
             "gemini-cli" => return Some(Harness::Gemini),
+            "antigravity" => return Some(Harness::Antigravity),
             "codex" => return Some(Harness::Codex),
             "copilot" => return Some(Harness::Copilot),
             "opencode" => return Some(Harness::Opencode),
@@ -236,6 +237,9 @@ pub(crate) fn infer_source_harness(path: &TPath) -> Option<Harness> {
         }
         if actor.starts_with("agent:gemini-cli") || actor.starts_with("agent:gemini") {
             return Some(Harness::Gemini);
+        }
+        if actor.starts_with("agent:antigravity") {
+            return Some(Harness::Antigravity);
         }
         if actor.starts_with("agent:codex") {
             return Some(Harness::Codex);
@@ -422,12 +426,21 @@ pub(crate) fn binary_on_path(name: &str, path_override: Option<&std::path::Path>
     false
 }
 
+/// Binary name on `$PATH` for `harness`. Most harnesses match `harness.name()`,
+/// while Antigravity's CLI binary is `agy`.
+fn binary_name_for(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Antigravity => "agy",
+        _ => harness.name(),
+    }
+}
+
 /// Cursor is special: the `cursor` CLI shim must be installed
 /// explicitly from the IDE's command palette, but `open -a Cursor`
 /// (macOS) / `xdg-open` (Linux) always work. Treat cursor as available
 /// when either path is open.
 pub(crate) fn harness_available(harness: Harness, path_override: Option<&std::path::Path>) -> bool {
-    if binary_on_path(harness.name(), path_override) {
+    if binary_on_path(binary_name_for(harness), path_override) {
         return true;
     }
     if harness == Harness::Cursor {
@@ -530,6 +543,7 @@ pub(crate) fn argv_for(harness: Harness, session_id: &str) -> Vec<String> {
     match harness {
         Harness::Claude => vec!["-r".into(), session_id.into()],
         Harness::Gemini => vec!["--resume".into(), session_id.into()],
+        Harness::Antigravity => vec!["--conversation".into(), session_id.into()],
         Harness::Codex => vec!["resume".into(), session_id.into()],
         Harness::Copilot => vec!["--resume".into(), session_id.into()],
         Harness::Opencode => vec!["--session".into(), session_id.into()],
@@ -552,7 +566,10 @@ pub(crate) fn invocation_for(
     if harness == Harness::Cursor {
         return cursor_invocation(cwd);
     }
-    (harness.name().to_string(), argv_for(harness, session_id))
+    (
+        binary_name_for(harness).to_string(),
+        argv_for(harness, session_id),
+    )
 }
 
 fn cursor_invocation(cwd: &std::path::Path) -> (String, Vec<String>) {
@@ -596,6 +613,7 @@ pub(crate) fn project_into_harness(
             }
         },
         Harness::Gemini => crate::projection::gemini::project_gemini(path, cwd),
+        Harness::Antigravity => crate::projection::antigravity::project_antigravity(path, cwd),
         Harness::Codex => crate::projection::codex::project_codex(path, cwd),
         Harness::Copilot => crate::projection::copilot::project_copilot(path, cwd),
         Harness::Opencode => crate::projection::opencode::project_opencode(path, cwd),
@@ -1086,6 +1104,13 @@ mod tests {
         assert_eq!(
             argv_for(Harness::Gemini, "abc"),
             vec!["--resume".to_string(), "abc".to_string()]
+        );
+        assert_eq!(
+            invocation_for(Harness::Antigravity, "abc", std::path::Path::new("/tmp")),
+            (
+                "agy".to_string(),
+                vec!["--conversation".to_string(), "abc".to_string()]
+            )
         );
         assert_eq!(
             argv_for(Harness::Codex, "abc"),

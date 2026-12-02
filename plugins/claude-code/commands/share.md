@@ -30,7 +30,7 @@ In every command you run, write paths as literal absolute strings — never `$PW
 
 - **No arguments**: share the current conversation — the "Current session id" from the context above. Don't list sessions; you already have the id.
 - **A textual hint**: list this project's sessions with `"${CLAUDE_PLUGIN_ROOT}/scripts/ensure-path.sh" sessions` (TSV, newest first: project, session id, timestamp, step count, first user message) and match the hint against the first-user-message and session-id columns. Exclude the current session id from matching — a hint means the user wants a *different* session, and the current one's first message often quotes the hint itself (it's in the command invocation). If no row matches confidently, show the closest candidates and ask which one.
-- **`--harness <name>`** (claude / gemini / codex / copilot / opencode / cursor / pi): list that harness instead with `exec p list <name> --format tsv`. For claude/gemini/pi add `--project <absolute cwd>` and read the session id from column 2; for the others the session id is column 1.
+- **`--harness <name>`** (claude / gemini / antigravity / codex / copilot / opencode / cursor / pi): list that harness instead with `exec p list <name> --format tsv`. For claude/gemini/pi add `--project <absolute cwd>` and read the session id from column 2; for the others the session id is column 1.
 
 If the current session id reads `unknown`, treat the newest row of the `sessions` listing as the current conversation. If a listing comes back empty, run `exec p list claude --format tsv` without `--project` and match rows by the project column — its decoded paths are lossy (`.`, `_`, and `/` all display as `/`), so compare loosely against the cwd.
 
@@ -44,7 +44,7 @@ If the Auth context shows no valid login and the user did not pass `--anon`, sto
 "${CLAUDE_PLUGIN_ROOT}/scripts/ensure-path.sh" exec share --harness <harness> --session <session-id> [flags]
 ```
 
-- Add `--project <absolute cwd>` for claude/gemini/pi session ids; omit it for codex/opencode/cursor/copilot.
+- Add `--project <absolute cwd>` for claude/gemini/pi session ids; omit it for antigravity/codex/opencode/cursor/copilot.
 - Pass through any of `--anon`, `--public`, `--repo <owner/name>`, `--name <label>`, `--url <server>` from the user's arguments.
 - Never run `share` without `--session` — the interactive picker cannot run here.
 

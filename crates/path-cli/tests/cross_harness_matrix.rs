@@ -349,6 +349,43 @@ impl Harness for OpencodeHarness {
     }
 }
 
+struct AntigravityHarness;
+impl Harness for AntigravityHarness {
+    fn name(&self) -> &'static str {
+        "antigravity"
+    }
+    fn roundtrip(&self, view: &ConversationView) -> ConversationView {
+        let projector = toolpath_antigravity::AntigravityProjector::new();
+        let convo = projector.project(view).expect("antigravity project");
+        toolpath_antigravity::to_view(&convo)
+    }
+    fn load_fixture(&self) -> Option<ConversationView> {
+        let path = fixtures_dir().join("antigravity/convo.db");
+        if !path.exists() {
+            return None;
+        }
+        let convo = toolpath_antigravity::ConversationReader::read_db_with_subagents(&path, None)
+            .expect("antigravity fixture parse");
+        Some(toolpath_antigravity::to_view(&convo))
+    }
+    fn schema_validates(&self, view: &ConversationView) -> Result<(), String> {
+        let projector = toolpath_antigravity::AntigravityProjector::new();
+        let convo = projector
+            .project(view)
+            .map_err(|e| format!("project: {}", e))?;
+        let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {}", e))?;
+        toolpath_antigravity::write_conversation_tree(&convo, dir.path())
+            .map_err(|e| format!("write: {}", e))?;
+        let db_path = dir.path().join(format!("{}.db", convo.id));
+        toolpath_antigravity::ConversationReader::read_db_with_subagents(
+            &db_path,
+            Some(dir.path()),
+        )
+        .map_err(|e| format!("re-read: {}", e))?;
+        Ok(())
+    }
+}
+
 struct CursorHarness;
 impl Harness for CursorHarness {
     fn name(&self) -> &'static str {
@@ -1090,6 +1127,7 @@ fn run_matrix(label: &str, sources: &[(String, ConversationView)]) {
         Box::new(CopilotHarness),
         Box::new(PiHarness),
         Box::new(GeminiHarness),
+        Box::new(AntigravityHarness),
         Box::new(OpencodeHarness),
         Box::new(CursorHarness),
     ];
@@ -1141,6 +1179,7 @@ fn all_harnesses() -> Vec<Box<dyn Harness>> {
         Box::new(CopilotHarness),
         Box::new(PiHarness),
         Box::new(GeminiHarness),
+        Box::new(AntigravityHarness),
         Box::new(OpencodeHarness),
         Box::new(CursorHarness),
     ]

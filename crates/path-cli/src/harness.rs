@@ -17,6 +17,8 @@ use crate::artifact::ArtifactType;
 pub enum Harness {
     Claude,
     Gemini,
+    #[value(alias = "agy")]
+    Antigravity,
     Codex,
     Opencode,
     Cursor,
@@ -26,9 +28,10 @@ pub enum Harness {
 
 impl Harness {
     /// Every harness, in presentation order.
-    pub(crate) const ALL: [Harness; 7] = [
+    pub(crate) const ALL: [Harness; 8] = [
         Harness::Claude,
         Harness::Gemini,
+        Harness::Antigravity,
         Harness::Codex,
         Harness::Opencode,
         Harness::Cursor,
@@ -41,6 +44,7 @@ impl Harness {
         match self {
             Harness::Claude => ArtifactType::Claude,
             Harness::Gemini => ArtifactType::Gemini,
+            Harness::Antigravity => ArtifactType::Antigravity,
             Harness::Codex => ArtifactType::Codex,
             Harness::Opencode => ArtifactType::Opencode,
             Harness::Cursor => ArtifactType::Cursor,
@@ -65,6 +69,7 @@ impl ArtifactType {
         match self {
             ArtifactType::Claude => Some(Harness::Claude),
             ArtifactType::Gemini => Some(Harness::Gemini),
+            ArtifactType::Antigravity => Some(Harness::Antigravity),
             ArtifactType::Codex => Some(Harness::Codex),
             ArtifactType::Opencode => Some(Harness::Opencode),
             ArtifactType::Cursor => Some(Harness::Cursor),
@@ -82,6 +87,7 @@ impl ArtifactType {
 pub(crate) struct HarnessBundle {
     pub(crate) claude: Option<toolpath_claude::ClaudeConvo>,
     pub(crate) gemini: Option<toolpath_gemini::GeminiConvo>,
+    pub(crate) antigravity: Option<toolpath_antigravity::AntigravityConvo>,
     pub(crate) codex: Option<toolpath_codex::CodexConvo>,
     pub(crate) copilot: Option<toolpath_copilot::CopilotConvo>,
     pub(crate) opencode: Option<toolpath_opencode::OpencodeConvo>,
@@ -97,6 +103,7 @@ impl HarnessBundle {
         Self {
             claude: Some(toolpath_claude::ClaudeConvo::new()),
             gemini: Some(toolpath_gemini::GeminiConvo::new()),
+            antigravity: Some(toolpath_antigravity::AntigravityConvo::new()),
             codex: Some(toolpath_codex::CodexConvo::new()),
             copilot: Some(toolpath_copilot::CopilotConvo::new()),
             opencode: Some(toolpath_opencode::OpencodeConvo::new()),
@@ -154,4 +161,11 @@ pub(crate) fn is_not_found_cursor(err: &toolpath_cursor::CursorError) -> bool {
         || matches!(err, CursorError::NoHomeDirectory)
         || matches!(err, CursorError::CursorDataDirectoryNotFound(_))
         || matches!(err, CursorError::DatabaseNotFound(_))
+}
+
+pub(crate) fn is_not_found_antigravity(err: &toolpath_antigravity::AntigravityError) -> bool {
+    use toolpath_antigravity::AntigravityError;
+    matches!(err, AntigravityError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+        || matches!(err, AntigravityError::NoHomeDirectory)
+        || matches!(err, AntigravityError::AntigravityDirectoryNotFound(_))
 }

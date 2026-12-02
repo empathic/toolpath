@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use crate::cache::cache_ref;
 #[cfg(not(target_os = "emscripten"))]
 use crate::projection::{
+    antigravity::{build_antigravity_conversation, project_antigravity},
     claude::{build_claude_conversation, serialize_jsonl, write_into_claude_project},
     codex::{serialize_codex_jsonl, write_into_codex_project},
     copilot::{build_copilot_session, project_copilot},
@@ -105,6 +106,27 @@ pub enum ExportTarget {
         /// Output the main chat file to this path. Sub-agents (if any)
         /// land in a sibling `<session-uuid>/` directory next to it.
         /// Mutually exclusive with --project.
+        #[arg(short, long, conflicts_with = "project")]
+        output: Option<PathBuf>,
+    },
+    /// Project a toolpath document into a Google Antigravity CLI (`agy`) conversation (preview)
+    #[command(visible_alias = "agy")]
+    Antigravity {
+        /// Input: cache id (e.g. `claude-abc`) or path to a toolpath JSON file
+        #[arg(short, long)]
+        input: String,
+
+        /// Target project directory. With this flag, writes a fresh
+        /// `~/.gemini/antigravity-cli/conversations/<uuid>.db` (plus any
+        /// sub-agent child databases) rooted at this workspace so
+        /// `agy --conversation <uuid>` can resume it. Never overwrites
+        /// an existing conversation database.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Write the projected SQLite conversation database to this file.
+        /// Mutually exclusive with --project. With neither, prints the
+        /// projected `Conversation` as pretty JSON to stdout.
         #[arg(short, long, conflicts_with = "project")]
         output: Option<PathBuf>,
     },
@@ -249,6 +271,11 @@ pub fn run(target: ExportTarget) -> Result<()> {
             project,
             output,
         } => run_gemini(input, project, output),
+        ExportTarget::Antigravity {
+            input,
+            project,
+            output,
+        } => run_antigravity(input, project, output),
         ExportTarget::Pi {
             input,
             project,
@@ -313,6 +340,62 @@ pub(crate) struct PathbaseUploadArgs {
     pub(crate) repo: Option<RepoSpec>,
     pub(crate) name: Option<String>,
     pub(crate) public: bool,
+}
+
+/// `path p export antigravity` — project a document into an Antigravity CLI
+/// SQLite database (`--project`), to a `.db` file (`--output`), or as pretty
+/// JSON to stdout (neither).
+fn run_antigravity(input: String, project: Option<PathBuf>, output: Option<PathBuf>) -> Result<()> {
+    #[cfg(target_os = "emscripten")]
+    {
+        let _ = (input, project, output);
+        anyhow::bail!(
+            "'path export antigravity' requires a native environment (SQLite not available under wasm)"
+        );
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let path = load_path_doc(&input)?;
+        match (project, output) {
+            (Some(project_dir), None) => {
+                let id = project_antigravity(&path, &project_dir)?;
+                eprintln!();
+                eprintln!("Resume with:");
+                eprintln!("  agy --conversation {id}");
+            }
+            (None, Some(out_path)) => {
+                let cwd = std::env::current_dir().context("resolve current directory")?;
+                let mut convo = build_antigravity_conversation(&path, &cwd)?;
+                if let Some(stem) = out_path.file_stem().and_then(|s| s.to_str())
+                    && !stem.is_empty()
+                {
+                    convo.id = stem.to_string();
+                }
+                toolpath_antigravity::write_conversation_db_overwrite(&convo, &out_path)
+                    .map_err(|e| anyhow::anyhow!("write {}: {e}", out_path.display()))?;
+                eprintln!(
+                    "Wrote Antigravity conversation {} ({} steps) to {}",
+                    convo.id,
+                    convo.steps.len(),
+                    out_path.display()
+                );
+                if !convo.subagents.is_empty() {
+                    eprintln!(
+                        "Note: {} sub-agent conversation(s) were not written alongside --output; use --project to write the full tree.",
+                        convo.subagents.len()
+                    );
+                }
+            }
+            (None, None) => {
+                let cwd = std::env::current_dir().context("resolve current directory")?;
+                let convo = build_antigravity_conversation(&path, &cwd)?;
+                println!("{}", serde_json::to_string_pretty(&convo)?);
+            }
+            (Some(_), Some(_)) => unreachable!("clap enforces conflicts_with"),
+        }
+        Ok(())
+    }
 }
 
 /// `path p export copilot` — project a document into a Copilot session on

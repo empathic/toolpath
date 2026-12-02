@@ -48,6 +48,14 @@
     "role": "Reads Gemini CLI conversation data from ~/.gemini/tmp/ and maps messages, tool calls, and sub-agent delegations to Toolpath documents. Sub-agent chat files are folded into the parent conversation as populated DelegatedWork."
   },
   {
+    "name": "toolpath-antigravity",
+    "version": "0.1.0",
+    "description": "Derive from and project to Google Antigravity CLI (`agy`) conversations (preview)",
+    "docs": "https://docs.rs/toolpath-antigravity",
+    "crate": "https://crates.io/crates/toolpath-antigravity",
+    "role": "Reads Google Antigravity CLI (`agy`) SQLite + protobuf conversation databases from `~/.gemini/antigravity-cli/conversations/<uuid>.db`, folds child sub-agent databases into `DelegatedWork.turns`, derives Toolpath `Path` documents via `toolpath-convo`, and projects documents back into resumable SQLite databases."
+  },
+  {
     "name": "toolpath-codex",
     "version": "0.7.0",
     "description": "Derive from Codex CLI rollout files",
@@ -113,7 +121,7 @@
   },
   {
     "name": "path-cli",
-    "version": "0.32.0",
+    "version": "0.33.0",
     "description": "Unified CLI (binary: path)",
     "docs": "https://docs.rs/path-cli",
     "crate": "https://crates.io/crates/path-cli",
@@ -121,7 +129,7 @@
   },
   {
     "name": "toolpath-cli",
-    "version": "0.32.0",
+    "version": "0.33.0",
     "description": "Deprecated alias for path-cli",
     "docs": "https://docs.rs/toolpath-cli",
     "crate": "https://crates.io/crates/toolpath-cli",

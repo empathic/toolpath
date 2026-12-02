@@ -40,6 +40,9 @@ pub enum ListSource {
         #[arg(short, long)]
         project: Option<String>,
     },
+    /// List Google Antigravity CLI (`agy`) sessions (global, newest first; preview)
+    #[command(visible_alias = "agy")]
+    Antigravity {},
     /// List Codex CLI sessions (global, newest first)
     Codex {},
     /// List GitHub Copilot CLI sessions (global, newest first; preview)
@@ -113,6 +116,7 @@ pub fn run(
         ListSource::Github { repo } => run_github(repo, fmt),
         ListSource::Claude { project } => run_claude(project, fmt, config),
         ListSource::Gemini { project } => run_gemini(project, fmt, config),
+        ListSource::Antigravity {} => run_antigravity(fmt, config),
         ListSource::Codex {} => run_codex(fmt, config),
         ListSource::Copilot {} => run_copilot(fmt, config),
         ListSource::Opencode { project } => run_opencode(project, fmt, config),
@@ -773,6 +777,103 @@ fn run_copilot(fmt: ListFormat, config: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// ── Antigravity ─────────────────────────────────────────────────────────────
+
+fn run_antigravity(fmt: ListFormat, config: &Config) -> Result<()> {
+    #[cfg(target_os = "emscripten")]
+    {
+        let _ = (fmt, config);
+        anyhow::bail!(
+            "'path list antigravity' requires a native environment (SQLite not available under wasm)"
+        );
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let manager = providers::antigravity_convo(config);
+        let sessions = manager
+            .list_sessions()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+        match fmt {
+            ListFormat::Json => {
+                let items: Vec<serde_json::Value> = sessions
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "id": m.id,
+                            "db_path": m.db_path,
+                            "started_at": m.started_at.map(|t| t.to_rfc3339()),
+                            "last_activity": m.last_activity.map(|t| t.to_rfc3339()),
+                            "working_dir": m.working_dir,
+                            "title": m.title,
+                            "first_user_message": m.first_user_message,
+                            "step_count": m.step_count,
+                        })
+                    })
+                    .collect();
+                let output = serde_json::json!({
+                    "source": "antigravity",
+                    "sessions": items,
+                });
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            }
+            ListFormat::Tsv => {
+                for m in &sessions {
+                    let summary = m
+                        .title
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(m.first_user_message.as_deref())
+                        .map(sanitize_tsv)
+                        .unwrap_or_default();
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        sanitize_tsv(&m.id),
+                        m.last_activity.map(|t| t.to_rfc3339()).unwrap_or_default(),
+                        m.step_count,
+                        m.working_dir
+                            .as_deref()
+                            .map(sanitize_tsv)
+                            .unwrap_or_default(),
+                        summary,
+                    );
+                }
+            }
+            ListFormat::Pretty => {
+                if sessions.is_empty() {
+                    println!(
+                        "No Antigravity sessions found in ~/.gemini/antigravity-cli/conversations."
+                    );
+                } else {
+                    println!("Antigravity sessions:");
+                    println!();
+                    for m in &sessions {
+                        let date = m
+                            .last_activity
+                            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let summary = m
+                            .title
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .or(m.first_user_message.as_deref())
+                            .map(|s| truncate(s, 60))
+                            .unwrap_or_default();
+                        let id_short: String = m.id.chars().take(8).collect();
+                        let cwd = m.working_dir.clone().unwrap_or_default();
+                        println!(
+                            "  {} {:>4} steps  {}  {}  {}",
+                            id_short, m.step_count, date, cwd, summary
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // ── opencode ────────────────────────────────────────────────────────────────

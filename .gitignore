@@ -14,3 +14,8 @@ site/wasm/
 # macOS
 .DS_Store
 
+# SQLite creates these beside a WAL-mode fixture database whenever it is
+# opened, even read-only.
+test-fixtures/**/*.db-shm
+test-fixtures/**/*.db-wal
+

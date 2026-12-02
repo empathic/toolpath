@@ -3,6 +3,7 @@
 //! write through these; the export command owns file and stdout
 //! output.
 
+pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod copilot;

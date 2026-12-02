@@ -2,6 +2,40 @@
 
 All notable changes to the Toolpath workspace are documented here.
 
+## toolpath-antigravity 0.1.0 & path-cli 0.33.0 — 2026-11-28
+
+- **`toolpath-antigravity`** (0.1.0, new preview crate): derive Toolpath
+  provenance documents from Google's Antigravity CLI (`agy`) SQLite + protobuf
+  conversation databases (`~/.gemini/antigravity-cli/conversations/<uuid>.db`),
+  and project Toolpath documents back into resumable SQLite databases. Verified
+  against `agy` 1.5.18 / 1.5.19 (`docs/agents/formats/antigravity.md`), and
+  tested on three real `agy` 1.4.8 stores from PR #387
+  (`test-fixtures/antigravity/`):
+  - Hand-written protobuf wire codec (`proto.rs`) and read-only SQLite reader
+    (`reader.rs`) tolerating live WAL sidecars.
+  - Folds child sub-agent databases into `DelegatedWork.turns` (matching
+    `toolpath-gemini` and `toolpath-copilot`) and hides child databases from
+    top-level listings; `AntigravityProjector` writes parent and child
+    databases together under fresh UUIDs and never overwrites existing files.
+  - Carries per-request token accounting (`input`, `output`, `cache_read`,
+    `cache_write`, `breakdowns["output"]["reasoning"]`), API-style model IDs
+    from `gen_metadata`, `FileEdit` unified diffs, error details, and
+    annotation titles. Drops response/thought signatures in 0.1 as documented
+    known loss.
+  - Decodes checkpoint steps (`agy`'s context compaction) and carries each as
+    a `step.checkpoint` event with its summary, written back as a checkpoint
+    step; surfaces every other undecoded step type as a data-free
+    `step.<name>` event named from the `agy` 1.5.20 step type table.
+  - A step that fails to decode keeps its place as a `step.<name>` event
+    carrying only `decode_error`, with a warning on stderr, instead of
+    failing the whole conversation read.
+- **`path-cli`** (0.33.0): wire Antigravity end-to-end across `p import`,
+  `p list`, `show`, `share`, `p cache sync` (with `.db` + `-wal` stat stamps
+  and `--project-under` workspace peeks), `query`, `p export`, `p incept`,
+  `resume` (execs `agy --conversation <uuid>`), and the cross-harness
+  conformance matrix.
+- **`toolpath-cli`** (0.33.0): lockstep bump of the deprecated shim.
+
 ## path-cli 0.32.0 — 2026-10-07
 
 - **`path-cli`** (0.32.0): path-cli records where each session's path
