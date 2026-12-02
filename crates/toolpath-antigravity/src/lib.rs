@@ -19,8 +19,8 @@ pub use project::{
     write_conversation_tree,
 };
 pub use provider::{
-    AntigravityConvo, CHECKPOINT_EVENT_TYPE, CHECKPOINT_SUMMARY_KEY, PRODUCER_NAME, PROVIDER_ID,
-    native_name, to_view, tool_category,
+    AntigravityConvo, CHECKPOINT_EVENT_TYPE, CHECKPOINT_SUMMARY_KEY, DECODE_ERROR_KEY,
+    PRODUCER_NAME, PROVIDER_ID, native_name, to_view, tool_category,
 };
 pub use reader::ConversationReader;
 pub use types::{

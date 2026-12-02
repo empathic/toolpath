@@ -24,6 +24,9 @@ All notable changes to the Toolpath workspace are documented here.
     a `step.checkpoint` event with its summary, written back as a checkpoint
     step; surfaces every other undecoded step type as a data-free
     `step.<name>` event named from the `agy` 1.5.20 step type table.
+  - A step that fails to decode keeps its place as a `step.<name>` event
+    carrying only `decode_error`, with a warning on stderr, instead of
+    failing the whole conversation read.
 - **`path-cli`** (0.33.0): wire Antigravity end-to-end across `p import`,
   `p list`, `show`, `share`, `p cache sync` (with `.db` + `-wal` stat stamps
   and `--project-under` workspace peeks), `query`, `p export`, `p incept`,

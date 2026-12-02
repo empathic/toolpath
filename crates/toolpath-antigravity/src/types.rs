@@ -245,6 +245,9 @@ pub enum StepBody {
     Checkpoint(CheckpointBody),
     /// Any step type the reader does not decode; its body is not kept.
     Unknown { step_type: i64 },
+    /// A step whose payload or side columns failed to parse; `error` is the
+    /// decoder's message. Its body is not kept.
+    Undecodable { step_type: i64, error: String },
 }
 
 /// Decoded `CortexStepCheckpoint` (payload field 30). Field names are from the

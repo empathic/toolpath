@@ -3,9 +3,9 @@ use tempfile::TempDir;
 use toolpath::v1::{Graph, PATH_KIND_AGENT_CODING_SESSION};
 use toolpath_antigravity::{
     AntigravityConvo, AntigravityError, AntigravityProjector, CHECKPOINT_EVENT_TYPE,
-    CHECKPOINT_SUMMARY_KEY, CheckpointBody, Conversation, ConversationReader, DiffLine,
-    FileEditResult, GenMetadata, InvokeSubagentResult, ModelUsage, PathResolver, Step, StepBody,
-    StepMetadata, ToolCall, ToolStepResult, TrajectoryMetadata, TypedToolResult,
+    CHECKPOINT_SUMMARY_KEY, CheckpointBody, Conversation, ConversationReader, DECODE_ERROR_KEY,
+    DiffLine, FileEditResult, GenMetadata, InvokeSubagentResult, ModelUsage, PathResolver, Step,
+    StepBody, StepMetadata, ToolCall, ToolStepResult, TrajectoryMetadata, TypedToolResult,
     derive::{DeriveConfig, derive_path},
     to_view,
     types::{
@@ -538,6 +538,163 @@ fn unknown_step_and_missing_tool_result_are_handled_gracefully() {
     assert_eq!(turns[0].role, Role::Assistant);
     assert_eq!(turns[0].tool_uses.len(), 1);
     assert!(turns[0].tool_uses[0].result.is_none());
+}
+
+fn three_turn_conversation() -> Conversation {
+    let t = |s| Utc.with_ymd_and_hms(2026, 12, 2, 9, 0, s).unwrap();
+    let step = |idx: i64, step_type: i64, source: i64, body: StepBody| Step {
+        idx,
+        step_type,
+        status: step_status::DONE,
+        metadata: StepMetadata {
+            created_at: Some(t(idx as u32)),
+            source: Some(source),
+            ..Default::default()
+        },
+        error_details: None,
+        body,
+    };
+    let planner = |text: &str| StepBody::PlannerResponse {
+        response: text.into(),
+        thinking: None,
+        tool_calls: Vec::new(),
+    };
+    Conversation {
+        id: "corrupt".into(),
+        trajectory_id: "t-corrupt".into(),
+        trajectory_type: DEFAULT_TRAJECTORY_TYPE,
+        source: DEFAULT_TRAJECTORY_SOURCE,
+        metadata: TrajectoryMetadata {
+            workspace_uris: vec!["file:///tmp/ws".into()],
+            created_at: Some(t(0)),
+            ..Default::default()
+        },
+        steps: vec![
+            step(
+                0,
+                step_type::USER_INPUT,
+                step_source::USER,
+                StepBody::UserInput {
+                    text: "first".into(),
+                },
+            ),
+            step(
+                1,
+                step_type::PLANNER_RESPONSE,
+                step_source::MODEL,
+                planner("lost"),
+            ),
+            step(
+                2,
+                step_type::PLANNER_RESPONSE,
+                step_source::MODEL,
+                planner("last"),
+            ),
+        ],
+        ..Default::default()
+    }
+}
+
+/// A planner payload whose body (field 20) is the single byte 0x0a: a
+/// length-delimited tag with no length after it.
+fn truncated_planner_payload() -> Vec<u8> {
+    let mut payload = Vec::new();
+    toolpath_antigravity::proto::put_varint_field(
+        &mut payload,
+        1,
+        step_type::PLANNER_RESPONSE as u64,
+    );
+    toolpath_antigravity::proto::put_bytes(&mut payload, 20, &[0x0a]);
+    payload
+}
+
+#[test]
+fn undecodable_step_is_kept_in_place_and_the_read_succeeds() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("corrupt.db");
+    write_conversation_db(&three_turn_conversation(), &db_path).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let n = conn
+            .execute(
+                "UPDATE steps SET step_payload = ?1 WHERE idx = 1",
+                [truncated_planner_payload()],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    let read = ConversationReader::read_db(&db_path).unwrap();
+    assert_eq!(read.steps.len(), 3);
+    assert!(matches!(&read.steps[0].body, StepBody::UserInput { text } if text == "first"));
+    assert!(matches!(
+        &read.steps[2].body,
+        StepBody::PlannerResponse { response, .. } if response == "last"
+    ));
+    let bad = &read.steps[1];
+    assert_eq!(bad.idx, 1);
+    assert_eq!(bad.step_type, step_type::PLANNER_RESPONSE);
+    let StepBody::Undecodable { step_type, error } = &bad.body else {
+        panic!("expected an undecodable body, got {:?}", bad.body);
+    };
+    assert_eq!(*step_type, step_type::PLANNER_RESPONSE);
+    assert!(error.contains("malformed"), "{error}");
+    assert_eq!(
+        bad.metadata.created_at,
+        Some(Utc.with_ymd_and_hms(2026, 12, 2, 9, 0, 1).unwrap()),
+        "the metadata column still gives the step its timestamp"
+    );
+
+    let view = to_view(&read);
+    let ids: Vec<&str> = view
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Turn(t) => t.id.as_str(),
+            Item::Event(e) => e.id.as_str(),
+        })
+        .collect();
+    assert_eq!(ids, ["step-0", "step-1", "step-2"]);
+    let Item::Event(event) = &view.items[1] else {
+        panic!("item 1 must be an event");
+    };
+    assert_eq!(event.event_type, "step.planner_response");
+    assert_eq!(event.parent_id.as_deref(), Some("step-0"));
+    assert_eq!(event.data.len(), 1);
+    assert_eq!(
+        event.data[DECODE_ERROR_KEY],
+        serde_json::Value::String(error.clone())
+    );
+    let texts: Vec<_> = view
+        .turns()
+        .map(|t| (t.role.clone(), t.text.as_str()))
+        .collect();
+    assert_eq!(texts, [(Role::User, "first"), (Role::Assistant, "last")]);
+    let Item::Turn(after) = &view.items[2] else {
+        panic!("item 2 must be a turn");
+    };
+    assert_eq!(after.parent_id.as_deref(), Some("step-1"));
+}
+
+#[test]
+fn database_level_failures_are_still_errors() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("missing.db");
+    assert!(matches!(
+        ConversationReader::read_db(&missing),
+        Err(AntigravityError::SessionNotFound(_))
+    ));
+
+    let db_path = dir.path().join("nosteps.db");
+    write_conversation_db(&three_turn_conversation(), &db_path).unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("DROP TABLE steps", [])
+        .unwrap();
+    assert!(matches!(
+        ConversationReader::read_db(&db_path),
+        Err(AntigravityError::Sqlite(_))
+    ));
 }
 
 fn checkpoint_conversation() -> Conversation {

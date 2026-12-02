@@ -413,6 +413,17 @@ named `step.<name>` (lowercase, prefix removed), or `step.type_<n>` for a
 number the table does not list, with no data; see
 [field survival](#field-survival).
 
+A step whose payload does not parse (or, for a row with no payload, whose
+`metadata` or `error_details` column does not parse) does not fail the
+read. It keeps its place as an event with the same `step.<name>` name
+whose data holds one key, `decode_error`, the decoder's message; no bytes
+of the step are kept. Its timestamp comes from the `metadata` column when
+that still parses. The reader prints `Warning: step <idx> in <db path>
+could not be decoded: <message>` to stderr. An empty `data` therefore
+means a step type the reader does not decode, and `decode_error` means a
+step it could not parse. A database that cannot be opened, or that has
+no `steps` table, is still an error.
+
 ### Step status and source
 
 Status values (field 4; names from the binary via the earlier draft):
@@ -1115,6 +1126,7 @@ string-keyed map. Resume works without every field in the third group
 | checkpoint metadata ids and timestamps other than created-at | Dropped | as for other steps |
 | a checkpoint or undecoded step inside a sub-agent database | Dropped (known loss) | `DelegatedWork.turns` holds turns only, so a child conversation's events are not carried |
 | any other step type (undecoded) | Carried as a name only | a `ConversationEvent` named `step.<name>` from the `CortexStepType` table (`step.type_<n>` for an unlisted number), at its place, with no data; the body and any usage are not carried, and the event is not written back (known loss) |
+| a step that fails to decode | Carried as a name and an error only | a `ConversationEvent` named as for its step type, at its place, with `data["decode_error"]` the decoder's message and nothing else; the body, usage and tool-call join are lost, and the event is not written back (known loss). A tool step that fails to decode leaves its planner call without a result |
 
 ## Resume and headless usage
 

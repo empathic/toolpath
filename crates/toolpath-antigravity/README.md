@@ -54,6 +54,9 @@ for meta in convo.list_sessions()? {
 - Step types the reader does not decode surface as data-free `step.<name>`
   events (names from the `agy` 1.5.20 step type table) and are not written
   back.
+- A step that fails to decode does not fail the read: it surfaces in place as a
+  `step.<name>` event whose only data is `decode_error` (the decoder's
+  message), with a warning on stderr, and is not written back.
 - Under `agent-coding-session/v1.1.0`, a derived path's per-step token sum
   covers the main-line turns; folded sub-agent turns carry their own per-turn
   `token_usage` inside `extra["delegations"]` until `toolpath-convo` emits

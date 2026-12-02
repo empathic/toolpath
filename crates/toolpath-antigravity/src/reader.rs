@@ -71,7 +71,7 @@ impl ConversationReader {
 
         let metadata = read_trajectory_metadata(&conn)?;
         let gen_metadata = read_gen_metadata(&conn)?;
-        let steps = read_steps(&conn)?;
+        let steps = read_steps(&conn, db_path)?;
         let title = find_sibling_annotation_title(db_path, &id);
 
         Ok(Conversation {
@@ -328,7 +328,7 @@ pub(crate) fn decode_gen_metadata(idx: i64, buf: &[u8]) -> Result<GenMetadata> {
     })
 }
 
-fn read_steps(conn: &Connection) -> Result<Vec<Step>> {
+fn read_steps(conn: &Connection, db_path: &Path) -> Result<Vec<Step>> {
     let mut stmt = conn.prepare(
         "SELECT idx, step_type, status, metadata, error_details, step_payload
          FROM steps
@@ -344,38 +344,80 @@ fn read_steps(conn: &Connection) -> Result<Vec<Step>> {
         let col_err: Option<Vec<u8>> = row.get(4)?;
         let payload: Option<Vec<u8>> = row.get(5)?;
 
-        let step = if let Some(bytes) = payload {
-            decode_step(
-                idx,
-                col_type,
-                col_status,
-                col_meta.as_deref(),
-                col_err.as_deref(),
-                &bytes,
-            )?
-        } else {
-            let metadata = match col_meta.as_deref() {
-                Some(m) => decode_step_metadata(m)?,
-                None => StepMetadata::default(),
-            };
-            let error_details = match col_err.as_deref() {
-                Some(e) => decode_error_details(e)?,
-                None => None,
-            };
-            Step {
-                idx,
-                step_type: col_type,
-                status: col_status,
-                metadata,
-                error_details,
-                body: StepBody::Unknown {
-                    step_type: col_type,
-                },
-            }
-        };
+        let step = decode_step_row(
+            idx,
+            col_type,
+            col_status,
+            col_meta.as_deref(),
+            col_err.as_deref(),
+            payload.as_deref(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "Warning: step {idx} in {} could not be decoded: {e}",
+                db_path.display()
+            );
+            undecodable_step(idx, col_type, col_status, col_meta.as_deref(), &e)
+        });
         out.push(step);
     }
     Ok(out)
+}
+
+fn decode_step_row(
+    idx: i64,
+    col_type: i64,
+    col_status: i64,
+    col_meta: Option<&[u8]>,
+    col_err: Option<&[u8]>,
+    payload: Option<&[u8]>,
+) -> Result<Step> {
+    if let Some(bytes) = payload {
+        return decode_step(idx, col_type, col_status, col_meta, col_err, bytes);
+    }
+    let metadata = match col_meta {
+        Some(m) => decode_step_metadata(m)?,
+        None => StepMetadata::default(),
+    };
+    let error_details = match col_err {
+        Some(e) => decode_error_details(e)?,
+        None => None,
+    };
+    Ok(Step {
+        idx,
+        step_type: col_type,
+        status: col_status,
+        metadata,
+        error_details,
+        body: StepBody::Unknown {
+            step_type: col_type,
+        },
+    })
+}
+
+/// The `metadata` column is a copy of payload field 5, so it can still give
+/// the step its timestamp when the payload itself does not parse.
+fn undecodable_step(
+    idx: i64,
+    col_type: i64,
+    col_status: i64,
+    col_meta: Option<&[u8]>,
+    error: &AntigravityError,
+) -> Step {
+    let metadata = col_meta
+        .and_then(|m| decode_step_metadata(m).ok())
+        .unwrap_or_default();
+    Step {
+        idx,
+        step_type: col_type,
+        status: col_status,
+        metadata,
+        error_details: None,
+        body: StepBody::Undecodable {
+            step_type: col_type,
+            error: error.to_string(),
+        },
+    }
 }
 
 pub(crate) fn decode_step(

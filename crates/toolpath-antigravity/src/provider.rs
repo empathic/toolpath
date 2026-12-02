@@ -28,6 +28,11 @@ pub const CHECKPOINT_EVENT_TYPE: &str = "step.checkpoint";
 /// Key of the checkpoint event's summary in `ConversationEvent::data`.
 pub const CHECKPOINT_SUMMARY_KEY: &str = "session_summary";
 
+/// Key of the decoder's message in the data of the event an undecodable
+/// step becomes. An event for a step type the reader does not decode has no
+/// data, so this key is what tells the two apart.
+pub const DECODE_ERROR_KEY: &str = "decode_error";
+
 /// Classify an Antigravity tool name into Toolpath's [`ToolCategory`] ontology.
 ///
 /// Covers the tools observed in `agy` 1.5.18 / 1.5.19 (`read_file`, `write_file`,
@@ -88,7 +93,9 @@ pub fn native_name(category: ToolCategory, input: &Value) -> &'static str {
 /// User, planner and system steps become turns; tool steps join their planner
 /// turn. A checkpoint step becomes a [`CHECKPOINT_EVENT_TYPE`] event carrying
 /// its summary, and any other step type becomes an event named by
-/// [`step_event_type`] with no data. Every item is chained to the one before it.
+/// [`step_event_type`] with no data. A step that failed to decode becomes an
+/// event of the same name carrying only [`DECODE_ERROR_KEY`]. Every item is
+/// chained to the one before it.
 pub fn to_view(convo: &Conversation) -> ConversationView {
     // Build step-index -> model name and model-enum -> model name lookup tables
     // from `gen_metadata`. Preference: API-style model id (field 19) over display name (field 21).
@@ -317,6 +324,17 @@ pub fn to_view(convo: &Conversation) -> ConversationView {
                     parent_id: None,
                     event_type: step_event_type(*step_type),
                     data: HashMap::new(),
+                }));
+            }
+            StepBody::Undecodable { step_type, error } => {
+                let mut data = HashMap::new();
+                data.insert(DECODE_ERROR_KEY.to_string(), Value::String(error.clone()));
+                items.push(Item::Event(ConversationEvent {
+                    id: turn_id,
+                    timestamp: ts,
+                    parent_id: None,
+                    event_type: step_event_type(*step_type),
+                    data,
                 }));
             }
             // Joined onto the originating planner turn by call id.
@@ -867,6 +885,32 @@ mod tests {
         assert!(events[1].data.is_empty());
         let last = view.turns().last().unwrap();
         assert_eq!(last.parent_id.as_deref(), Some("step-2"));
+    }
+
+    #[test]
+    fn undecodable_step_is_told_apart_from_an_undecoded_type_by_its_data() {
+        let convo = conversation(vec![
+            step(17, 17, StepBody::Unknown { step_type: 17 }),
+            step(
+                18,
+                step_type::TOOL,
+                StepBody::Undecodable {
+                    step_type: step_type::TOOL,
+                    error: "malformed protobuf: truncated or invalid varint".into(),
+                },
+            ),
+        ]);
+        let view = to_view(&convo);
+        let events: Vec<_> = view.events().collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event_type, "step.error_message");
+        assert!(events[0].data.is_empty());
+        assert_eq!(events[1].event_type, "step.generic");
+        assert_eq!(events[1].data.len(), 1);
+        assert_eq!(
+            events[1].data[DECODE_ERROR_KEY],
+            Value::String("malformed protobuf: truncated or invalid varint".into())
+        );
     }
 
     #[test]

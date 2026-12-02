@@ -715,7 +715,7 @@ fn encode_step(step: &Step, meta_bytes: &[u8], err_bytes: Option<&[u8]>) -> Vec<
             }
             proto::put_bytes(&mut out, 30, &body);
         }
-        StepBody::Unknown { .. } => {}
+        StepBody::Unknown { .. } | StepBody::Undecodable { .. } => {}
     }
     out
 }
