@@ -121,8 +121,11 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   stamp through them, so a current-schema session it lists also derives;
   so does `path show opencode` (the share and import pickers' preview),
   and `p import opencode` with no session and no picker takes the newest
-  session of either schema. `ConvoIO::list_session_metadata` lists both
-  schemas' sessions newest first; `ConvoIO::list_sessions`,
+  session of either schema, within `--project` when one is given (it
+  ignored `--project` before). `ConvoIO::list_session_metadata` lists both
+  schemas' sessions newest first, and counts a migrated session's
+  messages as a whole read reads them (the older tables', then the rows
+  after the copy); `ConvoIO::list_sessions`,
   `OpencodeConvo::most_recent_session` and `read_all_sessions` (the older
   tables, typed) give none for a store with only the current schema
   instead of failing.

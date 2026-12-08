@@ -584,3 +584,25 @@ fn a_revert_right_after_the_upgrade_continues_from_where_it_reverted_to() {
     assert!(!on("msg_06") && !on("msg_07"));
     assert!(on("msg_05"));
 }
+
+/// A migrated session lists as many messages as a whole read reads: the
+/// older tables' seven, not the copy's eight, then those written after.
+#[test]
+fn a_migrated_session_lists_the_messages_it_reads() {
+    let store = Store::new(|s| s);
+    let count = || {
+        store
+            .manager()
+            .io()
+            .read_metadata("ses_mig")
+            .unwrap()
+            .message_count
+    };
+    assert_eq!(count(), 7);
+    for sql in AFTER {
+        store.load(sql);
+    }
+    assert_eq!(count(), 9);
+    let listed = store.manager().list_sessions().unwrap();
+    assert_eq!(listed[0].message_count, 9);
+}

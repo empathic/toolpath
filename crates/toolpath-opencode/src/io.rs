@@ -325,6 +325,29 @@ impl ConvoIO {
 }
 
 /// The listing record of a current-schema session.
+/// How many messages a whole read of a current-schema session reads: for
+/// a migrated one, the older tables' messages and the rows after the copy
+/// (not the copy's own rows, which a whole read does not read). Ids only.
+fn v2_message_count(db: &DbReader, session: &str) -> Result<usize> {
+    let ids = |sql: &str| -> Result<Vec<String>> {
+        let mut stmt = db.conn().prepare(sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params![session], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    if !crate::v2::has_table(db.conn(), "session")? || db.get_session(session)?.is_none() {
+        return crate::v2::message_count(db.conn(), session);
+    }
+    let older: std::collections::HashSet<String> =
+        ids("SELECT id FROM message WHERE session_id = ?1")?
+            .into_iter()
+            .collect();
+    let rows = ids("SELECT id FROM session_message WHERE session_id = ?1 ORDER BY seq ASC")?;
+    let copy = crate::v2::copy_of(rows.iter().map(String::as_str), &older);
+    Ok(older.len() + rows.iter().filter(|id| !copy.rows.contains(*id)).count())
+}
+
 fn v2_metadata(db: &DbReader, s: &crate::v2::SessionV2) -> Result<SessionMetadata> {
     Ok(SessionMetadata {
         id: s.id.clone(),
@@ -334,7 +357,7 @@ fn v2_metadata(db: &DbReader, s: &crate::v2::SessionV2) -> Result<SessionMetadat
         version: s.version.clone(),
         started_at: Utc.timestamp_millis_opt(s.time_created).single(),
         last_activity: Utc.timestamp_millis_opt(s.time_updated).single(),
-        message_count: crate::v2::message_count(db.conn(), &s.id)?,
+        message_count: v2_message_count(db, &s.id)?,
         first_user_message: crate::v2::first_user_text(db.conn(), &s.id)?,
         summary_additions: None,
         summary_deletions: None,
