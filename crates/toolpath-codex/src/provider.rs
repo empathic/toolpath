@@ -555,6 +555,7 @@ impl<'a> Builder<'a> {
             input,
             result: None,
             category,
+            background: None,
         };
 
         let (turn_idx, tool_idx) = match self.last_assistant_turn_index() {

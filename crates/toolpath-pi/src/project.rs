@@ -787,6 +787,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::FileRead),
+            background: None,
         }];
         let session = PiProjector::default().project(&view_with(vec![t])).unwrap();
         // session header + assistant + tool-result = 3 entries
@@ -847,6 +848,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::FileRead),
+            background: None,
         }];
         let mut a2 = assistant_turn("a2", "done");
         a2.parent_id = Some("a1".into());
@@ -871,6 +873,7 @@ mod tests {
             input: serde_json::json!({"command": "ls"}),
             result: None,
             category: Some(ToolCategory::Shell),
+            background: None,
         }];
         let session = PiProjector::default().project(&view_with(vec![t])).unwrap();
         match &session.entries[1] {

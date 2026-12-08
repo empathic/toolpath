@@ -427,6 +427,7 @@ mod tests {
                             is_error: false,
                         }),
                         category: None,
+                        background: None,
                     },
                     ToolInvocation {
                         id: "u2".into(),
@@ -434,6 +435,7 @@ mod tests {
                         input: serde_json::json!({"command": "cargo test"}),
                         result: None,
                         category: None,
+                        background: None,
                     },
                 ],
                 model: None,

@@ -603,6 +603,7 @@ fn to_invocation(
         input,
         result,
         category: tool_category(&tp.tool),
+        background: None,
     }
 }
 

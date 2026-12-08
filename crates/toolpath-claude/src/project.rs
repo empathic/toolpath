@@ -1498,6 +1498,7 @@ mod tests {
             input: serde_json::json!({"file_path": "src/main.rs"}),
             result: None,
             category: None,
+            background: None,
         }];
 
         let view = make_view("sess-1", vec![turn]);
@@ -1612,6 +1613,7 @@ mod tests {
                 is_error: false,
             }),
             category: None,
+            background: None,
         }];
 
         let view = make_view("sess-1", vec![user_turn("u1", "Go"), turn]);
@@ -1669,6 +1671,7 @@ mod tests {
                 is_error: true,
             }),
             category: None,
+            background: None,
         }];
         let view = make_view("sess-1", vec![user_turn("u1", "Go"), turn]);
         let convo = ClaudeProjector.project(&view).unwrap();
@@ -1698,6 +1701,7 @@ mod tests {
             input: serde_json::json!({}),
             result: None, // no result
             category: None,
+            background: None,
         }];
 
         let view = make_view("sess-1", vec![turn]);
@@ -1799,6 +1803,7 @@ mod tests {
             input: serde_json::json!({"command": "ls"}),
             result: None,
             category: None,
+            background: None,
         }];
 
         let view = make_view("sess-1", vec![turn]);
@@ -1830,6 +1835,7 @@ mod tests {
                     is_error: false,
                 }),
                 category: None,
+                background: None,
             },
             ToolInvocation {
                 id: "t2".to_string(),
@@ -1840,6 +1846,7 @@ mod tests {
                     is_error: true,
                 }),
                 category: None,
+                background: None,
             },
         ];
 
@@ -1906,6 +1913,7 @@ mod tests {
                     is_error: false,
                 }),
                 category: None,
+                background: None,
             },
             ToolInvocation {
                 id: "t2".to_string(),
@@ -1913,6 +1921,7 @@ mod tests {
                 input: serde_json::json!({}),
                 result: None, // no result for this one
                 category: None,
+                background: None,
             },
         ];
 
@@ -1957,6 +1966,7 @@ mod tests {
                 is_error: false,
             }),
             category: None,
+            background: None,
         }];
 
         let view = make_view("sess-1", vec![turn]);

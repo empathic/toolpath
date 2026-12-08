@@ -2,6 +2,52 @@
 
 All notable changes to the Toolpath workspace are documented here.
 
+## Background work, and a Claude watcher that keeps late results — unreleased
+
+Lands in the unreleased `toolpath-convo` 0.12.0 and `toolpath-claude`
+0.14.0.
+
+- **`toolpath-convo`**: **Breaking** — `ToolInvocation` gains
+  `background: Option<BackgroundWork>`; code that builds a
+  `ToolInvocation` with a struct literal must set it (every constructor in
+  the workspace does). It records work a call left running after it
+  returned: `id` (the provider's id for the work), `kind` (`Delegation`
+  for a subagent, `Task` for anything else), `label`, `started_at`, and
+  `finished: Option<BackgroundFinish { at, status, summary }>` with
+  `status` `Completed | Failed | Stopped | Expired | Ended | Other(String)`
+  (`Ended`: ended, how not known). Both enums are exhaustive, like
+  `ToolCategory`; a provider's unnamed status goes in `Other`. Running
+  means no end recorded; work whose process died reads as running, so
+  consumers scope by `started_at` (`BackgroundWork::started_before`).
+  `ConversationView::background_work()` and `running_background_work()`
+  list it with the call that started it. `ConversationProvider` and
+  `ConversationWatcher` gain `reports_background_work()` (default
+  `false`), which tells "launched nothing" from "this provider does not
+  say". `derive_path` does not carry the field into a `Path`.
+  `WatcherEvent::TurnUpdated` is documented to arrive any number of polls
+  after its `Turn`, and for turns a watcher never sent as a `Turn`.
+- **`toolpath-claude`**: reads background work from receipts (`Agent`,
+  `SendMessage` resumes, background or timed-out `Bash`, `Monitor`, MCP
+  calls moved to the background) and ends from `<task-notification>`s,
+  whether written as a user entry or a `queued_command` attachment: by
+  the call they name, by the task's oldest running run when they name
+  only the task or a call the transcript never shows; from `TaskStop` and
+  `KillShell`; from a monitor's expiry; and from a resume, which ends
+  every earlier run of that agent as `Ended` until a notification naming
+  its call says how (final once a later run of the agent has finished,
+  when the watcher lets the turn go). An end written before its receipt is kept for it. A
+  result written twice is read once. An entry with an `origin` other
+  than `task-notification` is never read as a notification; one with no
+  `origin` is, only when its text is nothing but notification blocks.
+  **Breaking** (behaviour) — the `ConversationWatcher` trait impl no
+  longer drops a tool result written in a later poll than its call: the
+  watcher keeps the turns that can still change and emits a
+  `TurnUpdated` when a result, a launch or an end arrives, possibly many
+  polls later, and for a turn `skip_existing`/`mark_seen` skipped (from
+  the current chain segment). A consumer replacing its copies converges
+  on a whole read. A watcher with a role filter holds nothing between
+  polls.
+
 ## path-cli 0.32.0 — 2026-10-07
 
 - **`path-cli`** (0.32.0): path-cli records where each session's path

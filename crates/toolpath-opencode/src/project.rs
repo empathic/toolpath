@@ -862,6 +862,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::Shell),
+            background: None,
         }];
         let s = OpencodeProjector::default()
             .project(&view_with(vec![t]))
@@ -900,6 +901,7 @@ mod tests {
                 is_error: true,
             }),
             category: Some(ToolCategory::Shell),
+            background: None,
         }];
         let s = OpencodeProjector::default()
             .project(&view_with(vec![t]))
@@ -924,6 +926,7 @@ mod tests {
             input: json!({"file_path": "x.rs", "old_string": "a", "new_string": "b"}),
             result: None,
             category: Some(ToolCategory::FileWrite),
+            background: None,
         }];
         let s = OpencodeProjector::default()
             .project(&view_with(vec![t]))

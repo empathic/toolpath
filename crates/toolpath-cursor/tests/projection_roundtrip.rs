@@ -271,6 +271,7 @@ fn projector_accepts_foreign_view_shape() {
                         is_error: false,
                     }),
                     category: Some(ToolCategory::FileWrite),
+                    background: None,
                 }],
                 model: Some("claude-opus-4-7".into()),
                 stop_reason: Some("end_turn".into()),

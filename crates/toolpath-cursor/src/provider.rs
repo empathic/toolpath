@@ -640,6 +640,7 @@ impl<'a> Builder<'a> {
             input,
             result,
             category: tool_category(tf.tool, &tf.name),
+            background: None,
         }
     }
 

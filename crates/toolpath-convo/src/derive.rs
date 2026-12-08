@@ -1515,6 +1515,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(crate::ToolCategory::FileWrite),
+            background: None,
         }];
         assistant.file_mutations = vec![crate::FileMutation {
             path: "a.rs".into(),
@@ -1633,6 +1634,7 @@ mod tests {
             input,
             result: None,
             category: Some(ToolCategory::FileWrite),
+            background: None,
         }
     }
 
@@ -1703,6 +1705,7 @@ mod tests {
             input: serde_json::json!({"file_path": "x.rs"}),
             result: None,
             category: Some(ToolCategory::FileRead),
+            background: None,
         }];
         let view = view_with(vec![turn]);
         let path = derive_path(&view, &DeriveConfig::default());
@@ -1900,6 +1903,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::FileRead),
+            background: None,
         }];
         let view = view_with(vec![turn]);
         let path = derive_path(&view, &DeriveConfig::default());
@@ -1916,6 +1920,7 @@ mod tests {
             input: serde_json::json!({}),
             result: None,
             category: Some(ToolCategory::FileRead),
+            background: None,
         }];
         let view = view_with(vec![turn]);
         let cfg = DeriveConfig {

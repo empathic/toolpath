@@ -1336,6 +1336,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::Shell),
+            background: None,
         }];
         let s = CodexProjector::default()
             .project(&view_with(vec![t]))
@@ -1393,6 +1394,7 @@ mod tests {
             input: json!({"command": "ls"}),
             result: None,
             category: Some(ToolCategory::Shell),
+            background: None,
         }];
         let s = CodexProjector::default()
             .project(&view_with(vec![t]))
@@ -1423,6 +1425,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::FileWrite),
+            background: None,
         }];
         let s = CodexProjector::default()
             .project(&view_with(vec![t]))

@@ -158,7 +158,21 @@ parameter.
 {"todos": [{"content": "...", "status": "completed", "activeForm": "..."}, ...]}
 ```
 
-**`Task`** (expected shape):
+**`Agent`** (Claude Code 2.1.x launches every delegation in the
+background; the result is a receipt, see [Background work](#background-work)):
+```json
+{
+  "isAsync": true,
+  "status": "async_launched",
+  "agentId": "ab0a84636c2e04e97",
+  "description": "Review the parser",
+  "prompt": "...",
+  "outputFile": "/private/tmp/.../tasks/ab0a84636c2e04e97.output",
+  "canReadOutputFile": true
+}
+```
+
+**`Task`** (older, synchronous; expected shape):
 ```json
 {
   "agentId": "a7bf2fd",
@@ -203,6 +217,84 @@ Tools provided by MCP servers appear as `mcp__<server>__<tool>`.
 The `input` schema is controlled by the MCP server, not Claude Code —
 the list above has nothing to say about them.
 
+## Background work
+
+Several calls are answered at once with a receipt while the work goes
+on out of the model's sight. The receipt is the call's ordinary
+`tool_result`, written a second or so after the call; the structured
+`toolUseResult` on its entry names the work:
+
+| Call | Receipt text opens with | `toolUseResult` | Kind |
+|---|---|---|---|
+| `Agent` / `Task` | `Async agent launched successfully.` then an `agentId: <id>` line | `isAsync: true`, `agentId` | subagent |
+| `SendMessage` to a subagent that had stopped | JSON `{"message":"Resuming agent …"}` | `resumedAgentId` | the same subagent, run again |
+| `Bash` with `run_in_background` | `Command running in background with ID: <id>.` | `backgroundTaskId` | task |
+| `Bash` that outran its timeout | `Command did not complete within its <n>s timeout and was moved to the background (ID: <id>).` | `backgroundTaskId`, `timedOutAfterMs` | task |
+| `Monitor` | `Monitor started (task <id>, expires in 30m …)` | `taskId`, `timeoutMs`, `persistent` | task |
+| an MCP tool past its time limit | `MCP tool "<server>/<tool>" is still running after 120s. It was moved to the background as task <id> …` | none (content blocks) | task |
+
+A `SendMessage` to a subagent still running is queued for it
+(`"Message queued for delivery to <id> …"`, no `resumedAgentId`) and
+starts nothing.
+
+The end arrives as a `<task-notification>` block:
+
+```
+<task-notification>
+<task-id>ab0a84636c2e04e97</task-id>
+<tool-use-id>toolu_016wbAXWkcWRLKZDRe2gZfs4</tool-use-id>
+<output-file>/private/tmp/.../tasks/ab0a84636c2e04e97.output</output-file>
+<status>completed</status>
+<summary>Agent "Review the parser" finished</summary>
+<result>…</result>
+</task-notification>
+```
+
+- It is written as a `user` entry (whose `origin.kind` is
+  `"task-notification"`) when the agent is idle, and as a
+  `queued_command` attachment (see [entry-types.md](entry-types.md))
+  when it is mid-turn. In the large sessions sampled, most subagent
+  ends are queued.
+- `<tool-use-id>`, when present, usually names the call that started
+  the run it ends: the `Agent` call, or the `SendMessage` that resumed
+  it. Not always: in one sampled session the end of a resumed run names
+  a call that appears nowhere in the transcript, and only its
+  `<task-id>` places it. Many name only the `<task-id>`, background
+  commands' most of all.
+- A subagent can be resumed and notify again under the same
+  `<task-id>`. Claude Code resumes only a subagent that has stopped, so
+  a resume (`resumedAgentId`) is itself evidence that every earlier run
+  of that agent has ended, even when no end for it is ever written (it
+  happens: a run with no end, resumed, then a task-only end that is the
+  resumed run's). A run's end can also be written *after* the next
+  run's launch (it was queued while the agent was busy), with a
+  timestamp before it; its `<tool-use-id>` then says which run it ends.
+- `<status>` is `completed`, `failed`, `killed` or `stopped`. A block
+  without one is not an end: a monitor's events come as
+  `<event>…</event>` blocks, and a monitor's end is the event
+  `[Monitor expired after 30m …]`. A subagent resumed from its
+  transcript view by the person gets a status-less notification saying
+  so.
+- A successful `TaskStop` (`toolUseResult.task_id`; the older
+  `KillShell` takes `shell_id`) ends the task it names. For subagents a
+  `killed` notification may follow; for commands and monitors none
+  does.
+- An end can be written before the launch's receipt, when the work is
+  short.
+- Work whose Claude Code process exits never gets its end written: a
+  resumed conversation's history holds launches that read as running
+  for ever.
+
+`toolpath-claude` reads all of this into `ToolInvocation.background`
+(see `toolpath_convo::BackgroundWork`). A run a resume ends gets the
+status `Ended` (ended, how unknown) until a notification naming its call
+says how; once a later run of the same agent has finished, any such
+notification would have been written, and `Ended` is final. An entry
+whose `origin.kind` is anything but `"task-notification"` (a person, a
+peer, a coordinator) is never taken for a notification. One with no
+`origin` is, only when its text is nothing but notification blocks: a
+person quoting a block among words of their own is not.
+
 ## Consumer concerns
 
 ### Cross-boundary pairing
@@ -210,7 +302,10 @@ the list above has nothing to say about them.
 When watching a live session, a `tool_use` may appear in one read
 window and its `tool_result` in a later one. A consumer that emits
 turns eagerly needs a "late join" step that merges the result back
-into the earlier assistant turn once it arrives.
+into the earlier assistant turn once it arrives. Background receipts
+make this the common case for delegations: the receipt lands a second
+or more after the call. `toolpath-claude`'s watcher keeps the turns
+that can still change and emits a `TurnUpdated` for them.
 
 ### Permission prompts leave no trace
 

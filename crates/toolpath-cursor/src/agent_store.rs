@@ -280,6 +280,7 @@ impl AgentStore {
                                 name,
                                 input: p["args"].clone(),
                                 result: None,
+                                background: None,
                             }
                         })
                         .collect();
@@ -659,6 +660,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::Shell),
+            background: None,
         }];
         ConversationView {
             id: "chat-1".into(),

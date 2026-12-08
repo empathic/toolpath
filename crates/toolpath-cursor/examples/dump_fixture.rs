@@ -265,6 +265,7 @@ fn view_from_jsonl(
                     // cursor's `tool_category` handles agent-side
                     // names (Shell, Write, Read, Glob, …) directly.
                     category: tool_category(0, &name),
+                    background: None,
                 }
             })
             .collect();

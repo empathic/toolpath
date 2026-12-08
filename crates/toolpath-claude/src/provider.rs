@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::ClaudeConvo;
+use crate::background;
 use crate::types::{Conversation, ConversationEntry, Line, Message, MessageContent, MessageRole};
 #[cfg(any(feature = "watcher", test))]
 use toolpath_convo::WatcherEvent;
@@ -78,6 +79,20 @@ pub fn native_name(category: ToolCategory, args: &serde_json::Value) -> Option<&
 /// Convert a single entry to a Turn without cross-entry assembly.
 /// Tool results within the same message are still matched.
 fn message_to_turn(entry: &ConversationEntry, msg: &Message) -> Turn {
+    let mut turn = bare_message_to_turn(entry, msg);
+    fill_file_mutations(&mut turn, entry.cwd.as_deref());
+    turn
+}
+
+/// The turn's file mutations, which [`bare_message_to_turn`] leaves out:
+/// they can ask git for a file's prior contents, which a turn that may
+/// never be shown should not cost.
+fn fill_file_mutations(turn: &mut Turn, cwd: Option<&str>) {
+    turn.file_mutations = compute_file_mutations(&turn.tool_uses, cwd);
+}
+
+/// [`message_to_turn`] without the file mutations.
+fn bare_message_to_turn(entry: &ConversationEntry, msg: &Message) -> Turn {
     let text = msg.text();
 
     let thinking = msg.thinking().map(|parts| parts.join("\n"));
@@ -94,11 +109,10 @@ fn message_to_turn(entry: &ConversationEntry, msg: &Message) -> Turn {
                 input: tu.input.clone(),
                 result,
                 category,
+                background: None,
             }
         })
         .collect();
-
-    let file_mutations = compute_file_mutations(&tool_uses, entry.cwd.as_deref());
 
     let token_usage = msg.usage.as_ref().map(|u| TokenUsage {
         input_tokens: u.input_tokens,
@@ -150,7 +164,7 @@ fn message_to_turn(entry: &ConversationEntry, msg: &Message) -> Turn {
         attributed_token_usage: None,
         environment,
         delegations,
-        file_mutations,
+        file_mutations: Vec::new(),
     }
 }
 
@@ -280,35 +294,6 @@ fn is_tool_result_only(entry: &ConversationEntry) -> bool {
     msg.role == MessageRole::User && msg.text().is_empty() && !msg.tool_results().is_empty()
 }
 
-/// Merge tool results from a tool-result-only message into existing turns.
-///
-/// Matches by `tool_use_id` — scans backwards through turns to find the
-/// `ToolInvocation` with a matching `id` for each result. This handles
-/// cases where a single result entry carries results for tool uses from
-/// different assistant turns.
-///
-/// Returns true if any results were merged.
-fn merge_tool_results(turns: &mut [Turn], msg: &Message) -> bool {
-    let mut merged = false;
-    for tr in msg.tool_results() {
-        for turn in turns.iter_mut().rev() {
-            if let Some(invocation) = turn
-                .tool_uses
-                .iter_mut()
-                .find(|tu| tu.id == tr.tool_use_id && tu.result.is_none())
-            {
-                invocation.result = Some(ToolResult {
-                    content: tr.content.text(),
-                    is_error: tr.is_error,
-                });
-                merged = true;
-                break;
-            }
-        }
-    }
-    merged
-}
-
 /// Mutable accessor for the turn inside an [`Item`], if it is one.
 fn item_turn_mut(item: &mut Item) -> Option<&mut Turn> {
     match item {
@@ -318,12 +303,13 @@ fn item_turn_mut(item: &mut Item) -> Option<&mut Turn> {
 }
 
 /// Merge a tool-result-only message into the turns already pushed onto
-/// `items`. Equivalent to [`merge_tool_results`] but operating on the
-/// interleaved item stream — non-turn items (events, compaction) are skipped.
-/// Each result walks the items backwards and stops at the first turn with
-/// a matching open tool use, so a carrier normally touches one or two turns.
-fn merge_tool_results_into_items(items: &mut [Item], msg: &Message) -> bool {
-    let mut merged = false;
+/// `items`, matching by `tool_use_id` — a single carrier may answer calls
+/// from different assistant turns. Non-turn items (events, compaction) are
+/// skipped. Each result walks the items backwards and stops at the first
+/// turn with a matching open tool use, so a carrier normally touches one
+/// or two turns. Returns true if any results were merged.
+fn merge_tool_results_into_items(items: &mut [Item], msg: &Message) -> Vec<String> {
+    let mut merged = Vec::new();
     for tr in msg.tool_results() {
         for turn in items.iter_mut().rev().filter_map(item_turn_mut) {
             if let Some(invocation) = turn
@@ -335,7 +321,7 @@ fn merge_tool_results_into_items(items: &mut [Item], msg: &Message) -> bool {
                     content: tr.content.text(),
                     is_error: tr.is_error,
                 });
-                merged = true;
+                merged.push(tr.tool_use_id.to_string());
                 break;
             }
         }
@@ -403,6 +389,10 @@ fn conversation_to_view(convo: &Conversation) -> ConversationView {
     let mut parent_rewrites: HashMap<String, String> = HashMap::new();
     // The UUID of the last turn emitted into `items`.
     let mut last_turn_uuid: Option<String> = None;
+    // Background work, folded in file order, and where each call's turn
+    // sits in `items` for the fold to reach it.
+    let mut tracker = background::Tracker::default();
+    let mut call_items: HashMap<String, usize> = HashMap::new();
 
     for line in convo.lines() {
         let entry = match line {
@@ -418,6 +408,14 @@ fn conversation_to_view(convo: &Conversation) -> ConversationView {
             }
             Line::Entry(entry) => entry,
         };
+        tracker.entry(
+            &mut ItemCalls {
+                items: &mut items,
+                index: &call_items,
+            },
+            entry,
+        );
+        tracker.take_final();
 
         let Some(msg) = &entry.message else {
             // Message-less entries (attachments, snapshots, compaction
@@ -453,7 +451,24 @@ fn conversation_to_view(convo: &Conversation) -> ConversationView {
         // aren't preserved across the roundtrip, but the Claude UI walks
         // the chain by parentUuid, not by specific UUIDs, so that's fine.)
         if is_tool_result_only(entry) {
-            merge_tool_results_into_items(&mut items, msg);
+            let merged = merge_tool_results_into_items(&mut items, msg);
+            let results = msg.tool_results();
+            // Only a result that filled its call is read: a repeat of one
+            // already merged (a stop written twice) is not read again.
+            for tr in results
+                .iter()
+                .filter(|tr| merged.iter().any(|m| m == tr.tool_use_id))
+            {
+                tracker.result(
+                    &mut ItemCalls {
+                        items: &mut items,
+                        index: &call_items,
+                    },
+                    tr.tool_use_id,
+                    entry,
+                    results.len() == 1,
+                );
+            }
             if let Some(prev) = &last_turn_uuid {
                 parent_rewrites.insert(entry.uuid.clone(), prev.clone());
             }
@@ -469,6 +484,9 @@ fn conversation_to_view(convo: &Conversation) -> ConversationView {
         chain_past_headerless(&mut turn.parent_id, &mut run_anchor, &last_item_id);
         last_turn_uuid = Some(turn.id.clone());
         last_item_id = Some(turn.id.clone());
+        for call in &turn.tool_uses {
+            call_items.insert(call.id.clone(), items.len());
+        }
         items.push(Item::Turn(turn));
     }
 
@@ -545,6 +563,31 @@ fn conversation_to_view(convo: &Conversation) -> ConversationView {
         base: view_base,
         producer,
     }
+}
+
+/// The calls of a view under construction, by the index of their turn's
+/// item.
+struct ItemCalls<'a> {
+    items: &'a mut [Item],
+    index: &'a HashMap<String, usize>,
+}
+
+impl background::Calls for ItemCalls<'_> {
+    fn call_mut(
+        &mut self,
+        id: &str,
+    ) -> Option<(&mut ToolInvocation, Option<chrono::DateTime<chrono::Utc>>)> {
+        let turn = item_turn_mut(self.items.get_mut(*self.index.get(id)?)?)?;
+        let at = background::time(&turn.timestamp);
+        let call = turn.tool_uses.iter_mut().find(|c| c.id == id)?;
+        Some((call, at))
+    }
+
+    fn seen(&self, id: &str) -> bool {
+        self.index.contains_key(id)
+    }
+
+    fn touched(&mut self, _: &str) {}
 }
 
 /// Closes an open headerless run at a uuid-bearing item: when the item's
@@ -827,6 +870,13 @@ impl ConversationProvider for ClaudeConvo {
         })
     }
 
+    /// Claude Code launches subagents, background commands, monitors and
+    /// slow MCP calls as background work, and records their ends; see
+    /// [`ToolInvocation::background`].
+    fn reports_background_work(&self) -> bool {
+        true
+    }
+
     fn list_metadata(&self, project: &str) -> toolpath_convo::Result<Vec<ConversationMeta>> {
         let metas = self
             .list_conversation_metadata(project)
@@ -868,47 +918,12 @@ impl toolpath_convo::ConversationWatcher for crate::watcher::ConversationWatcher
             });
         }
 
-        for entry in &entries {
-            let Some(msg) = &entry.message else {
-                events.push(entry_to_watcher_event(entry));
-                continue;
-            };
-
-            if is_tool_result_only(entry) {
-                // Find matching turns in previously emitted events and in
-                // our assembled state, merge results, emit TurnUpdated.
-                // Walk events in reverse to find the turn to update.
-                let mut updated_turn: Option<Turn> = None;
-
-                // Search backwards through events emitted this poll cycle
-                for event in events.iter_mut().rev() {
-                    if let WatcherEvent::Turn(turn) | WatcherEvent::TurnUpdated(turn) = event
-                        && turn.tool_uses.iter().any(|tu| {
-                            tu.result.is_none()
-                                && msg.tool_results().iter().any(|tr| tr.tool_use_id == tu.id)
-                        })
-                    {
-                        // Merge results into this turn
-                        let mut updated = (**turn).clone();
-                        merge_tool_results(std::slice::from_mut(&mut updated), msg);
-                        updated_turn = Some(updated.clone());
-                        // Also update the existing event in-place so later
-                        // result entries can find the right state
-                        **turn = updated;
-                        break;
-                    }
-                }
-
-                if let Some(turn) = updated_turn {
-                    events.push(WatcherEvent::TurnUpdated(Box::new(turn)));
-                }
-                // If no matching turn found, the tool-result-only entry
-                // is silently dropped (the matching turn was emitted in a
-                // prior poll cycle and can't be updated from here).
-                continue;
-            }
-
-            events.push(entry_to_watcher_event(entry));
+        self.live.read(&entries, Some(&mut events));
+        if self.is_filtered() {
+            // A filtered watcher is not shown the entries that would let
+            // its held turns go (a role filter drops the other side's), so
+            // it holds nothing from one poll to the next.
+            self.live.clear();
         }
 
         Ok(events)
@@ -916,6 +931,277 @@ impl toolpath_convo::ConversationWatcher for crate::watcher::ConversationWatcher
 
     fn seen_count(&self) -> usize {
         crate::watcher::ConversationWatcher::seen_count(self)
+    }
+
+    /// See [`ConversationProvider::reports_background_work`] for
+    /// [`ClaudeConvo`]. A watcher with a role filter still fills in
+    /// `background` where a call and its result reach it in one poll.
+    fn reports_background_work(&self) -> bool {
+        true
+    }
+}
+
+/// What a watcher holds between polls: the turns that can still change,
+/// and the fold over the transcript's background work.
+///
+/// A turn is held while one of its calls has no result, or has background
+/// work with no end recorded (or only that it ended, see [`settled`]). A
+/// result or an end that arrives in a later poll updates the held turn,
+/// which is emitted again as
+/// [`WatcherEvent::TurnUpdated`], so a consumer that replaces its copy
+/// ends up with the turn a whole read gives. A turn is let go of once
+/// nothing on it can change; one whose call never gets a result (a
+/// session that ended mid-call) is held for as long as the watcher lives.
+#[cfg(feature = "watcher")]
+#[derive(Debug, Default)]
+pub(crate) struct LiveTurns {
+    held: HashMap<String, Held>,
+    /// The id of the held turn each of its calls is on.
+    calls: HashMap<String, String>,
+    /// Every call read, held or let go of: an end naming a call outside
+    /// this set names one the transcript never showed.
+    seen: std::collections::HashSet<String>,
+    tracker: background::Tracker,
+}
+
+#[cfg(feature = "watcher")]
+#[derive(Debug)]
+struct Held {
+    turn: Turn,
+    /// The entry's working directory, and whether the turn's file
+    /// mutations are still to be computed: a turn read only to be held
+    /// leaves them until it is first emitted.
+    cwd: Option<String>,
+    mutations_pending: bool,
+}
+
+#[cfg(feature = "watcher")]
+impl LiveTurns {
+    /// Read `entries`, new since the last read, in file order. With
+    /// `events`, push what they say onto it; without, only take in what
+    /// later entries may change (a watcher skipping what is already
+    /// written).
+    pub(crate) fn read<'e>(
+        &mut self,
+        entries: impl IntoIterator<Item = &'e ConversationEntry>,
+        mut events: Option<&mut Vec<WatcherEvent>>,
+    ) {
+        // Where this read's own `Turn` events are, to bring them up to date.
+        let mut emitted: HashMap<String, usize> = HashMap::new();
+        for entry in entries {
+            let mut touched: Vec<String> = Vec::new();
+            self.tracker.entry(
+                &mut LiveCalls {
+                    held: &mut self.held,
+                    calls: &self.calls,
+                    seen: &self.seen,
+                    touched: &mut touched,
+                },
+                entry,
+            );
+            match &entry.message {
+                None => {
+                    if let Some(events) = events.as_deref_mut() {
+                        events.push(entry_to_watcher_event(entry));
+                    }
+                }
+                Some(msg) if is_tool_result_only(entry) => {
+                    let results = msg.tool_results();
+                    for tr in &results {
+                        let Some(held) = self
+                            .calls
+                            .get(tr.tool_use_id)
+                            .and_then(|turn| self.held.get_mut(turn))
+                        else {
+                            continue;
+                        };
+                        if !merge_result(&mut held.turn, tr.tool_use_id, tr) {
+                            continue;
+                        }
+                        touched.push(held.turn.id.clone());
+                        self.tracker.result(
+                            &mut LiveCalls {
+                                held: &mut self.held,
+                                calls: &self.calls,
+                                seen: &self.seen,
+                                touched: &mut touched,
+                            },
+                            tr.tool_use_id,
+                            entry,
+                            results.len() == 1,
+                        );
+                    }
+                }
+                Some(msg) => {
+                    let turn = match events.as_deref_mut() {
+                        Some(events) => {
+                            let turn = message_to_turn(entry, msg);
+                            emitted.insert(turn.id.clone(), events.len());
+                            events.push(WatcherEvent::Turn(Box::new(turn.clone())));
+                            Held {
+                                turn,
+                                cwd: None,
+                                mutations_pending: false,
+                            }
+                        }
+                        None => Held {
+                            turn: bare_message_to_turn(entry, msg),
+                            cwd: entry.cwd.clone(),
+                            mutations_pending: true,
+                        },
+                    };
+                    self.seen
+                        .extend(turn.turn.tool_uses.iter().map(|c| c.id.clone()));
+                    if !settled(&turn.turn, &self.tracker) {
+                        for call in &turn.turn.tool_uses {
+                            self.calls.insert(call.id.clone(), turn.turn.id.clone());
+                        }
+                        self.held.insert(turn.turn.id.clone(), turn);
+                    }
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            touched.retain(|id| seen.insert(id.clone()));
+            for id in touched {
+                if let Some(events) = events.as_deref_mut() {
+                    self.emit_update(&id, events, &emitted);
+                }
+                self.release_if_settled(&id);
+            }
+            // Runs that can no longer change though nothing on their turn
+            // did: let go of their turns, with no update to send.
+            for call in self.tracker.take_final() {
+                if let Some(turn) = self.calls.get(&call).cloned() {
+                    self.release_if_settled(&turn);
+                }
+            }
+        }
+    }
+
+    /// How many turns are held.
+    #[cfg(test)]
+    pub(crate) fn held_count(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Forget everything held: the watcher will read the file again from
+    /// its start.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Push the held turn `id` as updated, and bring this read's own
+    /// [`WatcherEvent::Turn`] for it (at `emitted[id]`) up to date too.
+    fn emit_update(
+        &mut self,
+        id: &str,
+        events: &mut Vec<WatcherEvent>,
+        emitted: &HashMap<String, usize>,
+    ) {
+        let Some(held) = self.held.get_mut(id) else {
+            return;
+        };
+        if held.mutations_pending {
+            fill_file_mutations(&mut held.turn, held.cwd.as_deref());
+            held.mutations_pending = false;
+            held.cwd = None;
+        }
+        if let Some(WatcherEvent::Turn(turn)) = emitted.get(id).and_then(|&k| events.get_mut(k)) {
+            **turn = held.turn.clone();
+        }
+        events.push(WatcherEvent::TurnUpdated(Box::new(held.turn.clone())));
+    }
+
+    fn release_if_settled(&mut self, id: &str) {
+        if self
+            .held
+            .get(id)
+            .is_some_and(|h| settled(&h.turn, &self.tracker))
+            && let Some(held) = self.held.remove(id)
+        {
+            for call in &held.turn.tool_uses {
+                if self.calls.get(&call.id).map(String::as_str) == Some(id) {
+                    self.calls.remove(&call.id);
+                }
+            }
+        }
+    }
+}
+
+/// Whether nothing on `turn` can change: every call has its result, and
+/// none has background work still running, or ended in a way a later
+/// record can still say ([`toolpath_convo::BackgroundStatus::Ended`], a
+/// run a resume ended; such a turn is held until that record comes, or
+/// until a later run of the same work finishes, by when it would have).
+#[cfg(feature = "watcher")]
+fn settled(turn: &Turn, tracker: &background::Tracker) -> bool {
+    turn.tool_uses.iter().all(|c| {
+        c.result.is_some()
+            && c.background.as_ref().is_none_or(|w| {
+                w.finished.as_ref().is_some_and(|f| {
+                    f.status != toolpath_convo::BackgroundStatus::Ended
+                        || !tracker.is_refinable(&c.id)
+                })
+            })
+    })
+}
+
+/// Merge the result `tr` into the call `call_id` of `turn`, and into the
+/// delegation that call stands for, as a whole read does. Whether the
+/// call was waiting for it.
+#[cfg(feature = "watcher")]
+fn merge_result(turn: &mut Turn, call_id: &str, tr: &crate::types::ToolResultRef<'_>) -> bool {
+    let Some(call) = turn
+        .tool_uses
+        .iter_mut()
+        .find(|c| c.id == call_id && c.result.is_none())
+    else {
+        return false;
+    };
+    let result = ToolResult {
+        content: tr.content.text(),
+        is_error: tr.is_error,
+    };
+    if let Some(delegation) = turn
+        .delegations
+        .iter_mut()
+        .find(|d| d.agent_id == call_id && d.result.is_none())
+    {
+        delegation.result = Some(result.content.clone());
+    }
+    call.result = Some(result);
+    true
+}
+
+/// The calls on a watcher's held turns, noting which turns change.
+#[cfg(feature = "watcher")]
+struct LiveCalls<'a> {
+    held: &'a mut HashMap<String, Held>,
+    calls: &'a HashMap<String, String>,
+    seen: &'a std::collections::HashSet<String>,
+    touched: &'a mut Vec<String>,
+}
+
+#[cfg(feature = "watcher")]
+impl background::Calls for LiveCalls<'_> {
+    fn call_mut(
+        &mut self,
+        id: &str,
+    ) -> Option<(&mut ToolInvocation, Option<chrono::DateTime<chrono::Utc>>)> {
+        let turn = &mut self.held.get_mut(self.calls.get(id)?)?.turn;
+        let at = background::time(&turn.timestamp);
+        let call = turn.tool_uses.iter_mut().find(|c| c.id == id)?;
+        Some((call, at))
+    }
+
+    fn seen(&self, id: &str) -> bool {
+        self.seen.contains(id)
+    }
+
+    fn touched(&mut self, id: &str) {
+        if let Some(turn) = self.calls.get(id) {
+            self.touched.push(turn.clone());
+        }
     }
 }
 
@@ -1538,21 +1824,104 @@ mod tests {
             .unwrap();
         writeln!(file, r#"{{"uuid":"u3","type":"user","timestamp":"2024-01-01T00:00:02Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"fn main() {{}}","is_error":false}}]}}}}"#).unwrap();
 
-        // Second poll: tool-result-only entry arrives
+        // Second poll: the result, written after the poll that emitted its
+        // call, updates the turn the call is on.
         let events2 = toolpath_convo::ConversationWatcher::poll(&mut watcher).unwrap();
-        // The tool-result-only entry can't find its matching turn in this poll
-        // cycle (it was emitted in the previous one), so it's silently absorbed.
-        // This is a known limitation of the eager-emit approach for cross-poll
-        // boundaries — the batch path (to_view) handles this correctly.
-        // Consumers needing full fidelity across poll boundaries should
-        // periodically do a full load_conversation.
-        assert!(events2.is_empty() || events2.iter().all(|e| !matches!(e, WatcherEvent::Turn(_))));
+        let [WatcherEvent::TurnUpdated(turn)] = events2.as_slice() else {
+            panic!("one update, got {events2:?}");
+        };
+        assert_eq!(turn.id, "u2");
+        assert_eq!(
+            turn.tool_uses[0]
+                .result
+                .as_ref()
+                .map(|r| r.content.as_str()),
+            Some("fn main() {}")
+        );
+
+        // Nothing on the turn can change any more: a repeat of the result
+        // updates nothing.
+        writeln!(file, r#"{{"uuid":"u3b","type":"user","timestamp":"2024-01-01T00:00:03Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"again","is_error":false}}]}}}}"#).unwrap();
+        let events3 = toolpath_convo::ConversationWatcher::poll(&mut watcher).unwrap();
+        assert!(events3.is_empty(), "{events3:?}");
+    }
+
+    #[cfg(feature = "watcher")]
+    #[test]
+    fn a_role_filtered_watcher_holds_no_turn_between_polls() {
+        let temp = TempDir::new().unwrap();
+        let claude_dir = temp.path().join(".claude");
+        let project_dir = claude_dir.join("projects/-test-project");
+        fs::create_dir_all(&project_dir).unwrap();
+        // A call whose result (a user entry) the filter keeps from the
+        // watcher: held, it would never be let go of.
+        let lines = [
+            r#"{"uuid":"u1","type":"assistant","timestamp":"2024-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Agent","input":{"prompt":"go"}}]}}"#,
+            r#"{"uuid":"u2","type":"user","timestamp":"2024-01-01T00:00:02Z","toolUseResult":{"isAsync":true,"agentId":"a1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Async agent launched successfully.","is_error":false}]}}"#,
+        ];
+        fs::write(project_dir.join("s1.jsonl"), lines.join("\n") + "\n").unwrap();
+        let manager = ClaudeConvo::with_resolver(PathResolver::new().with_claude_dir(&claude_dir));
+        let mut watcher =
+            crate::watcher::ConversationWatcher::new(manager, "/test/project".into(), "s1".into())
+                .with_role_filter(MessageRole::Assistant);
+        let events = toolpath_convo::ConversationWatcher::poll(&mut watcher).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(watcher.live.held_count(), 0);
+
+        let manager = ClaudeConvo::with_resolver(PathResolver::new().with_claude_dir(&claude_dir));
+        let mut skipping =
+            crate::watcher::ConversationWatcher::new(manager, "/test/project".into(), "s1".into())
+                .with_role_filter(MessageRole::Assistant);
+        skipping.skip_existing().unwrap();
+        assert_eq!(skipping.live.held_count(), 0);
+
+        // Unfiltered, the same call is held until its result comes.
+        let manager = ClaudeConvo::with_resolver(PathResolver::new().with_claude_dir(&claude_dir));
+        let mut whole =
+            crate::watcher::ConversationWatcher::new(manager, "/test/project".into(), "s1".into());
+        toolpath_convo::ConversationWatcher::poll(&mut whole).unwrap();
+        assert_eq!(
+            whole.live.held_count(),
+            1,
+            "launched work keeps its turn held"
+        );
+        assert!(toolpath_convo::ConversationWatcher::reports_background_work(&whole));
+    }
+
+    #[cfg(feature = "watcher")]
+    #[test]
+    fn a_watcher_lets_go_of_a_resumed_over_run_once_a_later_run_has_finished() {
+        let temp = TempDir::new().unwrap();
+        let claude_dir = temp.path().join(".claude");
+        let project_dir = claude_dir.join("projects/-test-project");
+        fs::create_dir_all(&project_dir).unwrap();
+        let lines = [
+            r#"{"uuid":"u1","type":"assistant","timestamp":"2024-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Agent","input":{"prompt":"go"}}]}}"#,
+            r#"{"uuid":"u2","type":"user","timestamp":"2024-01-01T00:00:02Z","toolUseResult":{"isAsync":true,"agentId":"a1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Async agent launched successfully.","is_error":false}]}}"#,
+            r#"{"uuid":"u3","type":"assistant","timestamp":"2024-01-01T00:01:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"SendMessage","input":{"to":"a1"}}]}}"#,
+            r#"{"uuid":"u4","type":"user","timestamp":"2024-01-01T00:01:01Z","toolUseResult":{"resumedAgentId":"a1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"resumed","is_error":false}]}}"#,
+        ];
+        let path = project_dir.join("s1.jsonl");
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let manager = ClaudeConvo::with_resolver(PathResolver::new().with_claude_dir(&claude_dir));
+        let mut watcher =
+            crate::watcher::ConversationWatcher::new(manager, "/test/project".into(), "s1".into());
+        toolpath_convo::ConversationWatcher::poll(&mut watcher).unwrap();
+        // The first run, ended by the resume, waits to learn how; the
+        // resumed run is running.
+        assert_eq!(watcher.live.held_count(), 2);
+
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, r#"{{"uuid":"u5","type":"user","timestamp":"2024-01-01T00:02:00Z","origin":{{"kind":"task-notification"}},"message":{{"role":"user","content":"<task-notification><task-id>a1</task-id><status>completed</status></task-notification>"}}}}"#).unwrap();
+        toolpath_convo::ConversationWatcher::poll(&mut watcher).unwrap();
+        assert_eq!(watcher.live.held_count(), 0);
     }
 
     #[test]
     fn test_merge_tool_results_by_id() {
         // Verify that merge matches by tool_use_id, not position
-        let mut turns = vec![Turn {
+        let mut turns = vec![Item::Turn(Turn {
             provider: None,
             id: "t1".into(),
             parent_id: None,
@@ -1569,6 +1938,7 @@ mod tests {
                     input: serde_json::json!({}),
                     result: None,
                     category: Some(ToolCategory::FileRead),
+                    background: None,
                 },
                 ToolInvocation {
                     id: "tool-b".into(),
@@ -1576,6 +1946,7 @@ mod tests {
                     input: serde_json::json!({}),
                     result: None,
                     category: Some(ToolCategory::FileWrite),
+                    background: None,
                 },
             ],
             model: None,
@@ -1585,7 +1956,7 @@ mod tests {
             environment: None,
             delegations: vec![],
             file_mutations: Vec::new(),
-        }];
+        })];
 
         // Create a message with results in reversed order
         let msg: Message = serde_json::from_str(
@@ -1593,8 +1964,9 @@ mod tests {
         )
         .unwrap();
 
-        let merged = merge_tool_results(&mut turns, &msg);
-        assert!(merged);
+        let merged = merge_tool_results_into_items(&mut turns, &msg);
+        let turns: Vec<&Turn> = turns.iter().filter_map(Item::as_turn).collect();
+        assert_eq!(merged, ["tool-b", "tool-a"]);
 
         // Results should match by ID regardless of order
         assert_eq!(

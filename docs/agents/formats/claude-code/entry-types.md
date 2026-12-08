@@ -227,6 +227,31 @@ is loaded into the active set.
 }
 ```
 
+A second case is `type: "queued_command"`: input that reached Claude
+Code while the agent was mid-turn, recorded when it is handed to the
+model. Most of these are task notifications (the end of a background
+subagent or command, see [tools.md](tools.md#background-work)): the
+text is under `attachment.prompt` (a string, or content blocks whose
+`text` parts join), and `attachment.origin.kind` is
+`"task-notification"`.
+
+```json
+{
+  "type": "attachment",
+  "attachment": {
+    "type": "queued_command",
+    "prompt": "<task-notification>\n<task-id>b222</task-id>\n<status>completed</status>\n…</task-notification>",
+    "commandMode": "task-notification",
+    "origin": {"kind": "task-notification", "producer": "session-task"}
+  },
+  ...
+}
+```
+
+Other attachment types (`prompt_snapshot`, …) can quote the same
+markup in tool descriptions; only `queued_command` carries a real
+notification.
+
 ---
 
 ## `file-history-snapshot`

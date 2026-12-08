@@ -248,6 +248,7 @@ pub fn to_view(session: &Session) -> ConversationView {
                     input: te.args,
                     result: None,
                     category: tool_category(&te.name),
+                    background: None,
                 });
             }
             CopilotEvent::ToolComplete(te) => {
@@ -291,6 +292,7 @@ pub fn to_view(session: &Session) -> ConversationView {
                         input: te.args,
                         result: Some(result),
                         category: tool_category(&te.name),
+                        background: None,
                     });
                 }
             }

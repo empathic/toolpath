@@ -314,6 +314,7 @@ fn tool_call_to_invocation(call: &ToolCall) -> ToolInvocation {
         input: call.args.clone(),
         result,
         category: tool_category(&call.name),
+        background: None,
     }
 }
 

@@ -775,6 +775,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::FileRead),
+            background: None,
         }];
         let convo = GeminiProjector::default()
             .project(&view_with(vec![t]))
@@ -805,6 +806,7 @@ mod tests {
                 is_error: true,
             }),
             category: Some(ToolCategory::Shell),
+            background: None,
         }];
         let convo = GeminiProjector::default()
             .project(&view_with(vec![t]))
@@ -887,6 +889,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::FileRead),
+            background: None,
         }];
 
         let convo = GeminiProjector::default()

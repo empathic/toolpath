@@ -1204,6 +1204,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::Shell),
+            background: None,
         }];
         let s = CursorProjector::new().project(&view_with(vec![t])).unwrap();
         let b = &s.bubbles[0];
@@ -1231,6 +1232,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::FileWrite),
+            background: None,
         }];
         t.file_mutations = vec![FileMutation {
             path: "/proj/x.rs".into(),
@@ -1277,6 +1279,7 @@ mod tests {
                 is_error: true,
             }),
             category: Some(ToolCategory::FileWrite),
+            background: None,
         }];
         let s = CursorProjector::new().project(&view_with(vec![t])).unwrap();
         let tf = s.bubbles[0].tool_former_data.as_ref().unwrap();
@@ -1293,6 +1296,7 @@ mod tests {
             input: json!({"target_file": "/proj/x.rs"}),
             result: None,
             category: Some(ToolCategory::FileRead),
+            background: None,
         }];
         let s = CursorProjector::new().project(&view_with(vec![t])).unwrap();
         let tf = s.bubbles[0].tool_former_data.as_ref().unwrap();
@@ -1411,6 +1415,7 @@ mod tests {
                 input: json!({}),
                 result: None,
                 category: None,
+                background: None,
             };
             let (resolved_id, resolved_name) = super::tool_id_and_name(&tu);
             assert_eq!(
@@ -1442,6 +1447,7 @@ mod tests {
                 input: json!({}),
                 result: None,
                 category: Some(cat),
+                background: None,
             };
             let (id, name) = super::tool_id_and_name(&tu);
             assert_eq!(id, want_id, "{cat:?}");
@@ -1457,6 +1463,7 @@ mod tests {
             input: json!({}),
             result: None,
             category: None,
+            background: None,
         };
         let (id, name) = super::tool_id_and_name(&tu);
         assert_eq!(id, crate::types::TOOL_UNSPECIFIED);
@@ -1521,6 +1528,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::FileWrite),
+            background: None,
         }];
         t.file_mutations = vec![FileMutation {
             path: "/proj/x.rs".into(),
@@ -1563,6 +1571,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::FileWrite),
+            background: None,
         }];
         t.file_mutations = vec![FileMutation {
             path: "/proj/x.rs".into(),
@@ -1611,6 +1620,7 @@ mod tests {
                 is_error: false,
             }),
             category: None,
+            background: None,
         }];
         let s = CursorProjector::new()
             .project(&view_with(vec![user_turn("u1", "list the files"), a]))

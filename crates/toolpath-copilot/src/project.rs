@@ -876,6 +876,7 @@ mod tests {
                     is_error: false,
                 }),
                 category: Some(ToolCategory::Shell),
+                background: None,
             }],
             model: None,
             stop_reason: None,
@@ -952,6 +953,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(ToolCategory::FileWrite),
+            background: None,
         };
         let find = |lines: &[EventLine], kind: &str, kv: &str| -> serde_json::Value {
             lines
@@ -1059,6 +1061,7 @@ mod tests {
                 is_error: false,
             }),
             category: Some(cat),
+            background: None,
         };
         let mut view = ConversationView {
             id: "x".into(),
@@ -1152,6 +1155,7 @@ mod tests {
                     is_error: false,
                 }),
                 category: Some(ToolCategory::Shell),
+                background: None,
             }],
             model: None,
             stop_reason: None,

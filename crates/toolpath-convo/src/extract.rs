@@ -424,6 +424,7 @@ fn build_inline_tool_uses(extra: &HashMap<String, serde_json::Value>) -> Vec<Too
                 input,
                 result,
                 category,
+                background: None,
             })
         })
         .collect()
@@ -513,6 +514,7 @@ fn build_tool_invocation(extra: &HashMap<String, serde_json::Value>) -> ToolInvo
         input,
         result,
         category,
+        background: None,
     }
 }
 

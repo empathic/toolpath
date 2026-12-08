@@ -450,6 +450,7 @@ pub fn session_to_view(session: &PiSession) -> ConversationView {
                                     input: arguments.clone(),
                                     result: None,
                                     category,
+                                    background: None,
                                 });
                             }
                         }
@@ -495,6 +496,7 @@ pub fn session_to_view(session: &PiSession) -> ConversationView {
                                 is_error: !matches!(exit_code, Some(0)),
                             }),
                             category: Some(ToolCategory::Shell),
+                            background: None,
                         });
                     }
 

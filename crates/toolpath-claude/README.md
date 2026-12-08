@@ -148,7 +148,12 @@ for turn in &view.turns {
 ```
 
 The `ConversationWatcher` trait impl emits `WatcherEvent::Turn` eagerly and
-follows up with `WatcherEvent::TurnUpdated` when tool results arrive:
+follows up with `WatcherEvent::TurnUpdated` when tool results arrive, in the
+same poll or a later one: the watcher keeps each turn that can still change
+(a call with no result yet, background work still running) until nothing on
+it can. `skip_existing` and `mark_seen` keep those turns too, so a watcher
+started after a whole read still reports a result or an end for a turn the
+read already showed:
 
 ```rust,ignore
 use toolpath_convo::{ConversationWatcher, WatcherEvent};
@@ -186,7 +191,7 @@ Beyond basic conversation reading, the provider populates
 | `Write`, `Edit`, `NotebookEdit` | `FileWrite` |
 | `Bash` | `Shell` |
 | `WebFetch`, `WebSearch` | `Network` |
-| `Task` | `Delegation` |
+| `Task`, `Agent` | `Delegation` |
 
 Unrecognized tools get `category: None` — consumers still have `name` and `input`.
 
@@ -197,6 +202,19 @@ log entry's `cwd` (working directory) and `git_branch` (VCS branch).
 on the parent turn, with `agent_id`, `prompt`, and `result` populated. Sub-agent
 turns are stored in separate session files and not yet cross-referenced (`turns`
 is empty).
+
+**Background work** — Claude Code answers some calls at once with a receipt
+and keeps the work running: every `Agent` delegation, a `SendMessage` that
+resumes a stopped subagent, `Bash` with `run_in_background` (or one that
+outran its timeout), `Monitor`, and an MCP call past its time limit. Each such
+call gets `ToolInvocation.background` (`Delegation` for a subagent, `Task`
+for the rest) with the receipt's id and time; its `finished` is filled from
+the `<task-notification>` that ends it (a user entry, or a `queued_command`
+attachment when the agent was busy), a `TaskStop`, a monitor's expiry, or a
+resume of the same subagent (which ends its earlier runs as `Ended` until a
+notification says how).
+`reports_background_work()` is `true`. The format is described in
+`docs/agents/formats/claude-code/tools.md`.
 
 **Token usage** — per-turn `TokenUsage` includes `cache_read_tokens` and
 `cache_write_tokens` from Claude's prompt caching.

@@ -56,6 +56,9 @@ pub struct ConversationWatcher {
     pending_rotations: Vec<(String, String)>,
     /// Cached chain index for incremental successor lookup.
     chain_index: chain::ChainIndex,
+    /// The turns a later entry can still change, for the
+    /// [`toolpath_convo::ConversationWatcher`] poll's updates.
+    pub(crate) live: crate::provider::LiveTurns,
 }
 
 impl ConversationWatcher {
@@ -70,6 +73,7 @@ impl ConversationWatcher {
             successor_checked: false,
             pending_rotations: Vec::new(),
             chain_index: chain::ChainIndex::new(),
+            live: Default::default(),
         }
     }
 
@@ -89,12 +93,22 @@ impl ConversationWatcher {
         &self.session_id
     }
 
+    /// Whether a role filter keeps some entries from the poll.
+    pub(crate) fn is_filtered(&self) -> bool {
+        self.role_filter.is_some()
+    }
+
     /// Returns the number of entries that have been seen.
     pub fn seen_count(&self) -> usize {
         self.seen_uuids.len()
     }
 
     /// Polls for new conversation entries.
+    ///
+    /// Entries this returns are not seen by the
+    /// [`toolpath_convo::ConversationWatcher`] poll, which keeps the turns
+    /// a later entry can still change: a watcher read both ways reports no
+    /// `TurnUpdated` for what this poll took. Use one or the other.
     ///
     /// On the first call, returns all existing entries (optionally filtered by role).
     /// On subsequent calls, returns only entries that haven't been seen before.
@@ -148,6 +162,7 @@ impl ConversationWatcher {
     /// the watcher stays on the current (latest) session.
     pub fn reset(&mut self) {
         self.seen_uuids.clear();
+        self.live.clear();
         self.successor_checked = false;
         self.pending_rotations.clear();
     }
@@ -155,18 +170,38 @@ impl ConversationWatcher {
     /// Pre-marks entries as seen without returning them.
     ///
     /// Useful for initializing the watcher to only return future entries.
+    /// The turns among them that a later entry can still change (a call
+    /// with no result yet, background work still running) are kept, so
+    /// the [`toolpath_convo::ConversationWatcher`] poll still reports
+    /// that change as a `TurnUpdated` (unless a role filter is set, which
+    /// keeps nothing).
     pub fn mark_seen(&mut self, entries: &[ConversationEntry]) {
-        for entry in entries {
-            self.seen_uuids.insert(entry.uuid.clone());
+        let fresh: Vec<&ConversationEntry> = entries
+            .iter()
+            .filter(|e| self.seen_uuids.insert(e.uuid.clone()))
+            .collect();
+        if self.role_filter.is_none() {
+            self.live.read(fresh, None);
         }
     }
 
     /// Skips existing entries - next poll will only return new entries.
+    ///
+    /// As with [`Self::mark_seen`], the turns a later entry can still
+    /// change are kept for the trait poll's updates. Only the current
+    /// chain segment is read: a turn in an earlier segment of a rotated
+    /// session is not kept, and a later result or end for it is not
+    /// reported.
     pub fn skip_existing(&mut self) -> Result<usize> {
         let convo = self.manager.read_segment(&self.project, &self.session_id)?;
         let count = convo.entries.len();
-        for entry in &convo.entries {
-            self.seen_uuids.insert(entry.uuid.clone());
+        let fresh: Vec<&ConversationEntry> = convo
+            .entries
+            .iter()
+            .filter(|e| self.seen_uuids.insert(e.uuid.clone()))
+            .collect();
+        if self.role_filter.is_none() {
+            self.live.read(fresh, None);
         }
         Ok(count)
     }
