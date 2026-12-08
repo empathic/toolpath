@@ -207,51 +207,110 @@ fn background_work_reads_launches_and_ends() {
     assert_eq!(running, ["call_spawn4"]);
 }
 
-/// A pinned gap: a command's end written after its round is over (Codex
-/// writes it within the round) reaches a whole read but not a turn the
-/// watcher has let go of.
-#[test]
-fn a_command_end_after_its_round_reaches_only_a_whole_read() {
+const META: &str = r#"{"timestamp":"2026-11-02T10:00:00.000Z","type":"session_meta","payload":{"id":"019e0000-0000-7000-8000-00000000bg01","timestamp":"2026-11-02T10:00:00.000Z","cwd":"/tmp/proj","originator":"codex-tui","cli_version":"0.150.0","source":"cli"}}"#;
+
+/// One round: its context, an assistant message, and (for `call`) a call
+/// with its output.
+fn round(n: usize, call: Option<(&str, &str)>) -> Vec<String> {
+    let mut out = vec![
+        format!(
+            r#"{{"timestamp":"2026-11-02T10:{n:02}:00.000Z","type":"turn_context","payload":{{"turn_id":"r{n}","cwd":"/tmp/proj","model":"m"}}}}"#
+        ),
+        format!(
+            r#"{{"timestamp":"2026-11-02T10:{n:02}:01.000Z","type":"response_item","payload":{{"type":"message","role":"assistant","id":"a{n}","content":[{{"type":"output_text","text":"round {n}"}}]}}}}"#
+        ),
+    ];
+    if let Some((id, name)) = call {
+        out.push(format!(
+            r#"{{"timestamp":"2026-11-02T10:{n:02}:02.000Z","type":"response_item","payload":{{"type":"function_call","call_id":"{id}","name":"{name}","arguments":"{{}}"}}}}"#
+        ));
+        out.push(format!(
+            r#"{{"timestamp":"2026-11-02T10:{n:02}:03.000Z","type":"response_item","payload":{{"type":"function_call_output","call_id":"{id}","output":"done"}}}}"#
+        ));
+    }
+    out.push(format!(
+        r#"{{"timestamp":"2026-11-02T10:{n:02}:04.000Z","type":"event_msg","payload":{{"type":"task_complete","turn_id":"r{n}"}}}}"#
+    ));
+    out
+}
+
+const EXEC_END: &str = r#"{"timestamp":"2026-11-02T10:59:00.000Z","type":"event_msg","payload":{"type":"exec_command_end","call_id":"c1","command":["false"],"exit_code":1,"stdout":"","stderr":"","aggregated_output":""}}"#;
+const PATCH_END: &str = r#"{"timestamp":"2026-11-02T10:59:01.000Z","type":"event_msg","payload":{"type":"patch_apply_end","call_id":"p1","success":true,"changes":{"/tmp/proj/a.rs":{"type":"add","content":"fn main() {}\n"}}}}"#;
+
+/// A rollout of `rounds` rounds, the first with an exec call `c1` and the
+/// second with a patch call `p1`, then the late ends `tail`, each line
+/// written and polled in turn. Returns what the consumer holds and the
+/// whole read of the file.
+fn late_ends(rounds: usize, tail: &[&str]) -> (Vec<Turn>, Vec<Turn>) {
     let temp = tempfile::tempdir().unwrap();
     let codex = temp.path().join(".codex");
     let day = codex.join("sessions/2026/11/02");
     std::fs::create_dir_all(&day).unwrap();
     let file = day.join(format!("{STEM}.jsonl"));
-    let lines = [
-        r#"{"timestamp":"2026-11-02T10:00:00.000Z","type":"session_meta","payload":{"id":"019e0000-0000-7000-8000-00000000bg01","timestamp":"2026-11-02T10:00:00.000Z","cwd":"/tmp/proj","originator":"codex-tui","cli_version":"0.150.0","source":"cli"}}"#,
-        r#"{"timestamp":"2026-11-02T10:00:01.000Z","type":"turn_context","payload":{"turn_id":"r1","cwd":"/tmp/proj","model":"m"}}"#,
-        r#"{"timestamp":"2026-11-02T10:00:02.000Z","type":"response_item","payload":{"type":"message","role":"assistant","id":"a1","content":[{"type":"output_text","text":"running"}]}}"#,
-        r#"{"timestamp":"2026-11-02T10:00:03.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"exec_command","arguments":"{\"cmd\":\"false\"}"}}"#,
-        r#"{"timestamp":"2026-11-02T10:00:04.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"done"}}"#,
-        r#"{"timestamp":"2026-11-02T10:00:05.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"r1"}}"#,
-        r#"{"timestamp":"2026-11-02T10:00:06.000Z","type":"turn_context","payload":{"turn_id":"r2","cwd":"/tmp/proj","model":"m"}}"#,
-        r#"{"timestamp":"2026-11-02T10:00:07.000Z","type":"response_item","payload":{"type":"message","role":"assistant","id":"a2","content":[{"type":"output_text","text":"next"}]}}"#,
-    ];
-    std::fs::write(&file, lines.map(|l| format!("{l}\n")).concat()).unwrap();
-    let convo = || CodexConvo::with_resolver(PathResolver::new().with_codex_dir(&codex));
-    let mut w = ConversationWatcher::new(convo(), STEM.into());
+    std::fs::write(&file, format!("{META}\n")).unwrap();
+    let convo = CodexConvo::with_resolver(PathResolver::new().with_codex_dir(&codex));
+    let mut w = ConversationWatcher::new(convo, STEM.into());
     let mut c = Consumer::default();
-    c.take(w.poll().unwrap());
-    assert_eq!(c.json(), serde_json::to_value(whole(&file)).unwrap());
-    let late = r#"{"timestamp":"2026-11-02T10:00:08.000Z","type":"event_msg","payload":{"type":"exec_command_end","call_id":"c1","command":["false"],"exit_code":1,"stdout":"","stderr":"","aggregated_output":""}}"#;
+    let mut lines: Vec<String> = Vec::new();
+    for n in 1..=rounds {
+        let call = match n {
+            1 => Some(("c1", "exec_command")),
+            2 => Some(("p1", "apply_patch")),
+            _ => None,
+        };
+        lines.extend(round(n, call));
+    }
+    lines.extend(tail.iter().map(|l| l.to_string()));
     let mut f = std::fs::OpenOptions::new()
         .append(true)
         .open(&file)
         .unwrap();
-    writeln!(f, "{late}").unwrap();
-    c.take(w.poll().unwrap());
-    let want = whole(&file);
-    let flagged = |turns: &[Turn]| {
-        turns
-            .iter()
-            .flat_map(|t| &t.tool_uses)
-            .find(|t| t.id == "c1")
-            .and_then(|t| t.result.as_ref())
-            .is_some_and(|r| r.is_error)
-    };
-    assert!(flagged(&want), "the whole read takes the late end");
-    assert!(
-        !flagged(&c.turns),
-        "the watcher let the turn go with its round"
+    for line in &lines {
+        writeln!(f, "{line}").unwrap();
+        f.flush().unwrap();
+        c.take(w.poll().unwrap());
+    }
+    (c.turns, whole(&file))
+}
+
+fn failed(turns: &[Turn]) -> bool {
+    turns
+        .iter()
+        .flat_map(|t| &t.tool_uses)
+        .find(|t| t.id == "c1")
+        .and_then(|t| t.result.as_ref())
+        .is_some_and(|r| r.is_error)
+}
+
+fn patched(turns: &[Turn]) -> bool {
+    turns
+        .iter()
+        .flat_map(|t| &t.file_mutations)
+        .any(|m| m.tool_id.as_deref() == Some("p1"))
+}
+
+/// A command's or patch's end written after its round is over (Codex
+/// writes it within the round) reaches the turn the watcher let go of, as
+/// it reaches a whole read: the exit code's error and the patch's file
+/// mutations arrive as `TurnUpdated`.
+#[test]
+fn a_command_or_patch_end_after_its_round_updates_the_released_turn() {
+    let (got, want) = late_ends(4, &[EXEC_END, PATCH_END]);
+    assert!(failed(&want) && patched(&want), "the whole read takes both");
+    assert_eq!(
+        serde_json::to_value(&got).unwrap(),
+        serde_json::to_value(&want).unwrap()
     );
+}
+
+/// The window is bounded: an end written in the eighth round after its
+/// call's (`LINGER_ROUNDS`) still lands; one written later reaches a whole
+/// read only.
+#[test]
+fn an_end_many_rounds_late_reaches_only_a_whole_read() {
+    let (got, want) = late_ends(1 + 8, &[EXEC_END]);
+    assert!(failed(&want) && failed(&got), "eight rounds on, it lands");
+    let (got, want) = late_ends(1 + 9, &[EXEC_END]);
+    assert!(failed(&want), "the whole read takes the late end");
+    assert!(!failed(&got), "the turn expired");
 }

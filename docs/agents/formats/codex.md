@@ -912,10 +912,23 @@ can still change it: the latest assistant turn or the latest turn, a
 turn of the round still on (`exec_command_end` / `patch_apply_end`
 follow their call's output within the round), or one with a call
 awaiting its output or background work still running; a held turn that
-changes is sent again as `TurnUpdated`. A command's or patch's end
-written after its round is over reaches a whole read but not a turn the
-watcher has let go of. Non-turn lines come as `Progress` with the event
-type as `kind`.
+changes is sent again as `TurnUpdated`. A turn let go of lingers whole,
+its calls still indexed, through the eighth round after its own (at most
+1024 such turns): a command's or patch's end written after its round is
+over (no sampled rollout has one) still flips the call's `is_error` or
+adds the patch's `file_mutations`, and the turn is sent as
+`TurnUpdated`, as a whole read takes it. An end written later than that
+reaches a whole read only. Non-turn lines come as `Progress` with the
+event type as `kind`.
+
+While the rollout does not exist yet, the watcher looks for it on every
+poll: through the whole `sessions/` tree on the first poll and every
+sixteenth, and otherwise, for a full stem or session UUID, only in the
+date buckets of today and of the id's own time (a UUIDv7's first 48 bits
+are Unix milliseconds), each with the day either side, since buckets
+are named by local date. A rollout Codex starts lands there. A bare
+UUIDv7 resolves the same way (its day's buckets) before any tree walk
+in `find_rollout_file` too.
 
 ### Fidelity guarantees
 

@@ -101,10 +101,17 @@ impl PathResolver {
     ///   (resolved without walking the tree — the stem's date names its
     ///   `YYYY/MM/DD` bucket)
     /// - A bare session UUID (suffix match): `019dabc6-8fef-7681-a054-b5bb75fcb97d`
+    ///   (a UUIDv7 is looked for first in the buckets of the day it was made
+    ///   and the day either side, then by walking the tree)
     /// - A short UUID prefix: `019dabc6` (resolves if unique)
     pub fn find_rollout_file(&self, session_id: &str) -> Result<PathBuf> {
         if let Some(direct) = self.rollout_file_for_stem(session_id)? {
             return Ok(direct);
+        }
+        if let Some(day) = uuid_v7_day(session_id)
+            && let Some(found) = self.rollout_file_in_days(session_id, &[day])?
+        {
+            return Ok(found);
         }
         let all = self.list_rollout_files()?;
         // Exact filename stem match first.
@@ -134,6 +141,61 @@ impl PathResolver {
                 matches.len()
             ))),
         }
+    }
+
+    /// Look for the rollout of `session_id` (a full filename stem or a full
+    /// session UUID) only where a rollout written from now on lands: the
+    /// date bucket of today and of the id's own time (a UUIDv7 carries the
+    /// time it was made), each with the day either side, since Codex names
+    /// buckets by local date. Lists at most six directories and walks
+    /// nothing; `None` when it is not there. A watcher waiting for a
+    /// session's file asks this between full lookups.
+    pub fn find_recent_rollout_file(&self, session_id: &str) -> Result<Option<PathBuf>> {
+        if let Some(direct) = self.rollout_file_for_stem(session_id)? {
+            return Ok(Some(direct));
+        }
+        if !is_uuid_shape(session_id) {
+            return Ok(None);
+        }
+        let mut days = vec![chrono::Utc::now().date_naive()];
+        days.extend(uuid_v7_day(session_id));
+        self.rollout_file_in_days(session_id, &days)
+    }
+
+    /// The rollout whose stem ends with the full session UUID `id`, in the
+    /// date buckets of `days` and the day either side of each.
+    fn rollout_file_in_days(
+        &self,
+        id: &str,
+        days: &[chrono::NaiveDate],
+    ) -> Result<Option<PathBuf>> {
+        let root = self.sessions_root()?;
+        let suffix = format!("-{id}.jsonl");
+        let mut seen = std::collections::BTreeSet::new();
+        for day in days {
+            for d in [day.pred_opt(), Some(*day), day.succ_opt()]
+                .into_iter()
+                .flatten()
+            {
+                if !seen.insert(d) {
+                    continue;
+                }
+                let dir = root.join(d.format("%Y/%m/%d").to_string());
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if let Some(name) = name.to_str()
+                        && name.starts_with("rollout-")
+                        && name.ends_with(&suffix)
+                    {
+                        return Ok(Some(entry.path()));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Direct lookup for a full filename stem: `rollout-<YYYY-MM-DD>T…`
@@ -211,6 +273,16 @@ fn is_uuid_shape(s: &str) -> bool {
         }
     }
     true
+}
+
+/// The UTC day a UUIDv7 was made on: its first 48 bits are Unix
+/// milliseconds. `None` for any other id.
+fn uuid_v7_day(id: &str) -> Option<chrono::NaiveDate> {
+    if !is_uuid_shape(id) || id.as_bytes()[14] != b'7' {
+        return None;
+    }
+    let ms = i64::from_str_radix(&format!("{}{}", &id[..8], &id[9..13]), 16).ok()?;
+    Some(chrono::DateTime::from_timestamp_millis(ms)?.date_naive())
 }
 
 /// Recursively collect `rollout-*.jsonl` files under `root`.
@@ -381,6 +453,41 @@ mod tests {
         fs::write(day.join(format!("{}.jsonl", stem)), "{}").unwrap();
         let p = r.find_rollout_file(stem).unwrap();
         assert_eq!(p.file_stem().unwrap(), stem);
+    }
+
+    #[test]
+    fn a_v7_uuid_is_found_in_its_own_day_without_a_walk() {
+        let (_t, r) = setup();
+        // 0x019dabc68fef ms is 2026-04-20T16:43:30Z; the bucket is the
+        // local day, which may be the next.
+        let id = "019dabc6-8fef-7681-a054-b5bb75fcb97d";
+        assert_eq!(uuid_v7_day(id).unwrap().to_string(), "2026-04-20");
+        assert_eq!(uuid_v7_day("019dabc6"), None);
+        assert_eq!(
+            uuid_v7_day("019dabc6-8fef-4681-a054-b5bb75fcb97d"),
+            None,
+            "a v4 carries no time"
+        );
+        let day = r.sessions_root().unwrap().join("2026/04/21");
+        fs::create_dir_all(&day).unwrap();
+        let file = day.join(format!("rollout-2026-04-21T00-43-30-{id}.jsonl"));
+        fs::write(&file, "").unwrap();
+        assert_eq!(r.find_recent_rollout_file(id).unwrap(), Some(file.clone()));
+        assert_eq!(r.find_rollout_file(id).unwrap(), file);
+        // A partial id is never looked for in the buckets.
+        assert_eq!(r.find_recent_rollout_file("019dabc6").unwrap(), None);
+    }
+
+    #[test]
+    fn a_recent_lookup_does_not_find_a_file_in_another_bucket() {
+        let (_t, r) = setup();
+        let id = "019dabc6-8fef-7681-a054-b5bb75fcb97d";
+        let day = r.sessions_root().unwrap().join("2025/01/01");
+        fs::create_dir_all(&day).unwrap();
+        let file = day.join(format!("rollout-2025-01-01T00-00-00-{id}.jsonl"));
+        fs::write(&file, "").unwrap();
+        assert_eq!(r.find_recent_rollout_file(id).unwrap(), None);
+        assert_eq!(r.find_rollout_file(id).unwrap(), file, "the walk finds it");
     }
 
     #[test]

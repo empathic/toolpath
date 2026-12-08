@@ -79,9 +79,16 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `inter_agent_communication` line, or v1 `wait_agent`/`close_agent`);
   `reports_background_work()` is `true`. A cell's or process's end, and a
   v1 agent's, is written only if the model asks again, so their
-  `end_recording` is `Unknown`; a v2 agent's is `Recorded`. A command's or
-  patch's end written after its round is over reaches a whole read but
-  not a turn the watcher let go of (pinned by a test). The watcher holds
+  `end_recording` is `Unknown`; a v2 agent's is `Recorded`. A turn the
+  watcher let go of lingers, its calls indexed, through the eighth round
+  after its own (at most 1024 turns), so a command's or patch's end
+  written after its round is over updates it (`TurnUpdated`) as it does
+  a whole read; one later still reaches a whole read only. While the
+  rollout does not exist yet, the watcher walks the session tree on its
+  first poll and every sixteenth and otherwise lists only the date
+  buckets of today and the id's time (`PathResolver::
+  find_recent_rollout_file`); `find_rollout_file` looks for a bare
+  UUIDv7 in its own day's buckets before walking. The watcher holds
   the turn of `Unknown` work until its end comes. A rollout that shrank
   is read again from its start, with `TurnRemoved` for the turns it no
   longer has. A tool output written as a list

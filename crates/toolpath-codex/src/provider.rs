@@ -240,6 +240,19 @@ pub(crate) struct Builder {
     turn_epoch: Vec<usize>,
     /// Turn indices of assistant turns, in order.
     assistants: Vec<usize>,
+    /// Rounds begun so far (`start_round`), and the count when each turn
+    /// was pushed: how long a released turn lingers.
+    rounds: usize,
+    turn_round: Vec<usize>,
+    /// Turns a watcher let go of whose calls are still indexed, in the
+    /// order they were let go of: a record for one of their
+    /// calls written late (an `exec_command_end` after its round) still
+    /// lands, as it does on a whole read, until the turn expires (see
+    /// [`LINGER_ROUNDS`], [`LINGER_TURNS`]).
+    lingering: std::collections::VecDeque<usize>,
+    /// Turns a line changed through one of their calls since the last
+    /// [`Self::take_touched`], when watching.
+    touched: std::collections::BTreeSet<usize>,
     /// Events pushed so far.
     event_count: usize,
     /// What was pushed since the last [`Self::take_fresh`], when asked to
@@ -247,6 +260,15 @@ pub(crate) struct Builder {
     /// of its own: it is never finished.
     fresh: Option<Vec<Fresh>>,
 }
+
+/// Through how many rounds after its own a turn a watcher let go of keeps
+/// its calls indexed, so a record written late for one of them still
+/// updates it. Codex writes a command's and a patch's end within the round
+/// of its call; one written later than this reaches a whole read only.
+pub(crate) const LINGER_ROUNDS: usize = 8;
+/// At most this many released turns keep their calls indexed; the oldest
+/// expires first.
+pub(crate) const LINGER_TURNS: usize = 1024;
 
 /// An item a watcher's read pushed.
 #[derive(Debug)]
@@ -578,6 +600,7 @@ impl Builder {
                             .label
                             .or_else(|| crate::background::label_for(&inv.name, &inv.input));
                         inv.background = Some(work);
+                        self.touch(turn_idx);
                     }
                 }
                 Effect::Finish { finish, .. } => {
@@ -585,6 +608,7 @@ impl Builder {
                         && work.finished.is_none()
                     {
                         work.finished = Some(finish);
+                        self.touch(turn_idx);
                     }
                 }
             }
@@ -650,6 +674,7 @@ impl Builder {
                     content: merged,
                     is_error: is_error || prior_error,
                 });
+                self.touch(turn_idx);
             }
         }
     }
@@ -681,8 +706,13 @@ impl Builder {
                         content: body,
                         is_error,
                     });
-                } else if is_error && let Some(r) = inv.result.as_mut() {
+                    self.touch(turn_idx);
+                } else if is_error
+                    && let Some(r) = inv.result.as_mut()
+                    && !r.is_error
+                {
                     r.is_error = true;
+                    self.touch(turn_idx);
                 }
             }
         }
@@ -707,6 +737,9 @@ impl Builder {
                     fm.tool_id = Some(patch.call_id.clone());
                     turn.file_mutations.push(fm);
                 }
+            }
+            if !paths.is_empty() {
+                self.touch(turn_idx);
             }
         }
 
@@ -746,6 +779,7 @@ impl Builder {
         }
         self.kept.push(kept);
         self.turn_epoch.push(self.epoch);
+        self.turn_round.push(self.rounds);
         self.turns.push(turn);
     }
 
@@ -826,19 +860,51 @@ impl Builder {
         })
     }
 
-    /// Let go of the turn at `idx`, which can no longer change: keep only
-    /// what the turns after it are folded with (its role, group and spend),
-    /// and forget its calls, so a late record for one is not read.
+    /// Let go of the turn at `idx`, which no line in its round or a
+    /// later one is expected to change. It lingers whole, its calls still
+    /// indexed, through [`LINGER_ROUNDS`] rounds after its own (at most
+    /// [`LINGER_TURNS`] turns linger): a record for one of its calls written late still
+    /// lands on it and marks it touched, as a whole read takes it. Then it
+    /// expires: only what the turns after it are folded with (its role,
+    /// group and spend) is kept, and its calls are forgotten, so a record
+    /// for one later still is not read.
     pub(crate) fn release(&mut self, idx: usize) {
-        let turn = &mut self.turns[idx];
-        for call in turn.tool_uses.drain(..) {
-            self.call_index.remove(&call.id);
+        self.lingering.push_back(idx);
+        self.expire();
+    }
+
+    /// Expire the lingering turns past their window.
+    fn expire(&mut self) {
+        while let Some(&idx) = self.lingering.front() {
+            if self.rounds - self.turn_round[idx] <= LINGER_ROUNDS
+                && self.lingering.len() <= LINGER_TURNS
+            {
+                break;
+            }
+            self.lingering.pop_front();
+            let turn = &mut self.turns[idx];
+            for call in turn.tool_uses.drain(..) {
+                self.call_index.remove(&call.id);
+            }
+            turn.text = String::new();
+            turn.thinking = None;
+            turn.environment = None;
+            turn.file_mutations = Vec::new();
+            turn.delegations = Vec::new();
         }
-        turn.text = String::new();
-        turn.thinking = None;
-        turn.environment = None;
-        turn.file_mutations = Vec::new();
-        turn.delegations = Vec::new();
+    }
+
+    /// Note that a line changed the turn at `idx` through one of its
+    /// calls, for a watcher to send it again when it has let it go.
+    fn touch(&mut self, idx: usize) {
+        if self.fresh.is_some() {
+            self.touched.insert(idx);
+        }
+    }
+
+    /// The turns changed through a call since the last call, in order.
+    pub(crate) fn take_touched(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.touched).into_iter().collect()
     }
 
     fn drain_pending_onto(&mut self, turn: &mut Turn) {
@@ -896,6 +962,8 @@ impl Builder {
         }
         self.current_round_id = Some(round_id.to_string());
         self.epoch += 1;
+        self.rounds += 1;
+        self.expire();
     }
 
     /// Set each message group's total `token_usage` to the sum of its
