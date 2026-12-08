@@ -12,15 +12,25 @@ pub(crate) fn build_copilot_session(
     path: &toolpath::v1::Path,
     project_dir: &std::path::Path,
 ) -> Result<toolpath_copilot::Session> {
+    build_copilot_session_with_id(path, project_dir, None)
+}
+
+/// [`build_copilot_session`] with the session id given; `None` derives it from the
+/// document ([`toolpath_copilot::project::session_id_for`]: the same document, the same id).
+fn build_copilot_session_with_id(
+    path: &toolpath::v1::Path,
+    project_dir: &std::path::Path,
+    id: Option<String>,
+) -> Result<toolpath_copilot::Session> {
     use toolpath_convo::ConversationProjector;
     let project_dir = std::fs::canonicalize(project_dir)
         .with_context(|| format!("resolve project path {}", project_dir.display()))?;
     let cwd_str = project_dir.to_string_lossy().to_string();
 
     let mut view = toolpath_convo::extract_conversation(path);
-    // Fresh session id so we never clobber an existing Copilot session; root
+    // The id comes from the document, so exporting it twice names one session; root
     // the session at the resume directory.
-    view.id = uuid::Uuid::new_v4().to_string();
+    view.id = id.unwrap_or_else(|| toolpath_copilot::project::session_id_for(&view.id));
     let base = view.base.get_or_insert_with(Default::default);
     base.working_dir = Some(cwd_str);
 
@@ -31,14 +41,91 @@ pub(crate) fn build_copilot_session(
 
 /// Project `path` into a GitHub Copilot CLI session under `project_dir`
 /// (writing `~/.copilot/session-state/<id>/` + a `session-store.db` row) and
-/// return the freshly-generated session id. Only ever INSERTs a new id.
+/// return the session id. The id is derived from the document, so projecting it again
+/// names the same session. Never clobbers: a session already there with identical content is
+/// reused (nothing is written); one that has diverged is left alone and the document is written
+/// under a fresh random id, with a note.
 pub(crate) fn project_copilot(
     path: &toolpath::v1::Path,
     project_dir: &std::path::Path,
 ) -> Result<String> {
-    let session = build_copilot_session(path, project_dir)?;
+    let mut session = build_copilot_session(path, project_dir)?;
+    match existing_session(&session)? {
+        Existing::Absent => {}
+        Existing::Identical => {
+            eprintln!(
+                "Copilot session {} already exists with this content; reusing it.",
+                session.id
+            );
+            return Ok(session.id);
+        }
+        Existing::Diverged => {
+            let fresh = uuid::Uuid::new_v4().to_string();
+            eprintln!(
+                "Copilot session {} already exists with different content; leaving it alone \
+                 and writing this one as {fresh}.",
+                session.id
+            );
+            session = build_copilot_session_with_id(path, project_dir, Some(fresh))?;
+        }
+    }
     write_into_copilot_project(&session)?;
     Ok(session.id)
+}
+
+/// What Copilot already has under a session's id.
+#[derive(Debug, PartialEq, Eq)]
+enum Existing {
+    Absent,
+    Identical,
+    Diverged,
+}
+
+/// The `events.jsonl` text [`write_into_copilot_project`] writes for `session`.
+fn events_text(session: &toolpath_copilot::Session) -> Result<String> {
+    let mut lines: Vec<String> = Vec::with_capacity(session.lines.len());
+    for line in &session.lines {
+        lines.push(serde_json::to_string(line)?);
+    }
+    Ok(format!("{}\n", lines.join("\n")))
+}
+
+/// Compare what is on disk (state directory) and in `session-store.db` for `session.id` with
+/// what would be written. A session-store row with no state directory counts as diverged: the
+/// id is taken by something we did not write.
+fn existing_session(session: &toolpath_copilot::Session) -> Result<Existing> {
+    let resolver = toolpath_copilot::PathResolver::new();
+    let state_dir = resolver
+        .session_state_dir()
+        .map_err(|e| anyhow::anyhow!("Cannot resolve ~/.copilot/session-state: {}", e))?;
+    let events = state_dir.join(&session.id).join("events.jsonl");
+    if events.exists() {
+        let on_disk = std::fs::read_to_string(&events)
+            .with_context(|| format!("read {}", events.display()))?;
+        return Ok(if on_disk == events_text(session)? {
+            Existing::Identical
+        } else {
+            Existing::Diverged
+        });
+    }
+    let registered = match resolver.session_store_db() {
+        Ok(db) if db.exists() => rusqlite::Connection::open(&db)
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+                    [&session.id],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .map(|n| n > 0)
+            .unwrap_or(false),
+        _ => false,
+    };
+    Ok(if registered {
+        Existing::Diverged
+    } else {
+        Existing::Absent
+    })
 }
 
 fn write_into_copilot_project(session: &toolpath_copilot::Session) -> Result<()> {
@@ -50,12 +137,8 @@ fn write_into_copilot_project(session: &toolpath_copilot::Session) -> Result<()>
     std::fs::create_dir_all(&sess_dir).with_context(|| format!("create {}", sess_dir.display()))?;
 
     // events.jsonl
-    let mut lines: Vec<String> = Vec::with_capacity(session.lines.len());
-    for line in &session.lines {
-        lines.push(serde_json::to_string(line)?);
-    }
     let events_path = sess_dir.join("events.jsonl");
-    std::fs::write(&events_path, format!("{}\n", lines.join("\n")))
+    std::fs::write(&events_path, events_text(session)?)
         .with_context(|| format!("write {}", events_path.display()))?;
 
     // workspace.yaml
