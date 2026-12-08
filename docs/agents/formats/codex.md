@@ -913,12 +913,16 @@ turn of the round still on (`exec_command_end` / `patch_apply_end`
 follow their call's output within the round), or one with a call
 awaiting its output or background work still running; a held turn that
 changes is sent again as `TurnUpdated`. A turn let go of lingers whole,
-its calls still indexed, through the eighth round after its own (at most
-1024 such turns): a command's or patch's end written after its round is
-over (no sampled rollout has one) still flips the call's `is_error` or
-adds the patch's `file_mutations`, and the turn is sent as
-`TurnUpdated`, as a whole read takes it. An end written later than that
-reaches a whole read only. Non-turn lines come as `Progress` with the
+its calls still indexed, through at least the eighth round after its own
+(at most 1024 such turns; it expires only at the end of a poll): a
+command's or patch's end written after its round is over still flips the
+call's `is_error` or adds the patch's `file_mutations`, and the turn is
+sent as `TurnUpdated`, as a whole read takes it. A late record that
+makes the turn able to change again (one that launches work still
+running) has it held again. An end written later than that reaches a
+whole read only. Eight rounds is a judgment, not a measurement: no
+sampled rollout has a late end at all. The cap bounds turns, not bytes:
+a lingering turn keeps its whole text and calls. Non-turn lines come as `Progress` with the
 event type as `kind`.
 
 While the rollout does not exist yet, the watcher looks for it on every
@@ -928,7 +932,10 @@ date buckets of today and of the id's own time (a UUIDv7's first 48 bits
 are Unix milliseconds), each with the day either side, since buckets
 are named by local date. A rollout Codex starts lands there. A bare
 UUIDv7 resolves the same way (its day's buckets) before any tree walk
-in `find_rollout_file` too.
+in `find_rollout_file` too. When those buckets hold more than one file
+with the id (`p export codex --project` can write one beside Codex's
+own, a day apart), the lookup falls back to the walk, which reports the
+id as ambiguous.
 
 ### Fidelity guarantees
 

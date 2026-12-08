@@ -265,9 +265,12 @@ pub(crate) struct Builder {
 /// its calls indexed, so a record written late for one of them still
 /// updates it. Codex writes a command's and a patch's end within the round
 /// of its call; one written later than this reaches a whole read only.
+/// Eight is a judgment, not a measurement: no sampled rollout has a late
+/// end at all.
 pub(crate) const LINGER_ROUNDS: usize = 8;
 /// At most this many released turns keep their calls indexed; the oldest
-/// expires first.
+/// expires first. The bound is a count of turns, not of bytes: a lingering
+/// turn keeps its whole text and calls.
 pub(crate) const LINGER_TURNS: usize = 1024;
 
 /// An item a watcher's read pushed.
@@ -868,13 +871,22 @@ impl Builder {
     /// expires: only what the turns after it are folded with (its role,
     /// group and spend) is kept, and its calls are forgotten, so a record
     /// for one later still is not read.
+    ///
+    /// Expiry is the watcher's to call ([`Self::expire`]), once a read is
+    /// taken in: a turn a line in the read changed is sent whole first.
     pub(crate) fn release(&mut self, idx: usize) {
         self.lingering.push_back(idx);
-        self.expire();
+    }
+
+    /// Take the turn at `idx` back from the lingering ones: a late record
+    /// made it able to change again (it launched work still running), so
+    /// the watcher holds it.
+    pub(crate) fn unrelease(&mut self, idx: usize) {
+        self.lingering.retain(|&i| i != idx);
     }
 
     /// Expire the lingering turns past their window.
-    fn expire(&mut self) {
+    pub(crate) fn expire(&mut self) {
         while let Some(&idx) = self.lingering.front() {
             if self.rounds - self.turn_round[idx] <= LINGER_ROUNDS
                 && self.lingering.len() <= LINGER_TURNS
@@ -963,7 +975,6 @@ impl Builder {
         self.current_round_id = Some(round_id.to_string());
         self.epoch += 1;
         self.rounds += 1;
-        self.expire();
     }
 
     /// Set each message group's total `token_usage` to the sum of its
