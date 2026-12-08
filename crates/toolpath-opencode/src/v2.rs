@@ -81,6 +81,7 @@ use toolpath_convo::{
 };
 
 use crate::error::Result;
+use crate::reader::{Print, part_prints};
 
 /// The most of a label taken from a call's input.
 const LABEL_CHARS: usize = 120;
@@ -238,51 +239,32 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
-/// The `(message, time_updated)` of the session's message and part rows
-/// written at or after `since`. Reads no `data`.
-pub(crate) fn stamps_since(
-    conn: &Connection,
-    session: &str,
-    since: i64,
-) -> Result<Vec<(String, String, i64)>> {
-    let mut out = Vec::new();
-    let mut stmt = conn.prepare(
-        "SELECT id, time_updated FROM session_message
-         WHERE session_id = ?1 AND time_updated >= ?2",
+/// Every message of the session, in `seq` order, with its `seq` and the
+/// fingerprint of its rows. Reads no `data`.
+pub(crate) fn shape(conn: &Connection, session: &str) -> Result<Vec<(String, i64, Print)>> {
+    let parts = part_prints(
+        conn,
+        "SELECT message_id, count(*), max(time_updated), sum(time_updated)
+         FROM session_part WHERE session_id = ?1 GROUP BY message_id",
+        session,
     )?;
-    for row in stmt.query_map(params![session, since], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })? {
-        let (id, at) = row?;
-        out.push((format!("m:{id}"), id, at));
-    }
     let mut stmt = conn.prepare(
-        "SELECT message_id, ordinal, time_updated FROM session_part
-         WHERE session_id = ?1 AND time_updated >= ?2",
-    )?;
-    for row in stmt.query_map(params![session, since], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    })? {
-        let (message, ordinal, at) = row?;
-        out.push((format!("p:{message}:{ordinal}"), message, at));
-    }
-    Ok(out)
-}
-
-/// Every message of the session with its `seq` and how many part rows it
-/// has: what a deletion (a revert) changes. Reads no `data`.
-pub(crate) fn shape(conn: &Connection, session: &str) -> Result<Vec<(String, i64, i64)>> {
-    let mut stmt = conn.prepare(
-        "SELECT m.id, m.seq,
-                (SELECT count(*) FROM session_part p WHERE p.message_id = m.id)
-         FROM session_message m WHERE m.session_id = ?1 ORDER BY m.seq ASC",
+        "SELECT id, seq, time_updated FROM session_message
+         WHERE session_id = ?1 ORDER BY seq ASC",
     )?;
     let rows = stmt
-        .query_map(params![session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![session], |r| {
+            Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .map(|row| {
+            row.map(|(id, seq, updated)| {
+                let print = Print {
+                    message: updated,
+                    ..parts.get(&id).copied().unwrap_or_default()
+                };
+                (id, seq, print)
+            })
+        })
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }

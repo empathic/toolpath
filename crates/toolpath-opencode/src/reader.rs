@@ -200,56 +200,31 @@ impl DbReader {
         rows.next().transpose().map_err(ConvoError::from)
     }
 
-    /// The `(id, time_created, time_updated)` of a session's messages
-    /// written at or after `since` (milliseconds), in
-    /// `(time_created, id)` order. Reads no `data` column.
-    pub fn message_stamps_since(
-        &self,
-        session_id: &str,
-        since: i64,
-    ) -> Result<Vec<(String, i64, i64)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, time_created, time_updated FROM message
-             WHERE session_id = ?1 AND time_updated >= ?2
-             ORDER BY time_created ASC, id ASC",
+    /// Every message of a session with its `time_created` and the
+    /// fingerprint of its rows. Reads no `data`.
+    pub(crate) fn message_prints(&self, session_id: &str) -> Result<Vec<(String, i64, Print)>> {
+        let parts = part_prints(
+            &self.conn,
+            "SELECT message_id, count(*), max(time_updated), sum(time_updated)
+             FROM part WHERE session_id = ?1 GROUP BY message_id",
+            session_id,
         )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, time_created, time_updated FROM message WHERE session_id = ?1")?;
         let rows = stmt
-            .query_map(params![session_id, since], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            .query_map(params![session_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    /// The `(id, message_id, time_updated)` of a session's parts
-    /// written at or after `since` (milliseconds). Reads no `data`
-    /// column.
-    pub fn part_stamps_since(
-        &self,
-        session_id: &str,
-        since: i64,
-    ) -> Result<Vec<(String, String, i64)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, message_id, time_updated FROM part
-             WHERE session_id = ?1 AND time_updated >= ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![session_id, since], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    /// Every message of a session with how many part rows it has: what a
-    /// deletion (a revert) changes. Reads no `data`.
-    pub(crate) fn message_shape(&self, session_id: &str) -> Result<Vec<(String, i64)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT m.id, (SELECT count(*) FROM part p WHERE p.message_id = m.id)
-             FROM message m WHERE m.session_id = ?1",
-        )?;
-        let rows = stmt
-            .query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .map(|row| {
+                row.map(|(id, created, updated)| {
+                    let print = Print {
+                        message: updated,
+                        ..parts.get(&id).copied().unwrap_or_default()
+                    };
+                    (id, created, print)
+                })
+            })
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -452,4 +427,41 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(matches!(msgs[0].data, MessageData::Other));
     }
+}
+
+/// A fingerprint of one message's rows: its own `time_updated`, and its
+/// part rows' count, newest `time_updated` and sum of `time_updated`.
+/// opencode stamps a row on every write, so a write to any of them changes
+/// it, whatever the stamp is (only a second write in the same millisecond
+/// as the last does not).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Print {
+    pub message: i64,
+    pub parts: i64,
+    pub newest: i64,
+    pub sum: i64,
+}
+
+/// The part fingerprints a `(message_id, count, max, sum)` query gives, by
+/// message.
+pub(crate) fn part_prints(
+    conn: &Connection,
+    sql: &str,
+    session_id: &str,
+) -> Result<std::collections::HashMap<String, Print>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params![session_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Print {
+                    message: 0,
+                    parts: r.get(1)?,
+                    newest: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    sum: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
 }

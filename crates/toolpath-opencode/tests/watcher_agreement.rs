@@ -570,7 +570,7 @@ fn a_second_write_in_the_same_millisecond_is_read() {
 }
 
 #[test]
-fn a_write_stamped_before_the_look_back_is_found_only_if_it_adds_rows() {
+fn a_write_with_any_stamp_is_found() {
     let (store, mut w, mut c) = two_messages();
     store.apply(&Write::Part {
         id: "prt_b",
@@ -580,8 +580,7 @@ fn a_write_stamped_before_the_look_back_is_found_only_if_it_adds_rows() {
         data: text("two"),
     });
     c.take(w.poll().unwrap());
-    // A new message committed late with an old stamp: found by the
-    // per-poll id list.
+    // A new message committed late with an old stamp.
     store.apply(&Write::Message {
         id: "msg_c",
         created: 2300,
@@ -597,9 +596,7 @@ fn a_write_stamped_before_the_look_back_is_found_only_if_it_adds_rows() {
     });
     c.take(w.poll().unwrap());
     assert_eq!(json(&c.turns), json(&store.whole()));
-    // An in-place rewrite stamped more than LOOKBACK_MS before the newest
-    // stamp is not: the pinned gap (opencode stamps writes with the clock,
-    // so a rewrite is never stamped that far back).
+    // An in-place rewrite stamped long before the newest stamp read.
     store.apply(&Write::Part {
         id: "prt_a",
         message: "msg_a",
@@ -607,8 +604,100 @@ fn a_write_stamped_before_the_look_back_is_found_only_if_it_adds_rows() {
         updated: 2001,
         data: text("ONE"),
     });
-    assert!(w.poll().unwrap().is_empty());
-    assert_ne!(json(&c.turns), json(&store.whole()));
+    let events = w.poll().unwrap();
+    assert!(
+        matches!(events.as_slice(), [WatcherEvent::TurnUpdated(t)] if t.text == "ONE"),
+        "{events:?}"
+    );
+    c.take(events);
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    // A message row rewritten with an old stamp too.
+    store.apply(&Write::Message {
+        id: "msg_a",
+        created: 2000,
+        updated: 2002,
+        data: serde_json::json!({"role":"user","time":{"created":0},"agent":"plan","model":{"providerID":"p","modelID":"m"}}).to_string(),
+    });
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    assert!(w.poll().unwrap().is_empty(), "idle");
+}
+
+/// The clock steps back between writes: every write after is stamped
+/// before what was read already, and is found all the same, a second
+/// write in the same (earlier) millisecond included.
+#[test]
+fn a_clock_stepped_back_loses_no_write() {
+    let (store, mut w, mut c) = two_messages();
+    store.apply(&Write::Part {
+        id: "prt_b",
+        message: "msg_b",
+        created: 2100,
+        updated: 90_000,
+        data: text("two, at 90 s"),
+    });
+    c.take(w.poll().unwrap());
+    // The clock is back at 3 s.
+    for (at, t) in [(3000, "two, at 3 s"), (3000, "two, at 3 s, again")] {
+        store.apply(&Write::Part {
+            id: "prt_b",
+            message: "msg_b",
+            created: 2100,
+            updated: at,
+            data: text(t),
+        });
+        c.take(w.poll().unwrap());
+        assert_eq!(json(&c.turns), json(&store.whole()), "{t}");
+    }
+    store.apply(&Write::Message {
+        id: "msg_c",
+        created: 3001,
+        updated: 3001,
+        data: user(),
+    });
+    store.apply(&Write::Part {
+        id: "prt_c",
+        message: "msg_c",
+        created: 3001,
+        updated: 3001,
+        data: text("three"),
+    });
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    assert_eq!(c.turns.len(), 3);
+}
+
+/// The current schema: a row rewritten in place with an old stamp, and
+/// after the clock stepped back.
+#[test]
+fn a_current_schema_write_with_any_stamp_is_found() {
+    let s = V2::new(false);
+    s.message("msg_01", "user", 1, 1100, v2_user("hi", 1100));
+    s.message("msg_02", "assistant", 2, 1200, v2_assistant(1200, false));
+    s.part(
+        "msg_02",
+        0,
+        1201,
+        serde_json::json!({"type": "text", "text": "Hello"}),
+    );
+    s.message("msg_03", "user", 3, 90_000, v2_user("later", 90_000));
+    let mut w = ConversationWatcher::new(s.manager(), "ses_v2".into());
+    let mut c = Consumer::default();
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&s.whole()));
+    for (at, t) in [(1202, "Hello there"), (1202, "Hello there!"), (1150, "Hi")] {
+        s.part(
+            "msg_02",
+            0,
+            at,
+            serde_json::json!({"type": "text", "text": t}),
+        );
+        let events = w.poll().unwrap();
+        assert!(events.iter().any(|e| e.is_update()), "{t}: {events:?}");
+        c.take(events);
+        assert_eq!(json(&c.turns), json(&s.whole()), "{t}");
+    }
+    assert!(w.poll().unwrap().is_empty(), "idle");
 }
 
 #[test]

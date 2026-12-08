@@ -922,31 +922,33 @@ busy timeout against opencode's writes). Each row carries
 upsert, so a part rewritten in place from `running` to `completed` gets
 a new stamp). A poll:
 
-- asks for the stamps of the session's message and part rows written
-  at or after the newest stamp it has read, less 5 s for a write
-  committed after a later-stamped one, selecting no `data`; rows at the
-  newest stamp are read again every poll, since a second write in the
-  same millisecond keeps the stamp;
-- asks for every message id of the session and its part count (no
-  `data`): a message gone or parts deleted (a revert) show only there,
-  and a message committed late with an old stamp is found there too;
-- reloads only the messages those name and renders them with the same
-  per-message code as a whole read, plus any message whose rendering
-  depends on them (a launch a later message ended, a snapshot diff
-  starting from a changed snapshot, the item a turn chains to).
+- asks for every message of the session (`id`, its place, its own
+  `time_updated`) and, grouped by message, its part rows' count, newest
+  `time_updated` and sum of `time_updated`, selecting no `data`: a
+  fingerprint any write to the message or its parts changes, whatever
+  stamp it carries (stamps are compared only for equality, so a row
+  rewritten with an old stamp, or after the clock stepped back, is
+  found); a message gone or parts deleted (a revert) show there too;
+- reloads the messages that are new or whose fingerprint or place
+  changed, and once more on the next poll each message that changed (a
+  second write in the same millisecond keeps a row's stamp), and renders
+  them with the same per-message code as a whole read, plus any message
+  whose rendering depends on them (a launch a later message ended, a
+  snapshot diff starting from a changed snapshot, the item a turn chains
+  to).
 
 New turns arrive as `Turn`, changed ones as `TurnUpdated`, turns whose
 message is gone as `TurnRemoved`, non-turn items as `Progress`. A poll
 that fails keeps nothing it read.
 
-Cost: there is no index on `time_updated`, so SQLite walks the
-session's rows through the `session_id` indexes and filters on the
-stamp, and counts each message's parts through the part table's message
-index: page walks over the session per poll, decoding no JSON. Between
-polls the watcher keeps a small record per message, not the turns.
-Limit: a row rewritten in place with a stamp more than 5 s older than
-the newest one read is missed (opencode stamps with the clock, so it
-does not write one).
+Cost: two queries per schema per poll, walking the session's message
+and part rows through their `session_id` indexes and reading each row's
+`time_updated` (it precedes `data`, so no `data` page is read): page walks
+over the session, decoding no JSON, as the stamp filter they replace did.
+An idle poll reloads no message. Between polls the watcher keeps a small
+record per message, not the turns. Limit: a row written twice in the
+same millisecond with the second write committed more than a poll after
+the first is missed (its fingerprint does not change).
 
 ## What a `toolpath-opencode` provider needs
 
