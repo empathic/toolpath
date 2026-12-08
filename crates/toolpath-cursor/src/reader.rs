@@ -184,26 +184,33 @@ impl DbReader {
     }
 
     /// Every bubble row of a composer, as `(bubble id, stored size in
-    /// bytes)`, in row order (the order [`Self::load_session`] meets its
-    /// leftovers in). A range over the key index: no bubble body is read,
-    /// since `octet_length` takes the size from the record header.
-    pub(crate) fn bubble_sizes(&self, composer_id: &str) -> Result<Vec<(String, i64)>> {
+    /// bytes, rowid)`, in row order (the order [`Self::load_session`] meets
+    /// its leftovers in). A range over the key index: no bubble body is
+    /// read, since `octet_length` takes the size from the record header and
+    /// the index holds the rowid. A row written again (`INSERT`, which the
+    /// table's `ON CONFLICT REPLACE` turns into a delete and an insert)
+    /// takes a new rowid.
+    pub(crate) fn bubble_rows(&self, composer_id: &str) -> Result<Vec<(String, i64, i64)>> {
         let lo = format!("{BUBBLE_PREFIX}{composer_id}:");
         let hi = format!("{BUBBLE_PREFIX}{composer_id};");
         let mut stmt = self.conn.prepare(
-            "SELECT key, octet_length(value) FROM cursorDiskKV \
+            "SELECT key, octet_length(value), rowid FROM cursorDiskKV \
              WHERE key >= ?1 AND key < ?2 ORDER BY rowid",
         )?;
         let rows = stmt
             .query_map(params![lo, hi], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows
             .into_iter()
-            .filter_map(|(k, size)| {
+            .filter_map(|(k, size, rowid)| {
                 let id = k.get(lo.len()..).filter(|id| !id.is_empty())?;
-                Some((id.to_string(), size.unwrap_or(0)))
+                Some((id.to_string(), size.unwrap_or(0), rowid))
             })
             .collect())
     }
