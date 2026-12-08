@@ -4,8 +4,9 @@
 //! where the last poll stopped: each poll costs one `stat`, and a read of
 //! only the bytes appended since. A line is read once it is whole; a partial
 //! last line (the CLI mid-write) waits for the next poll. A file that is
-//! shorter than what was read, or (on Unix) a different file at the same
-//! path, is read again from its start, and every turn is sent again as a
+//! shorter than what was read, or a different file at the same path (by
+//! device and inode on Unix, by creation time elsewhere), is read again
+//! from its start, and every turn is sent again as a
 //! [`WatcherEvent::Turn`] under the same id; a turn read before that the
 //! new file no longer has is sent as [`WatcherEvent::TurnRemoved`].
 //!
@@ -20,6 +21,12 @@
 //! change, the watcher lets go of it. A turn whose call never completes (a
 //! session killed mid-call) is held for as long as the watcher lives. Work
 //! per poll is the new lines plus a render of the held turns.
+//!
+//! A whole read gives every turn the model of the session's first
+//! `session.start` when it names none. Copilot writes that line first; if
+//! lines before it made turns, the watcher folds what it has read again
+//! with the model known, and sends again the turns that come out changed
+//! along with those it had let go of.
 //!
 //! Events that are not turns (`skill.invoked`, `hook.*`, `abort`, other
 //! `session.*` events) are sent as [`WatcherEvent::Progress`], with the
@@ -164,6 +171,21 @@ impl ConversationWatcher {
                 events.push(progress(event));
             }
         }
+        if let Some(model) = self.fold.take_late_start() {
+            // The session's first `session.start` came after lines that
+            // made turns, which a whole read gives its model up front: fold
+            // everything read so far again with it. The turns held are sent
+            // again if they changed, and those let go of are sent again.
+            self.fold = Fold::live_known(Some(model));
+            file.seek(SeekFrom::Start(0))?;
+            let mut all = Vec::new();
+            (&mut file).take(self.offset).read_to_end(&mut all)?;
+            for raw in all.split(|&b| b == b'\n') {
+                if let Some(line) = parse_line(raw) {
+                    self.fold.line(&line);
+                }
+            }
+        }
         self.emit(events.as_deref_mut());
         for k in self.fold.release_settled() {
             self.sent.remove(&k);
@@ -237,13 +259,19 @@ fn progress(event: ConversationEvent) -> WatcherEvent {
     }
 }
 
-/// What tells one file at a path from another put there in its place.
+/// What tells one file at a path from another put there in its place: on
+/// Unix its device and inode; elsewhere its creation time, which a file
+/// written in another's place gets anew (Windows and macOS record it; a
+/// platform that does not gives no identity, and only a file shorter than
+/// what was read shows it was replaced).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(not(unix))]
+    created: std::time::SystemTime,
 }
 
 impl FileIdentity {
@@ -257,8 +285,10 @@ impl FileIdentity {
     }
 
     #[cfg(not(unix))]
-    fn of(_: &std::fs::Metadata) -> Option<Self> {
-        None
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        Some(Self {
+            created: meta.created().ok()?,
+        })
     }
 }
 
@@ -419,6 +449,50 @@ mod tests {
         assert_eq!(removed.len(), 1, "{events:?}");
         assert_eq!(turns(&events)[0], ("turn", "t0".into()));
         assert_eq!(w.seen_count(), 1);
+    }
+
+    #[test]
+    fn a_file_put_in_the_session_s_place_is_read_again_whatever_its_size() {
+        let (_t, mgr, path) = setup();
+        append(&path, &format!("{START}\n{USER}\n"));
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        w.poll().unwrap();
+        // A longer file renamed over it: not an append.
+        let other = path.with_file_name("events.new");
+        fs::write(
+            &other,
+            format!("{START}\n{}\n{TURN}\n{CALL}\n", USER.replace("hi", "yo")),
+        )
+        .unwrap();
+        fs::rename(&other, &path).unwrap();
+        let events = w.poll().unwrap();
+        assert_eq!(
+            turns(&events),
+            [("turn", "t0".into()), ("turn", "t1".into())],
+            "every turn sent again"
+        );
+        assert_eq!(events[0].as_turn().unwrap().text, "yo");
+    }
+
+    #[test]
+    fn a_completion_repeated_after_its_turn_is_let_go_of_is_not_kept() {
+        let (_t, mgr, path) = setup();
+        let started = r#"{"type":"subagent.started","timestamp":"2026-07-02T15:28:03.000Z","data":{"toolCallId":"s1","agentName":"helper"}}"#;
+        let completed = r#"{"type":"subagent.completed","timestamp":"2026-07-02T15:28:04.000Z","data":{"toolCallId":"s1","agentName":"helper"}}"#;
+        let say = r#"{"type":"assistant.message","timestamp":"2026-07-02T15:28:06.000Z","data":{"content":"next"}}"#;
+        append(
+            &path,
+            &format!(
+                "{START}\n{USER}\n{TURN}\n{started}\n{completed}\n{END}\n{USER}\n{TURN}\n{say}\n{END}\n"
+            ),
+        );
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        w.poll().unwrap();
+        assert!(!w.sent.contains_key(&1), "the delegating turn is let go of");
+        assert_eq!(w.fold.closed_count(), 0);
+        append(&path, &format!("{completed}\n{completed}\n"));
+        assert!(w.poll().unwrap().is_empty());
+        assert_eq!(w.fold.closed_count(), 0, "nothing holds `s1`");
     }
 
     #[test]

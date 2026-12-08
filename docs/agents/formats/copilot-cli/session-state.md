@@ -98,14 +98,21 @@ identifier across these.
 follows a session by reading it from where its last poll stopped: a `stat`
 and the bytes appended since, nothing more. It reads whole lines only (a
 partial last line waits for the next poll), and reads the file again from
-its start when it is shorter than what was read or, on Unix, a different
-file, sending `TurnRemoved` for each turn read before that the new file
-no longer has. The lines go through the same fold as a whole read, so a consumer
+its start when it is shorter than what was read or a different file (by
+device and inode on Unix, by creation time elsewhere; a platform that
+records no creation time leaves only the shorter-file test), sending
+`TurnRemoved` for each turn read before that the new file no longer has. The lines go through the same fold as a whole read, so a consumer
 that replaces each turn by id converges on the whole read's turns. The
 watcher holds only the turns a later line can still change (the open
 assistant turn, a turn with a call that has no result yet or a sub-agent
 not finished, and the last assistant turn, where a `session.shutdown`
 settles the session's unreported token counts), sends a changed one again
-as `TurnUpdated`, and lets go of a turn once nothing on it can change.
+as `TurnUpdated`, and lets go of a turn once nothing on it can change. A
+`subagent.completed` repeated after its turn was let go of is not kept.
+A whole read gives every turn that names no model the model of the
+session's first `session.start`, up front; Copilot writes that line
+first, and when lines before it made turns, the watcher folds what it
+has read again with the model known, sending again the turns that change
+and those it had let go of.
 Non-turn events arrive as `Progress` with the event's `type` as the kind.
 

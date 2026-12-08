@@ -180,3 +180,29 @@ fn late_results_and_a_shutdown_agree_with_a_whole_read_after_every_poll() {
     .join("\n");
     replay_text("synthetic", &text);
 }
+
+/// A `session.start` written after lines that made turns: a whole read
+/// gives its model to every turn that names none, those before it too,
+/// and the watcher folds what it read again to agree.
+#[test]
+fn a_late_session_start_agrees_with_a_whole_read_after_every_poll() {
+    let text = [
+        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:01.000Z","data":{"content":"go"}}"#,
+        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:02.000Z","data":{}}"#,
+        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:03.000Z","data":{"content":"one"}}"#,
+        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:04.000Z","data":{}}"#,
+        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:05.000Z","data":{"content":"more"}}"#,
+        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:06.000Z","data":{}}"#,
+        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:07.000Z","data":{"content":"two","model":"named"}}"#,
+        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:08.000Z","data":{}}"#,
+        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:09.000Z","data":{"content":"again"}}"#,
+        r#"{"type":"session.start","timestamp":"2026-07-02T10:00:10.000Z","data":{"model":"m","context":{"cwd":"/p"}}}"#,
+        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:11.000Z","data":{}}"#,
+        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:12.000Z","data":{"content":"three"}}"#,
+        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:13.000Z","data":{}}"#,
+        r#"{"type":"session.start","timestamp":"2026-07-02T10:00:14.000Z","data":{"model":"other","context":{"cwd":"/p"}}}"#,
+        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:15.000Z","data":{"content":"last"}}"#,
+    ]
+    .join("\n");
+    replay_text("late start", &text);
+}

@@ -159,9 +159,12 @@ pub fn to_view(session: &Session) -> ConversationView {
 pub(crate) struct Fold {
     /// The model `session.start` names, for turns that name none. A whole
     /// read takes it from the session's first `session.start` up front; a
-    /// watcher when it reads that line.
+    /// watcher when it reads that line, and when lines before it made
+    /// turns, it notes the model in `late_start` and folds the lines again
+    /// with it up front ([`Fold::live_known`]).
     default_model: Option<String>,
     saw_start: bool,
+    late_start: Option<String>,
     /// Flushed turns still kept, by their position among every turn
     /// flushed, which is their final id (`t<position>`).
     turns: BTreeMap<usize, Turn>,
@@ -207,6 +210,24 @@ impl Fold {
         Self::default()
     }
 
+    /// A fold for a watcher that knows the session's default model up
+    /// front, as a whole read does: for folding again the lines read
+    /// before a late `session.start`.
+    pub(crate) fn live_known(default_model: Option<String>) -> Self {
+        Self {
+            default_model,
+            saw_start: true,
+            ..Self::default()
+        }
+    }
+
+    /// The model of a first `session.start` read after lines that made
+    /// turns, which a whole read gives those turns up front: the lines are
+    /// to be folded again with it ([`Self::live_known`]).
+    pub(crate) fn take_late_start(&mut self) -> Option<String> {
+        self.late_start.take()
+    }
+
     /// Read one line. Returns the event it is, when it is one (a whole read
     /// keeps it too).
     pub(crate) fn line(&mut self, line: &EventLine) -> Option<ConversationEvent> {
@@ -218,6 +239,11 @@ impl Fold {
             CopilotEvent::SessionStart(s) => {
                 if !self.saw_start {
                     self.saw_start = true;
+                    if self.seq > 0
+                        && let Some(model) = &s.model
+                    {
+                        self.late_start = Some(model.clone());
+                    }
                     self.default_model = s.model;
                 }
                 None
@@ -393,7 +419,14 @@ impl Fold {
                 None
             }
             CopilotEvent::SubagentCompleted(s) => {
-                if let Some(id) = s.id.as_deref() {
+                // Closed only while a turn holds the delegation: a
+                // completion repeated after a watcher let its turn go would
+                // otherwise stay in `closed` for good.
+                if let Some(id) = s.id.as_deref()
+                    && self
+                        .open_turns()
+                        .any(|t| t.delegations.iter().any(|d| d.agent_id == id))
+                {
                     self.closed.insert(id.to_string());
                 }
                 backfill_delegation_result(self.open_turns(), s.id.as_deref(), s.result);
@@ -447,6 +480,12 @@ impl Fold {
         {
             self.push(t);
         }
+    }
+
+    /// How many delegations are marked closed.
+    #[cfg(test)]
+    pub(crate) fn closed_count(&self) -> usize {
+        self.closed.len()
     }
 
     /// How many turns a whole read of the lines so far shows.
