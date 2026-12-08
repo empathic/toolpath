@@ -182,9 +182,18 @@ fn write_into_copilot_project(session: &toolpath_copilot::Session) -> Result<()>
     Ok(())
 }
 
+/// The instant, in the shape Copilot CLI writes and validates in
+/// `workspace.yaml` (`2026-10-15T13:50:59.997Z`). The chrono default
+/// (`…59.997483+00:00`) fails its datetime check: copilot 1.0.61 logs
+/// `Failed to load workspace … created_at: Invalid datetime` and resumes
+/// without the workspace state.
+fn copilot_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 fn copilot_workspace_yaml(session: &toolpath_copilot::Session) -> String {
     let ws = session.workspace.clone().unwrap_or_default();
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = copilot_now();
     let mut out = String::new();
     out.push_str(&format!("id: {}\n", session.id));
     if let Some(cwd) = &ws.git_root {
@@ -218,7 +227,7 @@ fn register_copilot_session(
     let ws = session.workspace.clone().unwrap_or_default();
     let cwd = ws.git_root.unwrap_or_default();
     let summary = copilot_first_user_message(session);
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = copilot_now();
     conn.execute(
         "INSERT OR REPLACE INTO sessions
             (id, cwd, repository, host_type, branch, summary, created_at, updated_at)
@@ -239,4 +248,91 @@ fn register_copilot_session(
 
 fn copilot_first_user_message(session: &toolpath_copilot::Session) -> String {
     session.first_user_text().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run `body` with `COPILOT_HOME` at a fresh temp dir and a project dir.
+    fn with_copilot_home(body: impl FnOnce(&std::path::Path, &std::path::Path)) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("copilot");
+        std::fs::create_dir_all(&home).unwrap();
+        let project = temp.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let _g = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prior = std::env::var_os("COPILOT_HOME");
+        unsafe { std::env::set_var("COPILOT_HOME", &home) };
+        body(&home, &project);
+        unsafe {
+            match prior {
+                Some(v) => std::env::set_var("COPILOT_HOME", v),
+                None => std::env::remove_var("COPILOT_HOME"),
+            }
+        }
+    }
+
+    #[test]
+    fn project_copilot_names_one_session_for_one_document_and_reuses_it() {
+        use crate::projection::test_support::make_convo_path;
+        with_copilot_home(|home, project| {
+            let path = make_convo_path("claude-code://copilot-reuse-test");
+            let first = project_copilot(&path, project).unwrap();
+            let events = home.join("session-state").join(&first).join("events.jsonl");
+            let before = std::fs::read_to_string(&events).unwrap();
+            let second = project_copilot(&path, project).unwrap();
+            assert_eq!(first, second, "the same document names the same session");
+            assert_eq!(std::fs::read_to_string(&events).unwrap(), before);
+            assert_eq!(
+                std::fs::read_dir(home.join("session-state"))
+                    .unwrap()
+                    .count(),
+                1,
+                "no second session directory"
+            );
+        });
+    }
+
+    #[test]
+    fn project_copilot_never_overwrites_a_diverged_session() {
+        use crate::projection::test_support::make_convo_path;
+        with_copilot_home(|home, project| {
+            let path = make_convo_path("claude-code://copilot-clobber-test");
+            let first = project_copilot(&path, project).unwrap();
+            let events = home.join("session-state").join(&first).join("events.jsonl");
+            let mut text = std::fs::read_to_string(&events).unwrap();
+            text.push_str("{\"local\":\"divergence\"}\n");
+            std::fs::write(&events, &text).unwrap();
+
+            let second = project_copilot(&path, project).unwrap();
+            assert_ne!(first, second, "a diverged session is not reused");
+            assert_eq!(
+                std::fs::read_to_string(&events).unwrap(),
+                text,
+                "the diverged session is untouched"
+            );
+            assert!(
+                home.join("session-state")
+                    .join(&second)
+                    .join("events.jsonl")
+                    .exists(),
+                "the document is written under the fresh id"
+            );
+        });
+    }
+
+    #[test]
+    fn workspace_timestamps_are_millisecond_utc_z() {
+        // `2026-10-15T13:50:59.997Z`: 24 chars, `Z`, three fractional digits —
+        // the only shape copilot's workspace.yaml validator accepts.
+        let now = copilot_now();
+        assert_eq!(now.len(), 24, "{now}");
+        assert!(now.ends_with('Z'), "{now}");
+        assert_eq!(&now[19..20], ".", "{now}");
+        assert!(now[20..23].chars().all(|c| c.is_ascii_digit()), "{now}");
+        assert!(!now.contains("+00:00"), "{now}");
+    }
 }
