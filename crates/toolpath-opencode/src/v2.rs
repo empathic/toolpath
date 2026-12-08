@@ -44,9 +44,11 @@
 //! of its own, a closing notice that tools were renamed), named by
 //! [`synthetic_id`]. So a session both schemas hold is read from the older
 //! tables, as before the upgrade, and from these only for what opencode
-//! wrote after copying it ([`copied`] tells the copy's rows apart). A
-//! revert after the upgrade that reaches back into the copied history is
-//! not seen: the older tables are not changed by it.
+//! wrote after copying it ([`copy_of`] tells the copy's rows apart), which
+//! continue from the copy's last row the older tables hold. Any write to a
+//! copied row after the upgrade is not seen: the older tables are not
+//! changed by it. A revert removing copied rows leaves their turns as dead
+//! ends.
 //!
 //! # Background work
 //!
@@ -504,29 +506,42 @@ pub(crate) fn synthetic_id(source: &str, salt: u32) -> String {
     prefix + &digits.iter().rev().collect::<String>()
 }
 
-/// The rows of a session (`ids`, in `seq` order) that are opencode's copy
-/// of the older tables' messages (`legacy`): every row up to the last
-/// whose id the older tables hold, and the rows the migration added right
-/// after it, each named for the row before it. Empty when the older tables
-/// hold none of its messages.
-pub(crate) fn copied<'a>(
+/// opencode's copy of the older tables' messages among a session's rows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Copy {
+    /// The copy's rows.
+    pub rows: std::collections::HashSet<String>,
+    /// The last of them whose id the older tables hold: where the rows
+    /// written after the copy continue from.
+    pub boundary: Option<String>,
+}
+
+/// opencode's copy of the older tables' messages (`legacy`) among a
+/// session's rows (`ids`, in `seq` order): every row up to the last that
+/// is either one the older tables hold or one the migration added, named
+/// [`synthetic_id`] of the row before it. All rows are scanned, so a copy
+/// whose last older row has since gone from the older tables still ends
+/// at the migration's rows after it. Empty when no row is either.
+pub(crate) fn copy_of<'a>(
     ids: impl IntoIterator<Item = &'a str>,
     legacy: &std::collections::HashSet<String>,
-) -> std::collections::HashSet<String> {
+) -> Copy {
     let ids: Vec<&str> = ids.into_iter().collect();
-    let Some(last) = ids.iter().rposition(|id| legacy.contains(*id)) else {
-        return Default::default();
+    let copied_at = |i: usize| {
+        legacy.contains(ids[i])
+            || (i > 0 && (0..4).any(|salt| synthetic_id(ids[i - 1], salt) == ids[i]))
     };
-    let mut out: std::collections::HashSet<String> =
-        ids[..=last].iter().map(|id| id.to_string()).collect();
-    for pair in ids[last..].windows(2) {
-        if (0..4).any(|salt| synthetic_id(pair[0], salt) == pair[1]) {
-            out.insert(pair[1].to_string());
-        } else {
-            break;
-        }
+    let Some(last) = (0..ids.len()).rev().find(|&i| copied_at(i)) else {
+        return Copy::default();
+    };
+    Copy {
+        rows: ids[..=last].iter().map(|id| id.to_string()).collect(),
+        boundary: ids[..=last]
+            .iter()
+            .rev()
+            .find(|id| legacy.contains(**id))
+            .map(|id| id.to_string()),
     }
-    out
 }
 
 /// One `tool` content item as a call.
@@ -1005,21 +1020,37 @@ mod tests {
         let legacy: HashSet<String> = ["m1", "m2", "m3"].map(String::from).into();
         let split = synthetic_id("m3", 0);
         let notice = synthetic_id(&split, 0);
-        // m2 is gone from the older tables' copy order: a migration that
-        // dropped a message (a subtask's) keeps the rows around it.
+        // m2 is not among the rows: a migration that dropped a message (a
+        // subtask's) keeps the rows around it.
         let ids = ["m1", "x_between", "m3", &split, &notice, "m4", "m5"];
-        let copy = copied(ids, &legacy);
-        let mut got: Vec<&str> = copy.iter().map(String::as_str).collect();
+        let copy = copy_of(ids, &legacy);
+        let mut got: Vec<&str> = copy.rows.iter().map(String::as_str).collect();
         got.sort();
         let mut want = vec!["m1", "x_between", "m3", split.as_str(), notice.as_str()];
         want.sort();
         assert_eq!(got, want);
-        // A row named for an earlier row is not the migration's past the
-        // first that is not.
-        let late = synthetic_id("m4", 0);
-        assert!(!copied(["m1", "m4", late.as_str()], &legacy).contains(&late));
+        assert_eq!(copy.boundary.as_deref(), Some("m3"));
+        // Rows written after the copy are not in it.
+        let copy = copy_of(["m1", "m9"], &legacy);
+        assert_eq!(copy.rows, HashSet::from(["m1".to_string()]));
         // Nothing of the older tables: nothing copied.
-        assert!(copied(["a", "b"], &legacy).is_empty());
-        assert!(copied(["m1"], &HashSet::new()).is_empty());
+        assert_eq!(copy_of(["a", "b"], &legacy), Copy::default());
+        assert_eq!(copy_of(["m1"], &HashSet::new()), Copy::default());
+    }
+
+    /// The older tables lost their last copied message after the
+    /// migration: the notice the migration added after it still ends the
+    /// copy, and the boundary is the last row they still hold.
+    #[test]
+    fn the_copy_ends_at_the_migrations_rows_when_older_rows_are_gone() {
+        let legacy: HashSet<String> = ["m1"].map(String::from).into();
+        let notice = synthetic_id("m2", 0);
+        let copy = copy_of(["m1", "m2", notice.as_str(), "m3"], &legacy);
+        let mut got: Vec<&str> = copy.rows.iter().map(String::as_str).collect();
+        got.sort();
+        let mut want = vec!["m1", "m2", notice.as_str()];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(copy.boundary.as_deref(), Some("m1"));
     }
 }

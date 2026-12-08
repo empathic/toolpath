@@ -211,18 +211,30 @@ impl ConvoIO {
         let mut view = legacy_view(&old);
         let ids: std::collections::HashSet<String> =
             old.messages.iter().map(|m| m.id.clone()).collect();
-        let copied = crate::v2::copied(rows.iter().map(|r| r.id.as_str()), &ids);
+        let copy = crate::v2::copy_of(rows.iter().map(|r| r.id.as_str()), &ids);
         let since: Vec<crate::v2::Row> = rows
             .into_iter()
-            .filter(|r| !copied.contains(&r.id))
+            .filter(|r| !copy.rows.contains(&r.id))
             .collect();
         if since.is_empty() {
             return Ok(view);
         }
+        // What came after continues from the copy's last row the older
+        // tables hold: older turns after it (reverted, or rewritten since
+        // the upgrade) are left as dead ends.
+        let upto = copy
+            .boundary
+            .as_deref()
+            .and_then(|b| old.messages.iter().position(|m| m.id == b))
+            .map_or(0, |i| i + 1);
+        let before = &old.messages[..upto];
         let start = crate::v2::Start {
-            parent: view.turns().last().map(|t| t.id.clone()),
-            prev_snapshot: old
-                .messages
+            parent: before
+                .iter()
+                .rev()
+                .find(|m| !matches!(m.data, MessageData::Other))
+                .map(|m| m.id.clone()),
+            prev_snapshot: before
                 .iter()
                 .rev()
                 .filter(|m| matches!(m.data, MessageData::Assistant(_)))

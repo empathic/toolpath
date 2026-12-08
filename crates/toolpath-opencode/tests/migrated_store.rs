@@ -510,3 +510,77 @@ fn a_watcher_agrees_through_the_upgrade() {
     assert_eq!(json(&from_late), json(&store.whole()));
     assert_eq!(late.seen_count(), 9);
 }
+
+/// Right after the upgrade the person reverts the last exchange (opencode
+/// deletes those rows of the copy, and the notice after them) and goes
+/// on. What follows continues from the copy's last surviving row, with
+/// its snapshot diff from the older tables' last snapshot up to there;
+/// the reverted turns stay, as dead ends. A watcher agrees throughout.
+#[test]
+fn a_revert_right_after_the_upgrade_continues_from_where_it_reverted_to() {
+    let at = STORE.find(COPY).unwrap();
+    let store = Store::new(|s| s[..at].to_string());
+    let mut w = ConversationWatcher::new(store.manager(), "ses_mig".into());
+    let mut turns: Vec<Turn> = Vec::new();
+    let take = |turns: &mut Vec<Turn>, events: Vec<WatcherEvent>| {
+        for e in events {
+            match e {
+                WatcherEvent::Turn(t) | WatcherEvent::TurnUpdated(t) => {
+                    match turns.iter_mut().find(|h| h.id == t.id) {
+                        Some(h) => *h = *t,
+                        None => turns.push(*t),
+                    }
+                }
+                WatcherEvent::TurnRemoved(id) => turns.retain(|t| t.id != id),
+                WatcherEvent::Progress { .. } => {}
+            }
+        }
+    };
+    take(&mut turns, w.poll().unwrap());
+    store.load(&STORE[at..]);
+    let writes = [
+        "DELETE FROM session_message WHERE session_id = 'ses_mig' AND seq >= 5",
+        r#"INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+           VALUES ('msg_08', 'ses_mig', 'user', 5, 5000, 5000, '{"text":"Just the note, then.","time":{"created":5000}}')"#,
+        r#"INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+           VALUES ('msg_09', 'ses_mig', 'assistant', 6, 5010, 5030, '{"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6"},"content":[{"type":"text","text":"Noted."}],"snapshot":{"start":"{S1}","end":"{S2}"},"finish":"stop","time":{"created":5010,"completed":5030}}')"#,
+    ];
+    for (i, sql) in writes.iter().enumerate() {
+        store.load(sql);
+        take(&mut turns, w.poll().unwrap());
+        assert_eq!(json(&turns), json(&store.whole()), "after write {i}");
+    }
+
+    let path = derive_session(&store.manager(), "ses_mig", &DeriveConfig::default()).unwrap();
+    let doc = serde_json::to_value(&path).unwrap();
+    let step = |id: &str| {
+        doc["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["step"]["id"] == id)
+            .unwrap_or_else(|| panic!("no step {id}"))
+            .clone()
+    };
+    assert_eq!(
+        step("msg_08")["step"]["parents"],
+        serde_json::json!(["msg_05"])
+    );
+    assert_eq!(
+        step("msg_09")["step"]["parents"],
+        serde_json::json!(["msg_08"])
+    );
+    assert!(
+        step("msg_09")["change"]["notes.md"]["raw"]
+            .as_str()
+            .is_some_and(|r| r.contains("+note")),
+        "diffed from {{S1}}, where msg_04 ended, not {{S2}}, where reverted msg_07 did"
+    );
+    assert_eq!(doc["path"]["head"], "msg_09");
+    // The reverted turns are kept, off the head's ancestry.
+    let ancestry = toolpath::v1::query::ancestors(&path.steps, &path.path.head);
+    let on = |id: &str| ancestry.iter().any(|a| a.as_str() == id);
+    step("msg_07");
+    assert!(!on("msg_06") && !on("msg_07"));
+    assert!(on("msg_05"));
+}

@@ -132,11 +132,14 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   and keeps the older tables) is read from the older tables, then from
   the current schema for the rows after the copy (told apart by id: the
   older tables' ids, and the ids opencode's migration gives the rows it
-  adds), which chain to the older tables' last turn and snapshot: such a
-  session derives the document it derived before the upgrade (JSON-equal,
-  tested against the document toolpath 05aae5c7 derived), followed by
-  what came after. A revert after the upgrade that reaches into the copied
-  rows is not seen. **Behaviour** (both schemas) — a turn's file changes
+  adds, scanning every row), which continue from the copy's last row the
+  older tables hold (its turn, and the last older snapshot up to it): such
+  a session derives the document it derived before the upgrade (tested
+  against the document toolpath 05aae5c7 derived, and equal to it but for
+  the attribution fix below), followed by what came after. Any write to a
+  copied row after the upgrade is not seen; after a revert into copied
+  rows, the reverted turns stay as dead ends and what follows chains to
+  the last surviving copied row. **Behaviour** (both schemas) — a turn's file changes
   are attributed by tool category and path: only a file-writing call
   (`ToolCategory::FileWrite`) is matched to the file its input names, its
   path taken relative to the turn's working directory before it is

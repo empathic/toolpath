@@ -889,14 +889,20 @@ first 16 characters of that id, then 14 base-62 digits of
 So `toolpath-opencode` reads a session both schemas hold from the older
 tables, exactly as it read them before the current schema existed, and
 reads from the current schema only the rows after the copy: the copy is
-every row up to the last one whose id the older tables hold, plus the
-rows right after it each named `syntheticID` of the row before. Those
-later rows chain to the older tables' last turn, and their snapshot diffs
-start from the snapshot the older tables' last assistant turn ended on.
-A derived document of a migrated session is the one derived before the
-upgrade, followed by what was written after it. A revert after the
-upgrade that reaches back into the copied rows is not seen (the older
-tables keep them). Without the older tables, the copy alone gives the
+every row up to the last one that is either a row whose id the older
+tables hold or a row named `syntheticID` of the row before it (all rows
+are scanned, so the copy still ends at the migration's own rows if the
+older tables have since lost their last copied message). The rows after
+it continue from the copy's last row the older tables hold: they chain
+to that message's turn (or the last turn before it), and their snapshot
+diffs start from the snapshot the last older assistant turn up to there
+ended on. A derived document of a migrated session is the one derived
+before the upgrade, followed by what was written after it. Any write the
+current schema makes to a copied row after the upgrade is not seen (the
+older tables keep the row as it was); a revert that removes copied rows
+leaves their turns in place, and the rows written after it continue from
+the last copied row that survives, so the reverted turns end up as dead
+ends. Without the older tables, the copy alone gives the
 same file changes as long as each assistant message is one step, as
 opencode wrote them (its `start` and `end` are then the snapshots the
 older tables' diff was taken between); its conversation steps differ

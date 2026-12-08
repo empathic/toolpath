@@ -338,17 +338,18 @@ impl Live {
         self.messages.keys().map(|(_, id)| id.clone()).collect()
     }
 
-    /// What rows written after these start from, as a whole read takes
+    /// What rows written after the copy start from, as a whole read takes
     /// it: the last turn, and the last snapshot an assistant turn ended
-    /// on.
-    fn start(&self) -> v2::Start {
+    /// on, up to the message `boundary` (none: nothing).
+    fn start(&self, boundary: Option<&str>) -> v2::Start {
+        let Some(upto) = boundary.and_then(|b| self.messages.keys().position(|(_, id)| id == b))
+        else {
+            return v2::Start::default();
+        };
+        let before: Vec<&Known> = self.messages.values().take(upto + 1).collect();
         v2::Start {
-            parent: self.messages.values().rev().find_map(|k| k.turn_id.clone()),
-            prev_snapshot: self
-                .messages
-                .values()
-                .rev()
-                .find_map(|k| k.last_snapshot.clone()),
+            parent: before.iter().rev().find_map(|k| k.turn_id.clone()),
+            prev_snapshot: before.iter().rev().find_map(|k| k.last_snapshot.clone()),
         }
     }
 
@@ -567,9 +568,9 @@ impl LiveV2 {
         let (start, legacy_ids) = match self.legacy.as_mut() {
             Some(old) => {
                 old.read(db, session_id, events.as_deref_mut())?;
-                (old.start(), old.ids())
+                (Some(&**old), old.ids())
             }
-            None => (v2::Start::default(), HashSet::new()),
+            None => (None, HashSet::new()),
         };
         let repo = self
             .repo_path
@@ -580,8 +581,12 @@ impl LiveV2 {
         // changed, or gone.
         let mut shape = v2::shape(conn, session_id)?;
         // The rows opencode copied from the older tables are theirs.
-        let copied = v2::copied(shape.iter().map(|(id, _, _)| id.as_str()), &legacy_ids);
-        shape.retain(|(id, _, _)| !copied.contains(id));
+        let copy = v2::copy_of(shape.iter().map(|(id, _, _)| id.as_str()), &legacy_ids);
+        shape.retain(|(id, _, _)| !copy.rows.contains(id));
+        // They continue from the copy's last row the older tables hold.
+        let start = start.map_or_else(v2::Start::default, |old| {
+            old.start(copy.boundary.as_deref())
+        });
         let present: HashSet<&str> = shape.iter().map(|(id, _, _)| id.as_str()).collect();
         let mut gone: Vec<String> = self
             .messages
