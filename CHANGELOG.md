@@ -155,7 +155,9 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   with, named by its `metadata` (opencode writes commands and
   descriptions into the tag unescaped, so a value can hold a quote); opencode writes none when the
   session is torn down, and may not with a revert staged; `reports_background_work()` is
-  `true`. `load_conversation` opens the snapshot repo through the
+  `true`. A background `task` of the older schema has `end_recording:
+  Unknown`: opencode writes its end only when it completes or fails, never
+  when it is cancelled; the current schema's work is `Recorded`. `load_conversation` opens the snapshot repo through the
   provider's resolver.
 - **`toolpath-pi`**: `ConversationWatcher` reads only the complete lines
   past its offset (re-reading a file Pi rewrote, and sending `TurnRemoved`

@@ -257,9 +257,10 @@ pub fn background_launch(tp: &crate::types::ToolPart) -> Option<BackgroundWork> 
         label,
         started_at: Utc.timestamp_millis_opt(c.time.end).single(),
         finished: None,
-        // opencode prompts the parent with every end it settles; a
-        // cancelled task gets none (see the format doc).
-        end_recording: toolpath_convo::EndRecording::Recorded,
+        // opencode prompts the parent only when the task completes or
+        // fails (`notifyBackgroundResult` in `tool/task.ts`); a cancelled
+        // one ends with nothing written, so no end says nothing.
+        end_recording: toolpath_convo::EndRecording::Unknown,
     })
 }
 
@@ -1494,6 +1495,9 @@ mod tests {
         assert_eq!(work.label.as_deref(), Some("scan"));
         assert_eq!(work.started_at.map(|t| t.timestamp_millis()), Some(1500));
         assert!(work.finished.is_none());
+        // A cancelled task's end is never written: no end is not "running".
+        assert_eq!(work.end_recording, toolpath_convo::EndRecording::Unknown);
+        assert_eq!(work.state(), toolpath_convo::BackgroundState::Unknown);
 
         // The id falls back to the receipt's own block.
         let bare = tool_part(
@@ -1599,7 +1603,7 @@ mod tests {
         let view = ConversationProvider::load_conversation(&mgr, "", "s1").unwrap();
         let runs: Vec<(&str, bool)> = view
             .background_work()
-            .map(|(c, w)| (c.id.as_str(), w.is_running()))
+            .map(|(c, w)| (c.id.as_str(), w.may_be_running()))
             .collect();
         assert_eq!(runs, [("c1", false), ("c2", false), ("c3", true)]);
     }

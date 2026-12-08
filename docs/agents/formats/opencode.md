@@ -794,17 +794,22 @@ the **parent** session with a new user message whose one text part is
 </task>
 ```
 
-A background task that is cancelled gets no such message. No other
-tool (shell included) outlives its call.
+A background task that is cancelled gets no such message
+(`notifyBackgroundResult` injects one only for a job whose status is
+`completed` or `error`). No other tool (shell included) outlives its
+call.
 
 `toolpath-opencode` reads a receipt as `ToolInvocation.background`
 (`kind: Delegation`, `id` = the child session id, `label` = the
 description, `started_at` = the call's `time.end`) and a synthetic
 `<task …state="completed|error">` part as the end (`Completed` /
 `Failed`, `at` = the message's `time_created`, `summary` = the
-`<summary>`) of every run of that task still running before it. A
-cancelled task reads as running. `reports_background_work()` is
-`true`.
+`<summary>`) of every run of that task still running before it. Since
+a cancelled task's end is never written, a run with no end has
+`end_recording: Unknown` (`state()` is `Unknown`, not `Running`): it may
+be running or cancelled. `reports_background_work()` is `true`. In the
+current schema every end opencode settles, cancellation included, is
+written, so work there is `Recorded`.
 
 ## The current schema (`session_v2`)
 
