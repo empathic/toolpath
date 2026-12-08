@@ -4,8 +4,9 @@
 //! where the last poll stopped: each poll costs one `stat`, and a read of
 //! only the bytes appended since. A line is read once it is whole; a partial
 //! last line (the CLI mid-write) waits for the next poll. A file that is
-//! shorter than what was read, or a different file at the same path (by
-//! device and inode on Unix, by creation time elsewhere), is read again
+//! shorter than what was read, a different file at the same path (by
+//! device and inode on Unix, by creation time elsewhere), or one whose
+//! first bytes (up to 256, the start of `session.start`) changed, is read again
 //! from its start, and every turn is sent again as a
 //! [`WatcherEvent::Turn`] under the same id; a turn read before that the
 //! new file no longer has is sent as [`WatcherEvent::TurnRemoved`].
@@ -32,7 +33,9 @@
 //! `session.*` events) are sent as [`WatcherEvent::Progress`], with the
 //! event's type as `kind` and `{id, timestamp, "copilot": <data>}` as data.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
@@ -69,9 +72,15 @@ pub struct ConversationWatcher {
     /// The file read from, to tell a replaced one.
     identity: Option<FileIdentity>,
     fold: Fold,
-    /// The last rendering sent (or skipped) of each held turn, by position,
-    /// as JSON: `Turn` has no `PartialEq`.
-    sent: HashMap<usize, serde_json::Value>,
+    /// A hash of the last rendering sent (or skipped) of each turn, by
+    /// position, as JSON (`Turn` has no `PartialEq`). Kept after a turn is
+    /// let go of, so a turn that comes back unchanged (the fold read again
+    /// after a late `session.start`) is not sent again.
+    sent: HashMap<usize, u64>,
+    /// The length and hash of the file's first bytes read (up to
+    /// [`HEAD`]): a file whose start changed was replaced, whatever its
+    /// identity and size say.
+    head: Option<(u64, u64)>,
     /// The ids of the turns read since the file was last read from its
     /// start.
     ids: HashSet<String>,
@@ -93,6 +102,7 @@ impl ConversationWatcher {
             identity: None,
             fold: Fold::live(),
             sent: HashMap::new(),
+            head: None,
             ids: HashSet::new(),
             before_rewrite: None,
         }
@@ -114,6 +124,7 @@ impl ConversationWatcher {
         self.identity = None;
         self.fold = Fold::live();
         self.sent.clear();
+        self.head = None;
         self.ids.clear();
         self.before_rewrite = None;
     }
@@ -147,7 +158,14 @@ impl ConversationWatcher {
         };
         let meta = file.metadata()?;
         let identity = FileIdentity::of(&meta);
-        if meta.len() < self.offset || (self.identity.is_some() && self.identity != identity) {
+        let new_head = match self.head {
+            Some((n, h)) if meta.len() >= n => head_hash(&mut file, n)? != h,
+            _ => false,
+        };
+        if meta.len() < self.offset
+            || (self.identity.is_some() && self.identity != identity)
+            || new_head
+        {
             let before = std::mem::take(&mut self.ids);
             self.reset();
             self.before_rewrite = Some(before);
@@ -161,6 +179,10 @@ impl ConversationWatcher {
             return Ok(());
         };
         self.offset += end as u64 + 1;
+        let n = self.offset.min(HEAD);
+        if self.head.is_none_or(|(m, _)| m < n) {
+            self.head = Some((n, head_hash(&mut file, n)?));
+        }
         for raw in bytes[..end].split(|&b| b == b'\n') {
             let Some(line) = parse_line(raw) else {
                 continue;
@@ -187,9 +209,7 @@ impl ConversationWatcher {
             }
         }
         self.emit(events.as_deref_mut());
-        for k in self.fold.release_settled() {
-            self.sent.remove(&k);
-        }
+        self.fold.release_settled();
         // A replaced file read again: the turns it no longer has are gone.
         if let Some(before) = self.before_rewrite.take()
             && let Some(events) = events
@@ -205,11 +225,20 @@ impl ConversationWatcher {
     /// sent; without `events`, only note what each looks like.
     fn emit(&mut self, mut events: Option<&mut Vec<WatcherEvent>>) {
         for (k, turn) in self.fold.visible() {
-            self.ids.insert(turn.id.clone());
-            let shape = serde_json::to_value(&turn).unwrap_or_default();
+            // A turn sent since the file was last read from its start is
+            // held by the consumer: a change to it is an update.
+            let known = !self.ids.insert(turn.id.clone());
+            let shape = {
+                let mut h = DefaultHasher::new();
+                serde_json::to_string(&turn)
+                    .unwrap_or_default()
+                    .hash(&mut h);
+                h.finish()
+            };
             let event = match self.sent.get(&k) {
-                Some(sent) if *sent == shape => continue,
+                Some(&sent) if sent == shape => continue,
                 Some(_) => WatcherEvent::TurnUpdated(Box::new(turn)),
+                None if known => WatcherEvent::TurnUpdated(Box::new(turn)),
                 None => WatcherEvent::Turn(Box::new(turn)),
             };
             if let Some(events) = events.as_deref_mut() {
@@ -230,6 +259,21 @@ impl ConversationWatcher {
         }
         self.path.clone()
     }
+}
+
+/// How many of the file's first bytes are compared to tell a replaced
+/// file: the start of its first line (`session.start`, with the session's
+/// id and start time).
+const HEAD: u64 = 256;
+
+/// A hash of the first `n` bytes of `file`.
+fn head_hash(file: &mut std::fs::File, n: u64) -> std::io::Result<u64> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = Vec::with_capacity(n as usize);
+    file.take(n).read_to_end(&mut buf)?;
+    let mut h = DefaultHasher::new();
+    buf.hash(&mut h);
+    Ok(h.finish())
 }
 
 /// One line of `events.jsonl`, or `None` for a blank or malformed one,
@@ -261,9 +305,12 @@ fn progress(event: ConversationEvent) -> WatcherEvent {
 
 /// What tells one file at a path from another put there in its place: on
 /// Unix its device and inode; elsewhere its creation time, which a file
-/// written in another's place gets anew (Windows and macOS record it; a
-/// platform that does not gives no identity, and only a file shorter than
-/// what was read shows it was replaced).
+/// written in another's place gets anew. Neither is enough alone: Windows
+/// file-system tunneling gives a file renamed over another the old one's
+/// creation time, a platform may record none, and a file truncated and
+/// written again keeps its inode. The hash of the file's first bytes
+/// ([`HEAD`]) covers those: a replacement that starts with the very same
+/// bytes and is no shorter is the one case left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     #[cfg(unix)]
@@ -424,7 +471,7 @@ mod tests {
         let mut w = ConversationWatcher::new(mgr, "sess-1".into());
         w.poll().unwrap();
         // The user turn is let go of; the assistant turn, the last one, is held.
-        assert_eq!(w.sent.keys().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(w.fold.kept_positions(), [1]);
         // A shutdown puts the unreported input count on it.
         append(
             &path,
@@ -475,6 +522,23 @@ mod tests {
     }
 
     #[test]
+    fn a_file_written_again_in_place_and_longer_is_read_again() {
+        let (_t, mgr, path) = setup();
+        append(&path, &format!("{START}\n{USER}\n"));
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        w.poll().unwrap();
+        // Truncated and written again (same inode), longer, with another
+        // start: only its first bytes tell.
+        let start = START.replace("15:28:00", "16:00:00");
+        fs::write(&path, format!("{start}\n{USER}\n{TURN}\n{CALL}\n")).unwrap();
+        let events = w.poll().unwrap();
+        assert_eq!(
+            turns(&events),
+            [("turn", "t0".into()), ("turn", "t1".into())]
+        );
+    }
+
+    #[test]
     fn a_completion_repeated_after_its_turn_is_let_go_of_is_not_kept() {
         let (_t, mgr, path) = setup();
         let started = r#"{"type":"subagent.started","timestamp":"2026-07-02T15:28:03.000Z","data":{"toolCallId":"s1","agentName":"helper"}}"#;
@@ -488,7 +552,10 @@ mod tests {
         );
         let mut w = ConversationWatcher::new(mgr, "sess-1".into());
         w.poll().unwrap();
-        assert!(!w.sent.contains_key(&1), "the delegating turn is let go of");
+        assert!(
+            !w.fold.kept_positions().contains(&1),
+            "the delegating turn is let go of"
+        );
         assert_eq!(w.fold.closed_count(), 0);
         append(&path, &format!("{completed}\n{completed}\n"));
         assert!(w.poll().unwrap().is_empty());

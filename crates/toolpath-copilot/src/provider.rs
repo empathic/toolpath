@@ -482,6 +482,12 @@ impl Fold {
         }
     }
 
+    /// The positions of the flushed turns still kept.
+    #[cfg(test)]
+    pub(crate) fn kept_positions(&self) -> Vec<usize> {
+        self.turns.keys().copied().collect()
+    }
+
     /// How many delegations are marked closed.
     #[cfg(test)]
     pub(crate) fn closed_count(&self) -> usize {

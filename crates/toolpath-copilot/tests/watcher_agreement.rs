@@ -206,3 +206,56 @@ fn a_late_session_start_agrees_with_a_whole_read_after_every_poll() {
     .join("\n");
     replay_text("late start", &text);
 }
+
+/// After a late `session.start`, the watcher folds what it read again; a
+/// turn it already sent comes again only as a `TurnUpdated`, and only when
+/// it changed: each id is sent as a new `Turn` once.
+#[test]
+fn a_late_session_start_sends_each_turn_as_new_once() {
+    let lines = [
+        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:01.000Z","data":{"content":"go"}}"#,
+        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:02.000Z","data":{}}"#,
+        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:03.000Z","data":{"content":"one"}}"#,
+        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:04.000Z","data":{}}"#,
+        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:05.000Z","data":{"content":"more"}}"#,
+        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:06.000Z","data":{}}"#,
+        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:07.000Z","data":{"content":"two"}}"#,
+        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:08.000Z","data":{}}"#,
+        r#"{"type":"session.start","timestamp":"2026-07-02T10:00:10.000Z","data":{"model":"m","context":{"cwd":"/p"}}}"#,
+        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:15.000Z","data":{"content":"last"}}"#,
+    ];
+    let temp = TempDir::new().unwrap();
+    let copilot = temp.path().join(".copilot");
+    let dir = copilot.join("session-state").join("late");
+    fs::create_dir_all(&dir).unwrap();
+    let mut file = fs::File::create(dir.join("events.jsonl")).unwrap();
+    let mut w = ConversationWatcher::new(
+        CopilotConvo::with_resolver(PathResolver::new().with_copilot_dir(&copilot)),
+        "late".into(),
+    );
+    let mut new: std::collections::HashMap<String, usize> = Default::default();
+    let mut updated: std::collections::HashMap<String, usize> = Default::default();
+    for line in lines {
+        writeln!(file, "{line}").unwrap();
+        file.flush().unwrap();
+        for e in w.poll().unwrap() {
+            match e {
+                WatcherEvent::Turn(t) => *new.entry(t.id).or_default() += 1,
+                WatcherEvent::TurnUpdated(t) => *updated.entry(t.id).or_default() += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(new.values().all(|&n| n == 1), "{new:?}");
+    assert_eq!(new.len(), whole_read(&dir).len());
+    // The assistant turns took the model: updates; the user turns did
+    // not change: nothing.
+    assert!(
+        updated.contains_key("t1") && updated.contains_key("t3"),
+        "{updated:?}"
+    );
+    assert!(
+        !updated.contains_key("t0") && !updated.contains_key("t2"),
+        "{updated:?}"
+    );
+}

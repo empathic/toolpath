@@ -98,9 +98,14 @@ identifier across these.
 follows a session by reading it from where its last poll stopped: a `stat`
 and the bytes appended since, nothing more. It reads whole lines only (a
 partial last line waits for the next poll), and reads the file again from
-its start when it is shorter than what was read or a different file (by
-device and inode on Unix, by creation time elsewhere; a platform that
-records no creation time leaves only the shorter-file test), sending
+its start when it is shorter than what was read, a different file (by
+device and inode on Unix, by creation time elsewhere), or a file whose
+first 256 bytes (the start of `session.start`, with the session's id and
+start time) changed. The last covers what identity misses: Windows
+file-system tunneling gives a file renamed over another the old one's
+creation time, and a file truncated and written again keeps its inode.
+A replacement no shorter than what was read that starts with the very
+same bytes is not seen. It sends
 `TurnRemoved` for each turn read before that the new file no longer has. The lines go through the same fold as a whole read, so a consumer
 that replaces each turn by id converges on the whole read's turns. The
 watcher holds only the turns a later line can still change (the open
@@ -112,7 +117,8 @@ as `TurnUpdated`, and lets go of a turn once nothing on it can change. A
 A whole read gives every turn that names no model the model of the
 session's first `session.start`, up front; Copilot writes that line
 first, and when lines before it made turns, the watcher folds what it
-has read again with the model known, sending again the turns that change
-and those it had let go of.
+has read again with the model known, sending as `TurnUpdated` only the
+turns that change (it keeps a hash of each turn sent, let go of or not,
+so a turn is sent as a new `Turn` once).
 Non-turn events arrive as `Progress` with the event's `type` as the kind.
 
