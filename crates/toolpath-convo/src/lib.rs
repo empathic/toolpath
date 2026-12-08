@@ -389,13 +389,101 @@ pub struct BackgroundWork {
     /// How the work ended, once the transcript records it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<BackgroundFinish>,
+    /// Whether this transcript will record the work's end at all. Only
+    /// when it does ([`EndRecording::Recorded`], the default) does a
+    /// missing [`finished`](Self::finished) mean the work is running.
+    #[serde(default, skip_serializing_if = "EndRecording::is_recorded")]
+    pub end_recording: EndRecording,
+}
+
+/// Whether a transcript records the end of a piece of [`BackgroundWork`].
+///
+/// Some harnesses write a launch but write its end only under a setting,
+/// or only when the model asks after the work: a command left running
+/// whose end is written only if the model polls it again, a shell
+/// command whose completion note is off by default. For such work, no
+/// end recorded says nothing about whether it still runs.
+///
+/// A consumer reads [`BackgroundWork::state`]: work with no end is
+/// running only when its end is [`Recorded`](Self::Recorded); work whose
+/// end is [`NotRecorded`](Self::NotRecorded) or
+/// [`Unknown`](Self::Unknown) and has none is launched, outcome unknown
+/// ([`BackgroundState::Unknown`]): show it as such, scoped by
+/// [`BackgroundWork::started_at`], or not at all. Never read
+/// `is_running() == false` as "ended".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndRecording {
+    /// The transcript records the end when the work ends (barring a
+    /// harness process that died first; see [`BackgroundWork`]).
+    #[default]
+    Recorded,
+    /// The transcript does not record the end: whatever is read as the
+    /// end (if anything) came from a source that need not appear.
+    NotRecorded,
+    /// The provider cannot tell whether the end will be recorded: it is
+    /// written only under a setting the transcript does not show, or only
+    /// if the model asks after the work.
+    Unknown,
+}
+
+impl EndRecording {
+    /// Whether this is [`EndRecording::Recorded`].
+    pub fn is_recorded(&self) -> bool {
+        *self == EndRecording::Recorded
+    }
 }
 
 impl BackgroundWork {
-    /// Whether the transcript has recorded no end for this work yet. See
-    /// [`BackgroundWork`] for what that can and cannot mean.
+    /// Whether the work is running as far as the transcript tells: no end
+    /// recorded yet, and the transcript records ends
+    /// ([`EndRecording::Recorded`]). See [`BackgroundWork`] for what that
+    /// can and cannot mean.
     pub fn is_running(&self) -> bool {
+        self.finished.is_none() && self.end_recording.is_recorded()
+    }
+
+    /// Whether no end is recorded for the work: it is running
+    /// ([`Self::is_running`]), or its end is one the transcript does not
+    /// (or may not) record, so it may have ended unseen.
+    pub fn may_be_running(&self) -> bool {
         self.finished.is_none()
+    }
+
+    /// What the transcript tells of the work: running, ended (and how), or
+    /// unknown. `is_running() == false` does not mean ended; this does.
+    pub fn state(&self) -> BackgroundState<'_> {
+        match &self.finished {
+            Some(finish) => BackgroundState::Ended(finish),
+            None if self.end_recording.is_recorded() => BackgroundState::Running,
+            None => BackgroundState::Unknown,
+        }
+    }
+}
+
+/// What a transcript tells of a piece of [`BackgroundWork`]
+/// ([`BackgroundWork::state`]).
+///
+/// A consumer shows [`Running`](Self::Running) work as running (scoped by
+/// [`BackgroundWork::started_at`] when it knows when the harness process
+/// began), [`Ended`](Self::Ended) work as ended, and
+/// [`Unknown`](Self::Unknown) work as launched with its outcome unknown,
+/// also scoped by `started_at` (work launched long ago has most likely
+/// ended), or not at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundState<'a> {
+    /// No end recorded, and the transcript records ends.
+    Running,
+    /// The transcript recorded the end.
+    Ended(&'a BackgroundFinish),
+    /// No end recorded, and the transcript may never record one.
+    Unknown,
+}
+
+impl BackgroundWork {
+    /// Whether the transcript recorded the work's end.
+    pub fn has_ended(&self) -> bool {
+        self.finished.is_some()
     }
 
     /// Whether the work was launched before `t`. `false` when its start
@@ -693,10 +781,14 @@ impl ConversationView {
             .filter_map(|call| Some((call, call.background.as_ref()?)))
     }
 
-    /// The [`BackgroundWork`] the transcript records no end for, with the
-    /// call that started each, in transcript order. Read
-    /// [`BackgroundWork`] on what "running" can mean for work started by
-    /// a process that has since ended.
+    /// The [`BackgroundWork`] running as far as the transcript tells
+    /// ([`BackgroundWork::is_running`]: no end recorded, and ends are
+    /// recorded), with the call that started each, in transcript order.
+    /// Work whose end the transcript may never record is not listed; find
+    /// it with [`Self::background_work`] and
+    /// [`BackgroundWork::may_be_running`]. Read [`BackgroundWork`] on what
+    /// "running" can mean for work started by a process that has since
+    /// ended.
     pub fn running_background_work(
         &self,
     ) -> impl Iterator<Item = (&ToolInvocation, &BackgroundWork)> {
@@ -767,6 +859,9 @@ pub struct SessionLink {
 ///             WatcherEvent::TurnUpdated(turn) => {
 ///                 println!("updated turn {}: {}", turn.id, turn.text);
 ///             }
+///             WatcherEvent::TurnRemoved(id) => {
+///                 println!("removed turn {id}");
+///             }
 ///             WatcherEvent::Progress { kind, data } => {
 ///                 println!("progress ({}): {}", kind, data);
 ///             }
@@ -801,6 +896,14 @@ pub enum WatcherEvent {
     /// that has no copy of the turn takes the update as the turn.
     TurnUpdated(Box<Turn>),
 
+    /// A turn sent before is gone: the source no longer has it (a message
+    /// reverted or deleted, a session file rewritten without it). The
+    /// string is the turn's `id`. A consumer drops its copy; a whole read
+    /// of the source no longer gives the turn. A watcher sends this only
+    /// for a turn it sent (or skipped) before, and may send it for a turn
+    /// the consumer never held, which the consumer ignores.
+    TurnRemoved(String),
+
     /// A non-conversational progress/status event.
     Progress {
         kind: String,
@@ -814,7 +917,7 @@ impl WatcherEvent {
     pub fn as_turn(&self) -> Option<&Turn> {
         match self {
             WatcherEvent::Turn(t) | WatcherEvent::TurnUpdated(t) => Some(t),
-            WatcherEvent::Progress { .. } => None,
+            WatcherEvent::TurnRemoved(_) | WatcherEvent::Progress { .. } => None,
         }
     }
 
@@ -831,9 +934,22 @@ impl WatcherEvent {
         matches!(self, WatcherEvent::TurnUpdated(_))
     }
 
-    /// Returns the turn ID for turn-carrying variants.
+    /// Returns the turn ID for turn-carrying variants and for
+    /// [`TurnRemoved`](WatcherEvent::TurnRemoved).
     pub fn turn_id(&self) -> Option<&str> {
-        self.as_turn().map(|t| t.id.as_str())
+        match self {
+            WatcherEvent::TurnRemoved(id) => Some(id),
+            _ => self.as_turn().map(|t| t.id.as_str()),
+        }
+    }
+
+    /// The id of the turn a [`TurnRemoved`](WatcherEvent::TurnRemoved)
+    /// removes.
+    pub fn removed(&self) -> Option<&str> {
+        match self {
+            WatcherEvent::TurnRemoved(id) => Some(id),
+            _ => None,
+        }
     }
 }
 
@@ -860,7 +976,8 @@ pub trait ConversationProvider {
     ///
     /// When it does, a call with a result and no background work started
     /// none, and work with no end recorded is running as far as the
-    /// transcript tells. When it does not, `background` is `None` on
+    /// transcript tells, if its [`BackgroundWork::end_recording`] says the
+    /// transcript records ends. When it does not, `background` is `None` on
     /// every call and says nothing: a call whose result was only a
     /// receipt cannot be told from one that did all its work. `false`
     /// unless the provider says otherwise.
@@ -870,6 +987,28 @@ pub trait ConversationProvider {
 }
 
 /// Trait for polling conversation updates from any provider.
+///
+/// A consumer that keeps the turns it is sent holds after each poll the
+/// turns a whole read of the same source gives, in the same order, except
+/// where a provider's watcher documents a gap, when it applies the events
+/// in order like this:
+///
+/// - [`WatcherEvent::Turn`]: add the turn at the end, or, when it already
+///   holds a turn with that id, replace that turn in place. A watcher that
+///   reads its source again from the start (a file rewritten or replaced,
+///   a store migrated) sends every turn again as `Turn`.
+/// - [`WatcherEvent::TurnUpdated`]: replace the turn with that id in place;
+///   add it at the end when it holds none (one sent before the consumer
+///   started, or skipped by the watcher).
+/// - [`WatcherEvent::TurnRemoved`]: drop the turn with that id, if held.
+///
+/// Within one poll no id is both removed and sent (`Turn` or
+/// `TurnUpdated`), so the order of those events within a poll does not
+/// change what the consumer ends with. A removal can be transient: a
+/// source caught half rewritten (Pi rewrites a session file whole) may
+/// lose turns in one poll that the next sends again. A watcher holds only the turns a
+/// later write can still change, so its memory stays small; a turn it
+/// has let go of is not updated again.
 pub trait ConversationWatcher {
     /// Poll for new events since the last poll.
     fn poll(&mut self) -> Result<Vec<WatcherEvent>>;
@@ -1324,10 +1463,12 @@ mod tests {
                 status: BackgroundStatus::Other("vanished".into()),
                 summary: Some("Agent finished".into()),
             }),
+            end_recording: EndRecording::Unknown,
         };
         let call = background_call("c1", Some(work.clone()));
         let json = serde_json::to_value(&call).unwrap();
         assert_eq!(json["background"]["kind"], "delegation");
+        assert_eq!(json["background"]["end_recording"], "unknown");
         assert_eq!(
             json["background"]["finished"]["status"]["other"],
             "vanished"
@@ -1350,6 +1491,7 @@ mod tests {
             label: None,
             started_at: Some(at("2026-01-01T00:00:10Z")),
             finished: None,
+            end_recording: EndRecording::Recorded,
         };
         assert!(work.is_running());
         assert!(work.started_before(at("2026-01-01T00:00:11Z")));
@@ -1365,6 +1507,56 @@ mod tests {
     }
 
     #[test]
+    fn work_whose_end_is_not_recorded_is_never_running_only_maybe() {
+        let mut work = BackgroundWork {
+            id: "b1".into(),
+            kind: BackgroundKind::Task,
+            label: None,
+            started_at: None,
+            finished: None,
+            end_recording: EndRecording::NotRecorded,
+        };
+        assert!(!work.is_running() && work.may_be_running());
+        assert_eq!(work.state(), BackgroundState::Unknown);
+        work.end_recording = EndRecording::Unknown;
+        assert!(!work.is_running() && work.may_be_running() && !work.has_ended());
+        assert_eq!(work.state(), BackgroundState::Unknown);
+        work.end_recording = EndRecording::Recorded;
+        assert!(work.is_running() && work.may_be_running());
+        assert_eq!(work.state(), BackgroundState::Running);
+        let finish = BackgroundFinish {
+            at: None,
+            status: BackgroundStatus::Completed,
+            summary: None,
+        };
+        let mut ended = work.clone();
+        ended.finished = Some(finish.clone());
+        ended.end_recording = EndRecording::Unknown;
+        assert_eq!(ended.state(), BackgroundState::Ended(&finish));
+        assert!(ended.has_ended());
+        // Recorded is the default, and is left out of the JSON.
+        let json = serde_json::to_value(&work).unwrap();
+        assert!(json.get("end_recording").is_none());
+        let back: BackgroundWork = serde_json::from_value(json).unwrap();
+        assert_eq!(back.end_recording, EndRecording::Recorded);
+        let mut view = sample_view();
+        work.end_recording = EndRecording::NotRecorded;
+        if let Item::Turn(turn) = &mut view.items[1] {
+            turn.tool_uses.push(background_call("c1", Some(work)));
+        }
+        assert_eq!(view.background_work().count(), 1);
+        assert_eq!(view.running_background_work().count(), 0);
+    }
+
+    #[test]
+    fn a_removal_names_its_turn() {
+        let removed = WatcherEvent::TurnRemoved("t9".into());
+        assert_eq!(removed.removed(), Some("t9"));
+        assert_eq!(removed.turn_id(), Some("t9"));
+        assert!(removed.as_turn().is_none() && !removed.is_update());
+    }
+
+    #[test]
     fn a_view_lists_the_background_work_its_calls_started() {
         let running = BackgroundWork {
             id: "a1".into(),
@@ -1372,6 +1564,7 @@ mod tests {
             label: None,
             started_at: None,
             finished: None,
+            end_recording: EndRecording::Recorded,
         };
         let done = BackgroundWork {
             id: "b1".into(),
@@ -1410,6 +1603,7 @@ mod tests {
                     label: Some("look".into()),
                     started_at: Some(at("2026-01-01T00:00:01Z")),
                     finished: None,
+                    end_recording: EndRecording::Recorded,
                 }),
             ));
         }

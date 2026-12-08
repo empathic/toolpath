@@ -1,0 +1,450 @@
+//! Follow a Copilot CLI session as it is written.
+//!
+//! `events.jsonl` is append-only, so a [`ConversationWatcher`] reads it from
+//! where the last poll stopped: each poll costs one `stat`, and a read of
+//! only the bytes appended since. A line is read once it is whole; a partial
+//! last line (the CLI mid-write) waits for the next poll. A file that is
+//! shorter than what was read, or (on Unix) a different file at the same
+//! path, is read again from its start, and every turn is sent again as a
+//! [`WatcherEvent::Turn`] under the same id; a turn read before that the
+//! new file no longer has is sent as [`WatcherEvent::TurnRemoved`].
+//!
+//! The lines go through the same fold a whole read ([`crate::to_view`])
+//! runs, so a consumer that replaces its copy of each turn by id ends up
+//! with the turns a whole read of the same lines gives. The watcher holds
+//! only the turns a later line can still change: the open assistant turn, a
+//! turn with a call that has no result yet or a sub-agent that has not
+//! finished, and the last assistant turn (a `session.shutdown` puts the
+//! session's unreported token counts on it). When one of them changes it is
+//! sent again as a [`WatcherEvent::TurnUpdated`]; once nothing on a turn can
+//! change, the watcher lets go of it. A turn whose call never completes (a
+//! session killed mid-call) is held for as long as the watcher lives. Work
+//! per poll is the new lines plus a render of the held turns.
+//!
+//! Events that are not turns (`skill.invoked`, `hook.*`, `abort`, other
+//! `session.*` events) are sent as [`WatcherEvent::Progress`], with the
+//! event's type as `kind` and `{id, timestamp, "copilot": <data>}` as data.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+
+use crate::error::Result;
+use crate::provider::{CopilotConvo, Fold};
+use crate::types::EventLine;
+use toolpath_convo::{ConversationEvent, WatcherEvent};
+
+const EVENTS_FILE: &str = "events.jsonl";
+
+/// Watches one Copilot CLI session for new turns and changes to recent ones.
+///
+/// ```rust,no_run
+/// use toolpath_copilot::{CopilotConvo, ConversationWatcher};
+/// use toolpath_convo::WatcherEvent;
+///
+/// let mut watcher = ConversationWatcher::new(CopilotConvo::new(), "session-id".into());
+/// for event in watcher.poll().unwrap() {
+///     match event {
+///         WatcherEvent::Turn(t) | WatcherEvent::TurnUpdated(t) => println!("{}: {}", t.id, t.text),
+///         WatcherEvent::TurnRemoved(id) => println!("removed {id}"),
+///         WatcherEvent::Progress { kind, .. } => println!("{kind}"),
+///     }
+/// }
+/// ```
+#[derive(Debug)]
+pub struct ConversationWatcher {
+    manager: CopilotConvo,
+    session_id: String,
+    /// The session's `events.jsonl`, once found.
+    path: Option<PathBuf>,
+    /// Bytes of the file read so far, up to the end of the last whole line.
+    offset: u64,
+    /// The file read from, to tell a replaced one.
+    identity: Option<FileIdentity>,
+    fold: Fold,
+    /// The last rendering sent (or skipped) of each held turn, by position,
+    /// as JSON: `Turn` has no `PartialEq`.
+    sent: HashMap<usize, serde_json::Value>,
+    /// The ids of the turns read since the file was last read from its
+    /// start.
+    ids: HashSet<String>,
+    /// After a rewrite: the turns read before it, of which those the new
+    /// file no longer has are removed.
+    before_rewrite: Option<HashSet<String>>,
+}
+
+impl ConversationWatcher {
+    /// Watch the session `session_id` (a directory name under
+    /// `session-state/`, or a unique prefix of one). A session not written
+    /// yet is looked for again on each poll.
+    pub fn new(manager: CopilotConvo, session_id: String) -> Self {
+        Self {
+            manager,
+            session_id,
+            path: None,
+            offset: 0,
+            identity: None,
+            fold: Fold::live(),
+            sent: HashMap::new(),
+            ids: HashSet::new(),
+            before_rewrite: None,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// How many turns the lines read so far hold, sent or skipped.
+    pub fn seen_count(&self) -> usize {
+        self.fold.turn_count()
+    }
+
+    /// Forget everything read: the next poll reads the file from its start
+    /// and sends every turn again.
+    pub fn reset(&mut self) {
+        self.offset = 0;
+        self.identity = None;
+        self.fold = Fold::live();
+        self.sent.clear();
+        self.ids.clear();
+        self.before_rewrite = None;
+    }
+
+    /// Read what is written without sending it: the next poll sends only
+    /// what comes after. The turns that can still change are held, so a
+    /// later change to one still arrives as a [`WatcherEvent::TurnUpdated`].
+    /// Returns how many turns were skipped.
+    pub fn skip_existing(&mut self) -> Result<usize> {
+        self.read(None)?;
+        Ok(self.seen_count())
+    }
+
+    /// Read the lines written since the last poll and return what they say:
+    /// on the first poll, every turn written so far.
+    pub fn poll(&mut self) -> Result<Vec<WatcherEvent>> {
+        let mut events = Vec::new();
+        self.read(Some(&mut events))?;
+        Ok(events)
+    }
+
+    /// Read the new lines; with `events`, push what they say onto it.
+    fn read(&mut self, mut events: Option<&mut Vec<WatcherEvent>>) -> Result<()> {
+        let Some(path) = self.events_path() else {
+            return Ok(());
+        };
+        let mut file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let meta = file.metadata()?;
+        let identity = FileIdentity::of(&meta);
+        if meta.len() < self.offset || (self.identity.is_some() && self.identity != identity) {
+            let before = std::mem::take(&mut self.ids);
+            self.reset();
+            self.before_rewrite = Some(before);
+        }
+        self.identity = identity;
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        // Only whole lines: a partial last one waits for the next poll.
+        let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+            return Ok(());
+        };
+        self.offset += end as u64 + 1;
+        for raw in bytes[..end].split(|&b| b == b'\n') {
+            let Some(line) = parse_line(raw) else {
+                continue;
+            };
+            if let Some(event) = self.fold.line(&line)
+                && let Some(events) = events.as_deref_mut()
+            {
+                events.push(progress(event));
+            }
+        }
+        self.emit(events.as_deref_mut());
+        for k in self.fold.release_settled() {
+            self.sent.remove(&k);
+        }
+        // A replaced file read again: the turns it no longer has are gone.
+        if let Some(before) = self.before_rewrite.take()
+            && let Some(events) = events
+        {
+            let mut gone: Vec<String> = before.difference(&self.ids).cloned().collect();
+            gone.sort();
+            events.extend(gone.into_iter().map(WatcherEvent::TurnRemoved));
+        }
+        Ok(())
+    }
+
+    /// Send each held turn that is new or has changed since it was last
+    /// sent; without `events`, only note what each looks like.
+    fn emit(&mut self, mut events: Option<&mut Vec<WatcherEvent>>) {
+        for (k, turn) in self.fold.visible() {
+            self.ids.insert(turn.id.clone());
+            let shape = serde_json::to_value(&turn).unwrap_or_default();
+            let event = match self.sent.get(&k) {
+                Some(sent) if *sent == shape => continue,
+                Some(_) => WatcherEvent::TurnUpdated(Box::new(turn)),
+                None => WatcherEvent::Turn(Box::new(turn)),
+            };
+            if let Some(events) = events.as_deref_mut() {
+                events.push(event);
+            }
+            self.sent.insert(k, shape);
+        }
+    }
+
+    fn events_path(&mut self) -> Option<PathBuf> {
+        if self.path.is_none() {
+            self.path = self
+                .manager
+                .resolver()
+                .find_session_dir(&self.session_id)
+                .ok()
+                .map(|dir| dir.join(EVENTS_FILE));
+        }
+        self.path.clone()
+    }
+}
+
+/// One line of `events.jsonl`, or `None` for a blank or malformed one,
+/// which a whole read skips too.
+fn parse_line(raw: &[u8]) -> Option<EventLine> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    match serde_json::from_str(text) {
+        Ok(line) => Some(line),
+        Err(e) => {
+            eprintln!("Warning: skipping malformed events.jsonl line: {e}");
+            None
+        }
+    }
+}
+
+fn progress(event: ConversationEvent) -> WatcherEvent {
+    WatcherEvent::Progress {
+        kind: event.event_type,
+        data: serde_json::json!({
+            "id": event.id,
+            "timestamp": event.timestamp,
+            "copilot": event.data,
+        }),
+    }
+}
+
+/// What tells one file at a path from another put there in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileIdentity {
+    #[cfg(unix)]
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
+}
+
+impl toolpath_convo::ConversationWatcher for ConversationWatcher {
+    fn poll(&mut self) -> toolpath_convo::Result<Vec<WatcherEvent>> {
+        ConversationWatcher::poll(self)
+            .map_err(|e| toolpath_convo::ConvoError::Provider(e.to_string()))
+    }
+
+    fn seen_count(&self) -> usize {
+        ConversationWatcher::seen_count(self)
+    }
+
+    /// `false`: Copilot CLI's `task` tool takes a `mode`, and the sessions
+    /// read so far show only `sync`, where the sub-agent's turns run inside
+    /// the call. How a call that does not wait (and a shell left running)
+    /// records its launch and its end has not been seen, so `background`
+    /// is never filled in and says nothing.
+    fn reports_background_work(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PathResolver;
+    use std::fs;
+    use std::io::Write;
+    use tempfile::TempDir;
+    use toolpath_convo::ConversationWatcher as _;
+
+    fn setup() -> (TempDir, CopilotConvo, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let copilot = temp.path().join(".copilot");
+        let dir = copilot.join("session-state").join("sess-1");
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = CopilotConvo::with_resolver(PathResolver::new().with_copilot_dir(&copilot));
+        (temp, mgr, dir.join(EVENTS_FILE))
+    }
+
+    fn append(path: &std::path::Path, text: &str) {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    const START: &str = r#"{"type":"session.start","timestamp":"2026-07-02T15:28:00.000Z","data":{"model":"m","context":{"cwd":"/p"}}}"#;
+    const USER: &str =
+        r#"{"type":"user.message","timestamp":"2026-07-02T15:28:01.000Z","data":{"content":"hi"}}"#;
+    const TURN: &str =
+        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T15:28:02.000Z","data":{}}"#;
+    const CALL: &str = r#"{"type":"tool.execution_start","timestamp":"2026-07-02T15:28:03.000Z","data":{"toolCallId":"c1","toolName":"bash","arguments":{"command":"ls"}}}"#;
+    const DONE: &str = r#"{"type":"tool.execution_complete","timestamp":"2026-07-02T15:28:04.000Z","data":{"toolCallId":"c1","success":true,"result":{"content":"a.txt"}}}"#;
+    const END: &str =
+        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T15:28:05.000Z","data":{}}"#;
+
+    fn turns(events: &[WatcherEvent]) -> Vec<(&'static str, String)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                WatcherEvent::Turn(t) => Some(("turn", t.id.clone())),
+                WatcherEvent::TurnUpdated(t) => Some(("updated", t.id.clone())),
+                WatcherEvent::TurnRemoved(id) => Some(("removed", id.clone())),
+                WatcherEvent::Progress { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_missing_session_polls_empty_until_it_is_written() {
+        let (_t, mgr, path) = setup();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        assert!(w.poll().unwrap().is_empty());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        append(&path, &format!("{START}\n{USER}\n"));
+        assert_eq!(turns(&w.poll().unwrap()), [("turn", "t0".into())]);
+    }
+
+    #[test]
+    fn a_late_result_updates_the_turn_its_call_is_on() {
+        let (_t, mgr, path) = setup();
+        append(&path, &format!("{START}\n{USER}\n{TURN}\n{CALL}\n"));
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        let first = w.poll().unwrap();
+        assert_eq!(
+            turns(&first),
+            [("turn", "t0".into()), ("turn", "t1".into())]
+        );
+        assert!(first[1].as_turn().unwrap().tool_uses[0].result.is_none());
+
+        append(&path, &format!("{DONE}\n{END}\n"));
+        let second = w.poll().unwrap();
+        assert_eq!(turns(&second), [("updated", "t1".into())]);
+        let call = &second[0].as_turn().unwrap().tool_uses[0];
+        assert_eq!(call.result.as_ref().unwrap().content, "a.txt");
+        assert!(w.poll().unwrap().is_empty());
+        assert_eq!(w.seen_count(), 2);
+    }
+
+    #[test]
+    fn a_partial_line_waits_for_the_rest() {
+        let (_t, mgr, path) = setup();
+        append(&path, &format!("{START}\n{}", &USER[..20]));
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        assert!(w.poll().unwrap().is_empty());
+        append(&path, &format!("{}\n", &USER[20..]));
+        assert_eq!(turns(&w.poll().unwrap()), [("turn", "t0".into())]);
+    }
+
+    #[test]
+    fn skip_existing_sends_nothing_old_but_still_reports_a_late_result() {
+        let (_t, mgr, path) = setup();
+        append(&path, &format!("{START}\n{USER}\n{TURN}\n{CALL}\n"));
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        assert_eq!(w.skip_existing().unwrap(), 2);
+        assert!(w.poll().unwrap().is_empty());
+        append(&path, &format!("{DONE}\n"));
+        assert_eq!(turns(&w.poll().unwrap()), [("updated", "t1".into())]);
+    }
+
+    #[test]
+    fn a_settled_turn_is_let_go_of_but_the_last_assistant_turn_is_held() {
+        let (_t, mgr, path) = setup();
+        append(
+            &path,
+            &format!("{START}\n{USER}\n{TURN}\n{CALL}\n{DONE}\n{END}\n"),
+        );
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        w.poll().unwrap();
+        // The user turn is let go of; the assistant turn, the last one, is held.
+        assert_eq!(w.sent.keys().copied().collect::<Vec<_>>(), [1]);
+        // A shutdown puts the unreported input count on it.
+        append(
+            &path,
+            r#"{"type":"session.shutdown","timestamp":"2026-07-02T15:29:00.000Z","data":{"usage":{"inputTokens":7,"outputTokens":3}}}"#,
+        );
+        append(&path, "\n");
+        let events = w.poll().unwrap();
+        let updated: Vec<_> = events.iter().filter(|e| e.is_update()).collect();
+        assert_eq!(updated.len(), 1, "{events:?}");
+    }
+
+    #[test]
+    fn a_rewritten_file_is_read_again_from_its_start() {
+        let (_t, mgr, path) = setup();
+        append(&path, &format!("{START}\n{USER}\n{TURN}\n{CALL}\n"));
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        w.poll().unwrap();
+        fs::write(&path, format!("{START}\n{USER}\n")).unwrap();
+        let events = w.poll().unwrap();
+        // The assistant turn the shorter file lacks is removed.
+        let removed: Vec<&str> = events.iter().filter_map(|e| e.removed()).collect();
+        assert_eq!(removed.len(), 1, "{events:?}");
+        assert_eq!(turns(&events)[0], ("turn", "t0".into()));
+        assert_eq!(w.seen_count(), 1);
+    }
+
+    #[test]
+    fn events_that_are_not_turns_are_progress() {
+        let (_t, mgr, path) = setup();
+        append(
+            &path,
+            &format!(
+                "{START}\n{}\n",
+                r#"{"type":"skill.invoked","timestamp":"2026-07-02T15:28:01.000Z","data":{"name":"x"}}"#
+            ),
+        );
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        let events = w.poll().unwrap();
+        let [WatcherEvent::Progress { kind, data }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(kind, "skill.invoked");
+        assert_eq!(data["id"], "evt-0001");
+        assert_eq!(data["copilot"]["name"], "x");
+    }
+
+    #[test]
+    fn the_trait_says_background_work_is_not_reported() {
+        let (_t, mgr, _path) = setup();
+        let w = ConversationWatcher::new(mgr, "sess-1".into());
+        assert!(!w.reports_background_work());
+    }
+}

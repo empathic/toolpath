@@ -154,63 +154,152 @@ impl DbReader {
 
     /// Read `cursorDiskKV.composerData:<composer_id>`.
     pub fn read_composer_data(&self, composer_id: &str) -> Result<Option<ComposerData>> {
-        let key = format!("{COMPOSER_DATA_PREFIX}{composer_id}");
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM cursorDiskKV WHERE key = ?1",
-                params![key],
-                |r| r.get(0),
-            )
-            .or_else(|e| {
-                if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
-                    Ok(None)
-                } else {
-                    Err(e)
-                }
-            })?;
-        match raw {
-            Some(s) => {
-                serde_json::from_str(&s)
-                    .map(Some)
-                    .map_err(|e| CursorError::MalformedPayload {
-                        what: format!("composerData:{composer_id}"),
-                        detail: e.to_string(),
-                    })
-            }
-            None => Ok(None),
-        }
+        self.read_composer_data_raw(composer_id)?
+            .map(|s| parse_composer_data(composer_id, &s))
+            .transpose()
     }
 
     /// Read a single bubble by composer + bubble id. `None` when the
     /// row is absent (drafts referenced by header but never saved
     /// fall in this case).
     pub fn read_bubble(&self, composer_id: &str, bubble_id: &str) -> Result<Option<Bubble>> {
-        let key = format!("{BUBBLE_PREFIX}{composer_id}:{bubble_id}");
-        let raw: Option<String> = self
+        Ok(self
+            .read_bubble_raw(composer_id, bubble_id)?
+            .and_then(|s| parse_bubble(composer_id, bubble_id, &s)))
+    }
+
+    /// `composerData:<composer_id>` as stored, unparsed: what a watcher
+    /// compares from one poll to the next.
+    pub(crate) fn read_composer_data_raw(&self, composer_id: &str) -> Result<Option<String>> {
+        self.read_text(&format!("{COMPOSER_DATA_PREFIX}{composer_id}"))
+    }
+
+    /// One bubble's row as stored, unparsed.
+    pub(crate) fn read_bubble_raw(
+        &self,
+        composer_id: &str,
+        bubble_id: &str,
+    ) -> Result<Option<String>> {
+        self.read_text(&format!("{BUBBLE_PREFIX}{composer_id}:{bubble_id}"))
+    }
+
+    /// Every bubble row of a composer, as `(bubble id, stored size in
+    /// bytes)`, in row order (the order [`Self::load_session`] meets its
+    /// leftovers in). A range over the key index: no bubble body is read,
+    /// since `octet_length` takes the size from the record header.
+    pub(crate) fn bubble_sizes(&self, composer_id: &str) -> Result<Vec<(String, i64)>> {
+        let lo = format!("{BUBBLE_PREFIX}{composer_id}:");
+        let hi = format!("{BUBBLE_PREFIX}{composer_id};");
+        let mut stmt = self.conn.prepare(
+            "SELECT key, octet_length(value) FROM cursorDiskKV \
+             WHERE key >= ?1 AND key < ?2 ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map(params![lo, hi], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, size)| {
+                let id = k.get(lo.len()..).filter(|id| !id.is_empty())?;
+                Some((id.to_string(), size.unwrap_or(0)))
+            })
+            .collect())
+    }
+
+    /// One composer's head from the `composerHeaders` table, by its key:
+    /// `None` when the table or the row is missing, for the caller to
+    /// fall back to the legacy index as [`Self::read_composer_headers`]
+    /// does.
+    pub(crate) fn read_head_row(&self, composer_id: &str) -> Result<Option<ComposerHead>> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![HEADERS_TABLE],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                &format!("SELECT value FROM {HEADERS_TABLE} WHERE composerId = ?1"),
+                params![composer_id],
+                |r| r.get(0),
+            )
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?;
+        let Some(value) = value else { return Ok(None) };
+        serde_json::from_str(&value)
+            .map(Some)
+            .map_err(|e| CursorError::MalformedPayload {
+                what: format!("{HEADERS_TABLE}:{composer_id}"),
+                detail: e.to_string(),
+            })
+    }
+
+    /// The stored size of the legacy `ItemTable` composer index, which
+    /// holds every composer's head: a watcher parses it again only when
+    /// this changes.
+    pub(crate) fn legacy_headers_size(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT octet_length(value) FROM ItemTable WHERE key = ?1",
+                params![HEADERS_KEY],
+                |r| r.get(0),
+            )
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?)
+    }
+
+    /// One composer's head in the legacy `ItemTable` composer index.
+    pub(crate) fn read_legacy_head(&self, composer_id: &str) -> Result<Option<ComposerHead>> {
+        Ok(self
+            .read_headers_blob()?
+            .all_composers
+            .into_iter()
+            .find(|h| h.composer_id == composer_id))
+    }
+
+    /// A model-history blob (`agentKv:blob:<hash>`), read as
+    /// [`Self::load_session`] reads it.
+    pub(crate) fn read_agent_blob(&self, hash: &str) -> Result<Option<String>> {
+        Ok(self
+            .read_value_bytes(&format!("{AGENT_BLOB_PREFIX}{hash}"))?
+            .map(|b| String::from_utf8_lossy(&b).into_owned()))
+    }
+
+    /// Run `f` in one read transaction, so every read it makes sees the
+    /// same state of the database.
+    pub(crate) fn snapshot<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN")?;
+        let out = f(self);
+        // A read transaction has nothing to keep: end it either way.
+        let end = self.conn.execute_batch("COMMIT");
+        let out = out?;
+        end?;
+        Ok(out)
+    }
+
+    /// One `cursorDiskKV` value as text; `None` when the row is absent.
+    fn read_text(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
             .conn
             .query_row(
                 "SELECT value FROM cursorDiskKV WHERE key = ?1",
                 params![key],
                 |r| r.get(0),
             )
-            .or_else(|e| {
-                if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
-                    Ok(None)
-                } else {
-                    Err(e)
-                }
-            })?;
-        match raw {
-            Some(s) => match serde_json::from_str::<Bubble>(&s) {
-                Ok(b) => Ok(Some(b)),
-                Err(e) => {
-                    eprintln!("Warning: bubble {composer_id}:{bubble_id} malformed: {e}; skipping");
-                    Ok(None)
-                }
-            },
-            None => Ok(None),
-        }
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?)
     }
 
     /// All bubble ids stored for a composer. The order from this
@@ -358,6 +447,25 @@ impl DbReader {
             agent_blobs,
             transcript_path: None,
         })
+    }
+}
+
+/// Parse a `composerData` row.
+pub(crate) fn parse_composer_data(composer_id: &str, raw: &str) -> Result<ComposerData> {
+    serde_json::from_str(raw).map_err(|e| CursorError::MalformedPayload {
+        what: format!("composerData:{composer_id}"),
+        detail: e.to_string(),
+    })
+}
+
+/// Parse a bubble row; a malformed one is skipped with a warning.
+pub(crate) fn parse_bubble(composer_id: &str, bubble_id: &str, raw: &str) -> Option<Bubble> {
+    match serde_json::from_str::<Bubble>(raw) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            eprintln!("Warning: bubble {composer_id}:{bubble_id} malformed: {e}; skipping");
+            None
+        }
     }
 }
 

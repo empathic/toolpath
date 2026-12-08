@@ -91,3 +91,21 @@ or `workspace.yaml` to get metadata), or read the `sessions` table in
 `session-store.db` for id/name/repo/branch/summary cheaply. See
 [resume-and-sessions.md](resume-and-sessions.md) for how the CLI resolves an
 identifier across these.
+
+## Watching a session
+
+`events.jsonl` is only appended to, so `toolpath_copilot::ConversationWatcher`
+follows a session by reading it from where its last poll stopped: a `stat`
+and the bytes appended since, nothing more. It reads whole lines only (a
+partial last line waits for the next poll), and reads the file again from
+its start when it is shorter than what was read or, on Unix, a different
+file, sending `TurnRemoved` for each turn read before that the new file
+no longer has. The lines go through the same fold as a whole read, so a consumer
+that replaces each turn by id converges on the whole read's turns. The
+watcher holds only the turns a later line can still change (the open
+assistant turn, a turn with a call that has no result yet or a sub-agent
+not finished, and the last assistant turn, where a `session.shutdown`
+settles the session's unreported token counts), sends a changed one again
+as `TurnUpdated`, and lets go of a turn once nothing on it can change.
+Non-turn events arrive as `Progress` with the event's `type` as the kind.
+

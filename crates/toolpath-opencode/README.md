@@ -55,6 +55,30 @@ let path = derive_path(&convo, &DeriveConfig::default());
 # Ok::<(), toolpath_opencode::ConvoError>(())
 ```
 
+## Schemas
+
+Current opencode releases write `session_v2` / `session_message` /
+`session_part` and copy older sessions into them; older releases wrote
+`session` / `message` / `part`. `OpencodeConvo::load_view`, the
+`ConversationProvider` impl (load, list) and the watcher read a session
+from the current schema when it has it and from the older tables
+otherwise, and so does `derive::derive_session` (what path-cli derives
+with). The typed `read_session` reads the older tables only. On a migrated store a session from before the upgrade is read (and
+derived) from its current-schema copy, which carries no snapshot-diff file
+mutations: `snapshot.start`/`end` of the current schema are not read.
+
+## Watching a session and background work
+
+`ConversationWatcher` follows one session: each poll reads only the
+rows stamped since the last (and the session's message ids and part
+counts, to see deletions), and a consumer that keeps the turns it is
+sent (`Turn`, `TurnUpdated`, `TurnRemoved`) holds what a whole read
+gives. Work a call leaves running is in `ToolInvocation.background`
+(`reports_background_work()` is `true`): background `task` runs in the
+older schema; subagents, background shell commands and Code Mode
+scripts in the current one, each ended by the message opencode prompts
+the session with. See `docs/agents/formats/opencode.md`.
+
 ## CLI
 
 ```bash

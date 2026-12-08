@@ -412,11 +412,11 @@ observed `toolCalls[].name` values. Keep in sync with
 | `write_file` | FileWrite | `file_path`, `content` |
 | `replace` | FileWrite | `file_path`, `old_string`, `new_string`, `instruction` |
 | `edit` | FileWrite | alias for `replace` in some versions |
-| `run_shell_command` | Shell | `command`, `description` |
+| `run_shell_command` | Shell | `command`, `description`, `is_background` (see [Background shell commands](#background-shell-commands)) |
 | `web_fetch` | Network | `url` |
 | `google_web_search` | Network | `query` |
 | `task` | Delegation | `prompt`, `subagent_type` — spawns a sub-agent chat |
-| `activate_skill` | Delegation | skill id — loads a skill pack |
+| `activate_skill` | — (none) | skill id — loads a skill's instructions into the context; no other model runs, so not a delegation |
 | `enter_plan_mode` | Planning | — |
 | `exit_plan_mode` | Planning | — |
 | `write_todos` | Planning | todo list |
@@ -434,6 +434,48 @@ observed `toolCalls[].name` values. Keep in sync with
 
 Tool names are case-sensitive. Unknown tools should leave the
 `ToolCategory` as `None` rather than crashing.
+
+## Background shell commands
+
+Gemini delegates synchronously (a `task` call's result is the
+sub-agent's answer, written once the sub-agent has ended), but a
+`run_shell_command` can outlive its call
+([`packages/core/src/tools/shell.ts`](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/tools/shell.ts)):
+
+- called with `is_background: true`, its result is `Command is running
+  in background. PID: <pid>. Initial output: …`;
+- moved to the background while it runs (Ctrl+B), its result is
+  `Command moved to background (PID: <pid>). Output hidden. …`.
+
+The end is written only when the setting
+`tools.shell.backgroundCompletionBehavior` is `inject` or `notify`: a
+later message then carries `[Background command completed successfully.
+Output saved to <dir>/background-<pid>.log]` (or `… completed with
+error: <message>. …`). The default, `silent`, writes nothing, so a
+background command's end is usually not in the chat at all.
+`toolpath-gemini` sets each launch's `end_recording` from the settings
+files, highest precedence first: system
+(`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, else
+`/Library/Application Support/GeminiCli/settings.json`,
+`/etc/gemini-cli/settings.json`, `C:\ProgramData\gemini-cli\settings.json`),
+the project's `.gemini/settings.json`, the user's
+`~/.gemini/settings.json`, system defaults. `inject`/`notify` is
+`Recorded`, `silent` or no file setting it `NotRecorded`, a file that
+does not parse `Unknown`; a chat that already holds a completion note is
+`Recorded` whatever the files say now (they describe the CLI now, not
+when the session ran).
+
+`toolpath-gemini` reads the launch into `ToolInvocation.background`
+(`Task`, id = the PID, label = the call's `description` or `command`)
+and the first later completion note naming the PID as its end
+(`Completed`, or `Failed` with the error as summary).
+`reports_background_work()` is `true`. The polling `ConversationWatcher`
+reads the session as a whole read does each poll (Gemini rewrites the
+JSON whole) and sends the whole read's turns: `Turn`, `TurnUpdated` (the
+launching turn again when its end arrives) and `TurnRemoved`.
+
+Checked against the Gemini CLI source only; no local chat ran a
+background command.
 
 ## Sub-agents
 

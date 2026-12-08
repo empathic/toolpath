@@ -29,6 +29,9 @@ impl DbReader {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        // opencode writes while we read: wait out its locks rather than
+        // fail a read with SQLITE_BUSY.
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
         Ok(Self {
             conn,
             path: path.to_path_buf(),
@@ -37,6 +40,19 @@ impl DbReader {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Run `f` in one read transaction, so every read in it sees the same
+    /// state of the store.
+    pub(crate) fn snapshot<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN")?;
+        let out = f(self);
+        let _ = self.conn.execute_batch("COMMIT");
+        out
     }
 
     /// Enumerate every project. Newest first by `time_updated`.
@@ -172,6 +188,70 @@ impl DbReader {
             data,
             parts: Vec::new(),
         })
+    }
+
+    /// One message row (without parts).
+    pub fn get_message(&self, id: &str) -> Result<Option<Message>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, time_created, time_updated, data
+             FROM message WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], Self::map_message)?;
+        rows.next().transpose().map_err(ConvoError::from)
+    }
+
+    /// The `(id, time_created, time_updated)` of a session's messages
+    /// written at or after `since` (milliseconds), in
+    /// `(time_created, id)` order. Reads no `data` column.
+    pub fn message_stamps_since(
+        &self,
+        session_id: &str,
+        since: i64,
+    ) -> Result<Vec<(String, i64, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, time_created, time_updated FROM message
+             WHERE session_id = ?1 AND time_updated >= ?2
+             ORDER BY time_created ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id, since], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The `(id, message_id, time_updated)` of a session's parts
+    /// written at or after `since` (milliseconds). Reads no `data`
+    /// column.
+    pub fn part_stamps_since(
+        &self,
+        session_id: &str,
+        since: i64,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, message_id, time_updated FROM part
+             WHERE session_id = ?1 AND time_updated >= ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id, since], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Every message of a session with how many part rows it has: what a
+    /// deletion (a revert) changes. Reads no `data`.
+    pub(crate) fn message_shape(&self, session_id: &str) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, (SELECT count(*) FROM part p WHERE p.message_id = m.id)
+             FROM message m WHERE m.session_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// List all parts for a message in `(time_created ASC, id ASC)`

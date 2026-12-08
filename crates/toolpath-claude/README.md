@@ -162,6 +162,7 @@ for event in watcher.poll()? {
     match &event {
         WatcherEvent::Turn(turn) => ui.add_turn(turn),
         WatcherEvent::TurnUpdated(turn) => ui.replace_turn(turn),
+        WatcherEvent::TurnRemoved(id) => ui.remove_turn(id),
         WatcherEvent::Progress { kind, data } => {
             match kind.as_str() {
                 "session_rotated" => ui.notify_rotation(&data["from"], &data["to"]),

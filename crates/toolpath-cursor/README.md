@@ -68,6 +68,17 @@ let path = derive_path(&session, &DeriveConfig::default());
 # Ok::<(), toolpath_cursor::CursorError>(())
 ```
 
+## Watching a session
+
+`ConversationWatcher` follows one composer in `state.vscdb`: a poll
+reads the composer header, its head and each bubble row's key and size,
+then only the bubbles that are new, resized or still streaming or
+running, and sends `Turn`, `TurnUpdated` and `TurnRemoved` so a consumer
+holds what `load_conversation` gives. Cursor reports no background work
+(`reports_background_work()` is `false`): how it stores background
+terminals and subagents has not been seen. See
+`docs/agents/formats/cursor.md`.
+
 ## What's *not* read
 
 - `~/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-commits/`

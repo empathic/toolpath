@@ -857,6 +857,60 @@ source. Suggested mapping into `ConversationView` + `toolpath::v1::Path`:
   with Cursor's friendly tool names mapping to the bubble's internal
   ones. Use that as a sanity check, not a join key.
 
+## Watching a session
+
+`toolpath_cursor::ConversationWatcher` follows one composer in
+`state.vscdb` (the store the provider reads; the `cursor-agent` CLI's
+`store.db` is not watched). Nothing in the bubble store is appended:
+rows are rewritten in place and carry no version or write time, so the
+watcher keeps the rows it parsed and, in one read transaction per poll,
+asks only for what may have changed:
+
+1. `composerData:<id>` by key, compared as text with the last poll's.
+2. The head: its `composerHeaders` row by key (Cursor 3.24+); else the
+   legacy `ItemTable` index, parsed again only when its size or the
+   composer's header row changed (it holds every composer's head).
+3. Key and `octet_length(value)` of every `bubbleId:<id>:*` row: a range
+   over the key index, no body read. The one part of a poll that grows
+   with the session (one index entry per bubble).
+4. The body of each bubble that is new, changed size, or can still change
+   at the same size: the last bubble and any tool bubble not yet
+   `completed`/`error`.
+5. Content blobs (`composer.content.*`) and model-history blobs
+   (`agentKv:blob:*`) not read before; both are content-addressed, so
+   each is read once, and one a bubble names that is not there yet is
+   looked for again on the next poll.
+
+When something changed, the view is rebuilt from the kept rows by the
+same code as a whole read, in memory, and each turn's JSON is compared
+(by hash) with what was last sent: new turns go out as `Turn`, changed
+ones as `TurnUpdated`. A consumer that replaces its copies by id holds
+what `load_conversation` gives. Every turn is kept, since any bubble can
+be rewritten and a turn depends on its neighbours (fanned-out
+`<id>-tool-<k>` calls, system text anchored before it, its parent).
+
+A turn a whole read stops giving (a deleted bubble, an undo) is sent as
+`TurnRemoved`. The watcher keeps each parsed bubble once, and only the
+content and model-history blobs the current bubbles and header name. A
+poll that fails keeps none of the rows it read; the next reads the
+composer whole and sends only what differs from what was sent.
+
+Limits: an older settled bubble rewritten at exactly its old size is
+missed until its size changes (or `reset`); a turn a rewrite places
+before turns already sent arrives after them.
+
+## Background work
+
+The provider reports none (`reports_background_work()` is `false`, and
+`ToolInvocation.background` is always `None`). Every call's end is its
+own bubble's `toolFormerData.status`, rewritten in place, and the
+watcher reports that change as a `TurnUpdated`; no sampled session has a
+call whose work outlives its bubble. Cursor's agent tool schema has
+background terminal commands (`is_background`) and the composer has
+`subagentComposerIds` / `composerHeaders.isSubagent`, but no sampled
+session shows how a background launch is stored or whether its end is
+ever written, so the provider does not claim to say.
+
 ## Projecting bubbles Cursor will render
 
 The reader is generous; the renderer is not. A `composerData`/`bubbleId:*`

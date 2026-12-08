@@ -54,7 +54,8 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use toolpath_convo::{
-    BackgroundFinish, BackgroundKind, BackgroundStatus, BackgroundWork, ToolInvocation,
+    BackgroundFinish, BackgroundKind, BackgroundStatus, BackgroundWork, EndRecording,
+    ToolInvocation,
 };
 
 use crate::types::ConversationEntry;
@@ -221,6 +222,9 @@ impl Tracker {
             label,
             started_at: at,
             finished,
+            // Claude Code's task notifier writes every end: a subagent's,
+            // a background command's, a monitor's expiry.
+            end_recording: EndRecording::Recorded,
         });
         calls.touched(call_id);
     }

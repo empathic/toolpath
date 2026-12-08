@@ -2,10 +2,10 @@
 
 All notable changes to the Toolpath workspace are documented here.
 
-## Background work, and a Claude watcher that keeps late results — unreleased
+## Background work, and watchers for every harness — unreleased
 
-Lands in the unreleased `toolpath-convo` 0.12.0 and `toolpath-claude`
-0.14.0.
+Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
+0.14.0, and the provider crates' next releases.
 
 - **`toolpath-convo`**: **Breaking** — `ToolInvocation` gains
   `background: Option<BackgroundWork>`; code that builds a
@@ -47,6 +47,128 @@ Lands in the unreleased `toolpath-convo` 0.12.0 and `toolpath-claude`
   the current chain segment). A consumer replacing its copies converges
   on a whole read. A watcher with a role filter holds nothing between
   polls.
+- **`toolpath-convo`** (watchers): **Breaking** — `WatcherEvent` gains
+  `TurnRemoved(id)`: a turn sent before that the source no longer has (a
+  reverted message, a deleted bubble, a file rewritten without it). The
+  `ConversationWatcher` trait now states the consumer contract: `Turn`
+  adds, or replaces in place a turn already held (a watcher that reads its
+  source again sends every turn again); `TurnUpdated` replaces (adds when
+  none is held); `TurnRemoved` drops; within one poll no id is both
+  removed and sent; a removal can be transient (a source caught half
+  rewritten). **Breaking** — `BackgroundWork` gains `end_recording:
+  EndRecording` (`Recorded`, the default and left out of the JSON;
+  `NotRecorded`; `Unknown`): whether the transcript will record the
+  work's end at all. `is_running()` is now true only for work with no end
+  whose end is `Recorded` (so `running_background_work()` lists only
+  that); the new `may_be_running()` is any work with no end recorded,
+  `has_ended()` any with one, and `state()` gives `BackgroundState::{Running,
+  Ended(&finish), Unknown}`, so `is_running() == false` is never read as
+  ended. A consumer shows `Unknown` work as launched, outcome unknown,
+  scoped by `started_at`, or not at all.
+- **`toolpath-codex`**: `watcher::ConversationWatcher` follows a rollout:
+  each poll reads only the complete lines past its byte offset and feeds
+  them to the fold `to_view` now runs one line at a time (ids, parents and
+  event ids are fixed when an item is pushed; the whole read is
+  unchanged). It holds the latest turns, the current round's, and any
+  with a call awaiting output or background work running, and sends
+  `TurnUpdated` when one changes. Background work: a yielded `exec` cell
+  (ended by `wait`), a unified-exec process (ended by `write_stdin`), and
+  subagents (launched by `spawn_agent` or the v2 `SubAgentActivity`
+  `started` item, a new run by `followup_task`/`resume_agent`; ended by a
+  `completed`/`interrupted` activity, a `FINAL_ANSWER`
+  `inter_agent_communication` line, or v1 `wait_agent`/`close_agent`);
+  `reports_background_work()` is `true`. A cell's or process's end, and a
+  v1 agent's, is written only if the model asks again, so their
+  `end_recording` is `Unknown`; a v2 agent's is `Recorded`. A command's or
+  patch's end written after its round is over reaches a whole read but
+  not a turn the watcher let go of (pinned by a test). The watcher holds
+  the turn of `Unknown` work until its end comes. A rollout that shrank
+  is read again from its start, with `TurnRemoved` for the turns it no
+  longer has. A tool output written as a list
+  of content items (`exec` cells) now reads as their text instead of
+  dropping the output. `activate_skill` is no longer classed as a
+  delegation.
+- **`toolpath-gemini`**: `activate_skill` is no longer a `Delegation`: it
+  loads a skill's instructions, no other model runs. A background
+  `run_shell_command` (`is_background`, or moved to the background) is
+  read as `Task` background work, ended by the `[Background command
+  completed …]` note the CLI writes under the `inject`/`notify` settings.
+  Under the default, `silent`, no end is written: `end_recording` is read
+  from the settings files (system, workspace, user, system defaults —
+  `NotRecorded` for `silent` or unset, `Recorded` for `inject`/`notify`,
+  `Unknown` for a file that does not parse), and `Recorded` for a chat
+  that holds a completion note. Delegation is synchronous;
+  `reports_background_work()` is `true`. **Breaking** (watcher
+  consumers) — the watcher now reads the session as a whole read does (it
+  found only the older per-session directory layout before, not
+  `session-*.json(l)` files) and sends the whole read's turns (`Turn`,
+  `TurnUpdated`, `TurnRemoved`): a sub-agent's turns arrive nested inside
+  the delegating turn's delegation, no longer as turns of their own; a
+  call's status change that changes no turn sends nothing; a turn carries
+  the whole read's parent, group and environment. A poll first stats the
+  chat files, the sub-agent folder and the settings files and reads
+  nothing when none changed size or modification time.
+- **`toolpath-opencode`**: reads opencode's current schema
+  (`session_v2` / `session_message` / `session_part`, which current
+  releases write and copy older sessions into) for load, list and the
+  watcher, preferring it over the older `session` / `message` / `part`
+  tables; before, a store with only the current schema failed (`no such
+  table: session`) and a migrated one listed nothing new. The typed
+  `read_session` still reads the older tables only;
+  `OpencodeConvo::load_view` / `ConvoIO::load_view_with`,
+  `derive::derive_session` and `ConvoIO::list_session_heads` read either,
+  and path-cli's opencode import, share and cache sync now derive and
+  stamp through them, so a current-schema session it lists also derives.
+  On a migrated store a pre-upgrade session now derives from its
+  current-schema copy, without the snapshot-diff file mutations the older
+  tables gave it (the current schema's snapshots are not read).
+  Content items are read part rows first, then inline content, as
+  opencode's `withParts` does. A watcher on a session in the older tables
+  follows it into the current schema when opencode copies it there. `ConversationWatcher`
+  for one session: each poll, in one read transaction with a 2 s busy
+  timeout, lists the rows stamped (`time_updated`) since the last (5 s
+  look-back; rows at the newest stamp read again, since a write in the
+  same millisecond keeps it) and the session's message ids and part
+  counts (no `data` decoded), and re-renders only the messages those
+  name; a message reverted away is sent as `TurnRemoved`, and a poll that
+  fails keeps nothing it read. Background work: `task` runs in the
+  background (older schema); subagents, background shell commands and
+  jobs — Code Mode scripts started in or moved to the background, image
+  and video generations, by `metadata.jobID` (current schema) — each ended
+  by the `<background-result …>` message opencode prompts the session
+  with, named by its `metadata` (opencode writes commands and
+  descriptions into the tag unescaped, so a value can hold a quote); opencode writes none when the
+  session is torn down, and may not with a revert staged; `reports_background_work()` is
+  `true`. `load_conversation` opens the snapshot repo through the
+  provider's resolver.
+- **`toolpath-pi`**: `ConversationWatcher` reads only the complete lines
+  past its offset (re-reading a file Pi rewrote, and sending `TurnRemoved`
+  for a turn it no longer has) through the same fold as
+  `session_to_view`, holding a turn with calls until its results are in
+  and the next user turn has come (a second result before then updates
+  it, as a whole read takes it). **Behaviour** — a line that is not JSON
+  (one a crash tore, which Pi ends with a newline when it reopens the
+  session) is skipped with a warning, by the whole read too, where both
+  failed before; Pi itself skips it. The session file is looked up by
+  file name before any header is read.
+  `reports_background_work()` stays `false`: Pi's own tools finish inside
+  the call, but an extension's tool may not, and the session does not say.
+- **`toolpath-cursor`**: `ConversationWatcher` follows one composer in
+  `state.vscdb`: a poll reads the composer header, its head, and each
+  bubble row's key and size, then only bubbles that are new, resized, or
+  still streaming or running, and rebuilds turns with the whole read's
+  code, keeping each bubble once and only the blobs the composer still
+  names. A deleted bubble's turn is sent as `TurnRemoved`; a poll that
+  fails keeps no row it read. A settled bubble rewritten at exactly its
+  old size is missed (pinned by a test).
+  `reports_background_work()` is `false`: background terminals and
+  subagents have not been seen stored.
+- **`toolpath-copilot`**: `ConversationWatcher` reads only the lines
+  appended to `events.jsonl` through the same fold as `to_view`, holding
+  the open turn, turns awaiting results or a sub-agent's end, and the
+  last assistant turn; a replaced file is read again, with `TurnRemoved`
+  for the turns it no longer has. `reports_background_work()` is `false`: only
+  `sync` `task` calls have been seen.
 
 ## path-cli 0.32.0 — 2026-10-07
 

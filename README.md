@@ -201,8 +201,9 @@ on-disk format, a `ConversationProvider` impl producing a
 provider-agnostic `ConversationView`, and the shared
 `toolpath_convo::derive_path` mapping views to `Path` documents.
 Supporting a new harness means implementing the view, not the mapping.
-`toolpath-claude` and `toolpath-gemini` also ship filesystem watchers
-(default-on `watcher` feature) for tailing live sessions.
+Every provider crate also ships a `ConversationWatcher` for following a
+live session (in `toolpath-claude` and `toolpath-gemini`, behind the
+default-on `watcher` feature).
 
 ### Core types
 

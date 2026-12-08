@@ -53,6 +53,37 @@ pub fn derive_path_with_resolver(
     toolpath_convo::derive_path(&view, &cfg)
 }
 
+/// Derive a [`Path`] for the session `session_id` of `convo`'s store, from
+/// whichever schema holds it (the current one first; see
+/// [`crate::ConvoIO::load_view`]). Equal to [`derive_path_with_resolver`]
+/// for a session only the older tables hold. A session copied into the
+/// current schema (a migrated store) derives from that copy, with no
+/// snapshot-diff file mutations: the current schema's snapshots are not
+/// read.
+pub fn derive_session(
+    convo: &crate::OpencodeConvo,
+    session_id: &str,
+    config: &DeriveConfig,
+) -> crate::Result<Path> {
+    let meta = convo.io().read_metadata(session_id)?;
+    let view = convo
+        .io()
+        .load_view_with(session_id, !config.no_snapshot_diffs)?;
+    let base_uri = config.project_path.as_ref().map(|p| {
+        if p.starts_with('/') {
+            format!("file://{}", p)
+        } else {
+            p.clone()
+        }
+    });
+    let cfg = toolpath_convo::DeriveConfig {
+        base_uri,
+        title: Some(format!("opencode session: {}", meta.title)),
+        ..Default::default()
+    };
+    Ok(toolpath_convo::derive_path(&view, &cfg))
+}
+
 /// Derive a `Path` from multiple sessions.
 pub fn derive_project(sessions: &[Session], config: &DeriveConfig) -> Vec<Path> {
     sessions.iter().map(|s| derive_path(s, config)).collect()

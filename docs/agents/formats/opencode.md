@@ -19,6 +19,13 @@ and part is a row; message/part payloads are JSON text columns.
 Per-step filesystem snapshots live in a sibling bare git repository
 addressed by content hash.
 
+> **Two schemas.** Everything below up to [The current schema](#the-current-schema-session_v2)
+> describes the `session` / `message` / `part` tables opencode wrote
+> through mid-2026. Current releases write `session_v2` /
+> `session_message` / `session_part` instead and copy older sessions
+> into them under the same ids; `toolpath-opencode` reads a session from
+> the current schema when it has it, from the older tables otherwise.
+
 Date: **2026-04-21**. Revisit when the schema migrations advance past
 `0010` (tracked in `__drizzle_migrations`), the opencode minor
 version bumps, or the `event` / `event_sequence` tables start getting
@@ -677,6 +684,151 @@ Pitfalls for anyone parsing and re-emitting the format:
     but their `snapshot` references only resolve under the old
     gitdir.
 
+## Background tasks
+
+The `task` tool (`packages/opencode/src/tool/task.ts`, read at
+`7624c4f7`, the last commit before `packages/opencode` was removed in
+favour of the v2 storage this crate does not read) runs a subagent in a
+child session (`session.parent_id` = the caller's session). By default
+it is **synchronous**: the call's part stays `running` until the
+subagent is done and completes with
+`<task id="<child session>" state="completed">…<task_result>…`. With
+`background: true` in its input, or when a running foreground task is
+moved to the background, the call completes at once with a receipt:
+
+```json
+{ "status": "completed",
+  "title": "<description>",
+  "metadata": { "parentSessionId": "…", "sessionId": "ses_child",
+                "background": true, "jobId": "ses_child", "model": {…} },
+  "output": "<task id=\"ses_child\" state=\"running\">\n<summary>Background task started</summary>\n<task_result>…</task_result>\n</task>",
+  "time": { "start": …, "end": … } }
+```
+
+(`<summary>Background task already running</summary>` when the same
+`task_id` is still running.) When the subagent ends, opencode prompts
+the **parent** session with a new user message whose one text part is
+`synthetic: true`:
+
+```
+<task id="ses_child" state="completed">     (or state="error")
+<summary>Background task completed: <description></summary>   (or "failed")
+<task_result>                                (or <task_error>)
+…
+</task_result>
+</task>
+```
+
+A background task that is cancelled gets no such message. No other
+tool (shell included) outlives its call.
+
+`toolpath-opencode` reads a receipt as `ToolInvocation.background`
+(`kind: Delegation`, `id` = the child session id, `label` = the
+description, `started_at` = the call's `time.end`) and a synthetic
+`<task …state="completed|error">` part as the end (`Completed` /
+`Failed`, `at` = the message's `time_created`, `summary` = the
+`<summary>`) of every run of that task still running before it. A
+cancelled task reads as running. `reports_background_work()` is
+`true`.
+
+## The current schema (`session_v2`)
+
+From the opencode source (`packages/core/src/session/sql.ts`,
+`packages/schema/src/session-message.ts`), not a local capture:
+
+```sql
+CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text NOT NULL,
+  parent_id text, slug text NOT NULL, directory text NOT NULL, title text,
+  version text NOT NULL, …, time_created integer NOT NULL,
+  time_updated integer NOT NULL, …);
+CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL,
+  type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL,
+  time_updated integer NOT NULL, data text NOT NULL);       -- unique (session_id, seq)
+CREATE TABLE session_part (message_id text NOT NULL, session_id text NOT NULL,
+  ordinal integer NOT NULL, type text NOT NULL, call_id text,
+  time_created integer NOT NULL, time_updated integer NOT NULL,
+  data text NOT NULL, PRIMARY KEY (message_id, ordinal));
+```
+
+A message's `type` is `user` (`data.text`), `assistant` (`agent`,
+`model {id, providerID}`, `tokens {input, output, reasoning, cache
+{read, write}}`, `finish`, content items), `synthetic`, `system`,
+`skill` (text opencode put before the model), `shell` (a command the
+user ran), `compaction`, `idle`, `agent-switched`, `model-switched`,
+`location-switched`; `data` is the message less `type` and `id`. An
+assistant's content items (`text`, `reasoning`, `tool {id, name, state
+{status: streaming|running|completed|error, input, content, metadata,
+error}}`) are `session_part` rows by `ordinal`; a row written before the
+split keeps them inline in `data.content`. `toolpath-opencode` maps
+`user` to a user turn, `assistant` to an assistant turn, `synthetic` /
+`system` / `skill` to system turns and the rest to events, in `seq`
+order; it reads no snapshot diffs from this schema. On a migrated store a
+session from before the upgrade is read, and derived by path-cli, from
+its current-schema copy, so it loses the snapshot-diff file mutations
+the older tables gave it.
+
+Background work in this schema: a subagent always runs in the
+background (its call's result says `The subagent is working in the
+background (sessionID: <child>)`, `metadata.sessionID`); a shell command
+with `background: true`, or moved there by its timeout, returns
+`metadata.shellID` with `metadata.status: "running"`; a job — a Code
+Mode script started in or moved to the background (`codemode/job.ts`:
+`Script <id> started in the background. …` / `Script <id> is still
+running after 2 minutes and moved to the background. …`), an image or
+video generation (`tool/plugin/{image,video}-generate.ts`) — returns
+`metadata.jobID` with a result saying it went to the background. Each end
+is a `synthetic` message whose text opens `<background-result
+kind="subagent|shell|codemode|image|video" (sessionID|id)="…" state="completed|error|cancelled|running" …>`
+(`running`: a subagent idle with work of its own still going, not an
+end); `toolpath-opencode` reads the first such message after a launch
+naming its work as the end (`Completed`, `Failed`, `Stopped`). opencode
+writes a command or a description into the tag unescaped, so a value may
+hold a quote: the work is named by the message's `metadata` (`childID`
+for a subagent, `shellID` for a shell command, `jobID` otherwise), which
+opencode always writes, falling back to the tag's `sessionID` / `id`; the
+state by the tag's `state` (a subagent with work of its own still running
+says `running` there and its finished status in `metadata.state`), else
+`metadata.state`. Only the attributes before the first value that does
+not read are taken (a `>` inside a quoted value does not close the tag). Content items are read part rows first, then
+inline content, as opencode's `withParts` does. opencode writes no end
+notice when the session that would hear it is torn down, and may not
+when it has a revert staged; such work reads as running.
+
+## Watching a session
+
+`toolpath_opencode::ConversationWatcher` polls one session, in the
+schema a whole read takes it from, in one read transaction (with a 2 s
+busy timeout against opencode's writes). Each row carries
+`time_updated` (milliseconds; drizzle's `$onUpdate` stamps it on every
+upsert, so a part rewritten in place from `running` to `completed` gets
+a new stamp). A poll:
+
+- asks for the stamps of the session's message and part rows written
+  at or after the newest stamp it has read, less 5 s for a write
+  committed after a later-stamped one, selecting no `data`; rows at the
+  newest stamp are read again every poll, since a second write in the
+  same millisecond keeps the stamp;
+- asks for every message id of the session and its part count (no
+  `data`): a message gone or parts deleted (a revert) show only there,
+  and a message committed late with an old stamp is found there too;
+- reloads only the messages those name and renders them with the same
+  per-message code as a whole read, plus any message whose rendering
+  depends on them (a launch a later message ended, a snapshot diff
+  starting from a changed snapshot, the item a turn chains to).
+
+New turns arrive as `Turn`, changed ones as `TurnUpdated`, turns whose
+message is gone as `TurnRemoved`, non-turn items as `Progress`. A poll
+that fails keeps nothing it read.
+
+Cost: there is no index on `time_updated`, so SQLite walks the
+session's rows through the `session_id` indexes and filters on the
+stamp, and counts each message's parts through the part table's message
+index: page walks over the session per poll, decoding no JSON. Between
+polls the watcher keeps a small record per message, not the turns.
+Limit: a row rewritten in place with a stamp more than 5 s older than
+the newest one read is missed (opencode stamps with the clock, so it
+does not write one).
+
 ## What a `toolpath-opencode` provider needs
 
 Minimum viable mapping, if we follow the Pi-style approach (build a
@@ -698,6 +850,7 @@ Minimum viable mapping, if we follow the Pi-style approach (build a
 | `patch` part | file-artifact sibling `ArtifactChange.raw` from `git diff <from> <to>` |
 | `step-finish.tokens` | `Turn.token_usage` (delta) + summed into `ConversationView.total_usage` |
 | `subtask` part | `Turn.delegations[]`, with sub-session linked via `session.parent_id` |
+| `task` tool part completed with `metadata.background: true` | `ToolInvocation.background` (running); ended by a later synthetic `<task … state="completed\|error">` user text part |
 | `compaction` part | `ConversationEvent { event_type: "part.compaction" }` |
 | `retry` part | `ConversationEvent { event_type: "part.retry" }` |
 | `todo` row | `ConversationEvent { event_type: "todo" }` or top-level path meta |

@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+pub(crate) mod background;
 pub mod derive;
 pub mod error;
 pub mod io;

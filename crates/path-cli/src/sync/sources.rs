@@ -299,7 +299,8 @@ impl ArtifactSource for OpencodeSource<'_> {
     /// message bodies are loaded.
     fn enumerate(&self, _project_under: Option<&Path>) -> Vec<ArtifactRef> {
         let mut out = Vec::new();
-        let sessions = match self.0.io().list_sessions(None) {
+        // Both schemas: current opencode writes `session_v2`.
+        let sessions = match self.0.io().list_session_heads() {
             Ok(s) => s,
             Err(e) if is_not_found_opencode(&e) => return out,
             Err(e) => {
@@ -310,7 +311,7 @@ impl ArtifactSource for OpencodeSource<'_> {
         for s in sessions {
             out.push(ArtifactRef {
                 artifact_type: ArtifactType::Opencode,
-                modified: s.last_activity(),
+                modified: s.last_activity,
                 path: Some(s.directory.to_string_lossy().into_owned()),
                 id: s.id,
                 size: None,
@@ -320,9 +321,9 @@ impl ArtifactSource for OpencodeSource<'_> {
     }
 
     fn stamp(&self, _project: Option<&str>, id: &str) -> Option<Stamp> {
-        let sessions = self.0.io().list_sessions(None).ok()?;
-        let session = sessions.into_iter().find(|s| s.id == id)?;
-        Some((session.last_activity(), None))
+        let heads = self.0.io().list_session_heads().ok()?;
+        let session = heads.into_iter().find(|s| s.id == id)?;
+        Some((session.last_activity, None))
     }
 
     fn derive(&self, artifact: &ArtifactRef) -> Result<DerivedDoc> {

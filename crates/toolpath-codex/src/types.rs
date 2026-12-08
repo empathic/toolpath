@@ -393,7 +393,11 @@ impl FunctionCall {
 pub struct FunctionCallOutput {
     pub call_id: String,
 
-    /// Textual tool output (often a multi-line summary).
+    /// Textual tool output (often a multi-line summary). Codex also
+    /// writes it as a list of content items (`[{"type": "input_text",
+    /// "text": …}, …]`, the shape of `exec` cells); that reads as the
+    /// items' text, joined. The line's raw payload keeps the list.
+    #[serde(deserialize_with = "output_text")]
     pub output: String,
 
     #[serde(flatten, skip_serializing_if = "HashMap::is_empty", default)]
@@ -424,10 +428,41 @@ pub struct CustomToolCall {
 pub struct CustomToolCallOutput {
     pub call_id: String,
 
+    /// As [`FunctionCallOutput::output`]: a string, or the text of a list
+    /// of content items.
+    #[serde(deserialize_with = "output_text")]
     pub output: String,
 
     #[serde(flatten, skip_serializing_if = "HashMap::is_empty", default)]
     pub extra: HashMap<String, Value>,
+}
+
+/// A tool output as text: the string Codex wrote, or the text of the
+/// content items it wrote instead, each starting on a line of its own. An
+/// item with no text (an image) adds nothing.
+fn output_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::String(s) => Ok(s),
+        Value::Array(items) => {
+            let mut text = String::new();
+            for item in &items {
+                let Some(part) = item.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(part);
+            }
+            Ok(text)
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "a tool output is a string or a list of content items, not {other}"
+        ))),
+    }
 }
 
 // ── Event messages (CLI-side events) ────────────────────────────────

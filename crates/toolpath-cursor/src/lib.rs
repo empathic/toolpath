@@ -11,6 +11,7 @@ pub mod proto;
 pub mod provider;
 pub mod reader;
 pub mod types;
+pub mod watcher;
 
 pub use agent_store::{AgentStore, AgentStoreProjector};
 pub use derive::{DeriveConfig, derive_path, derive_project};
@@ -27,3 +28,4 @@ pub use types::{
     TOOL_GLOB_FILE_SEARCH, TOOL_READ_FILE_V2, TOOL_RUN_TERMINAL_COMMAND_V2, ThinkingBlock,
     TokenCount, ToolFormerData, WorkspaceIdentifier, WorkspaceUri,
 };
+pub use watcher::ConversationWatcher;

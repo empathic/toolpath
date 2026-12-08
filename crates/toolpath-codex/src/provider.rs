@@ -127,9 +127,7 @@ pub fn tool_category(name: &str) -> Option<ToolCategory> {
         }
         "web_fetch" | "web_search" | "google_web_search" => Some(ToolCategory::Network),
         "spawn_agent" | "close_agent" | "wait_agent" | "resume_agent" | "send_message"
-        | "followup_task" | "list_agents" | "agent_jobs" | "task" | "activate_skill" => {
-            Some(ToolCategory::Delegation)
-        }
+        | "followup_task" | "list_agents" | "agent_jobs" | "task" => Some(ToolCategory::Delegation),
         _ => None,
     }
 }
@@ -174,7 +172,11 @@ pub fn native_name(category: ToolCategory, args: &Value) -> Option<&'static str>
 /// Convert a parsed Codex [`Session`] to the provider-agnostic
 /// [`ConversationView`] shape.
 pub fn to_view(session: &Session) -> ConversationView {
-    Builder::new(session).build()
+    let mut builder = Builder::default();
+    for line in &session.lines {
+        builder.line(line);
+    }
+    builder.finish(session)
 }
 
 /// Convert one rollout line to a "best-effort" `Turn`, if it carries
@@ -188,8 +190,14 @@ pub fn to_turn(line_payload: &ResponseItem) -> Option<Turn> {
     }
 }
 
-struct Builder<'a> {
-    session: &'a Session,
+/// The fold from rollout lines to a view, one line at a time: a whole read
+/// feeds it every line and [`finish`](Self::finish)es it; the watcher
+/// feeds it the lines each poll reads and [`render`](Self::render)s the
+/// turns that changed, which come to what `finish` would give for them.
+/// Everything a turn's place decides (its id, its parent, an event's id)
+/// is fixed when it is pushed.
+#[derive(Debug, Default)]
+pub(crate) struct Builder {
     turns: Vec<Turn>,
     /// Whether each turn of `turns` reaches the view, decided when it is
     /// pushed (see `push_turn`).
@@ -215,37 +223,72 @@ struct Builder<'a> {
     total_usage_set: bool,
     files_changed_order: Vec<String>,
     files_changed_seen: std::collections::HashSet<String>,
+    /// Kept turns so far, for the synthetic ids of turns with none.
+    surviving: usize,
+    /// Every item id given so far, for telling events apart.
+    item_ids: std::collections::HashSet<String>,
+    /// The id of the last item pushed: the next one's parent (Codex records
+    /// no linkage, so the chain is the rollout order).
+    last_item_id: Option<String>,
+    /// Calls whose output line has been read: only the first is read for
+    /// background work.
+    answered: std::collections::HashSet<String>,
+    tracker: crate::background::Tracker,
+    /// Rounds begun or ended so far, and the round each turn was pushed in:
+    /// a turn of an earlier round gets no more exec or patch ends.
+    epoch: usize,
+    turn_epoch: Vec<usize>,
+    /// Turn indices of assistant turns, in order.
+    assistants: Vec<usize>,
+    /// Events pushed so far.
+    event_count: usize,
+    /// What was pushed since the last [`Self::take_fresh`], when asked to
+    /// keep it. A builder that keeps it is a watcher's and keeps no events
+    /// of its own: it is never finished.
+    fresh: Option<Vec<Fresh>>,
 }
 
-impl<'a> Builder<'a> {
-    fn new(session: &'a Session) -> Self {
+/// An item a watcher's read pushed.
+#[derive(Debug)]
+pub(crate) enum Fresh {
+    /// The kept turn at this index.
+    Turn(usize),
+    Event(ConversationEvent),
+}
+
+impl Builder {
+    /// A builder that keeps what each line pushes, for
+    /// [`Self::take_fresh`].
+    pub(crate) fn watching() -> Self {
         Self {
-            session,
-            turns: Vec::new(),
-            kept: Vec::new(),
-            events: Vec::new(),
-            pending_reasoning_plaintext: Vec::new(),
-            current_round_id: None,
-            pending_attributed: None,
-            working_dir: None,
-            current_model: None,
-            call_index: HashMap::new(),
-            total_usage: TokenUsage::default(),
-            total_usage_set: false,
-            files_changed_order: Vec::new(),
-            files_changed_seen: std::collections::HashSet::new(),
+            fresh: Some(Vec::new()),
+            ..Self::default()
         }
     }
 
     /// Record an event at the current position in the turn stream. The
     /// watermark (turns pushed so far) is where the event sits relative to
-    /// the turns when `build` merges the two streams back together.
-    fn push_event(&mut self, event: ConversationEvent) {
-        self.events.push((self.turns.len(), event));
+    /// the turns when `finish` merges the two streams back together.
+    ///
+    /// `<event_type>-<timestamp>` collides when codex emits two events of
+    /// the same type at the same timestamp (rare but real): a repeat is
+    /// suffixed with its position among the events.
+    fn push_event(&mut self, mut event: ConversationEvent) {
+        if !self.item_ids.insert(event.id.clone()) {
+            event.id = format!("{}-{:04}", event.id, self.event_count);
+            self.item_ids.insert(event.id.clone());
+        }
+        self.event_count += 1;
+        event.parent_id = self.last_item_id.replace(event.id.clone());
+        match self.fresh.as_mut() {
+            Some(fresh) => fresh.push(Fresh::Event(event)),
+            None => self.events.push((self.turns.len(), event)),
+        }
     }
 
-    fn build(mut self) -> ConversationView {
-        for line in &self.session.lines {
+    /// Read one rollout line.
+    pub(crate) fn line(&mut self, line: &crate::types::RolloutLine) {
+        {
             match line.item() {
                 RolloutItem::SessionMeta(m) => {
                     self.working_dir = Some(m.cwd.to_string_lossy().to_string());
@@ -284,16 +327,23 @@ impl<'a> Builder<'a> {
                     self.push_event(event_from_raw(&line.timestamp, "compacted", &payload));
                 }
                 RolloutItem::Unknown { kind, payload } => {
+                    if kind == "inter_agent_communication" {
+                        let effects = self.tracker.communication(&payload, &line.timestamp);
+                        self.apply(effects);
+                    }
                     self.push_event(event_from_raw(&line.timestamp, &kind, &payload));
                 }
             }
         }
+    }
 
+    /// The view of every line read.
+    pub(crate) fn finish(mut self, session: &Session) -> ConversationView {
         // Compute message-group totals from per-step attributions.
         self.finalize_usage();
 
         // Path-level base context from session_meta (cwd + git).
-        let meta = self.session.meta();
+        let meta = session.meta();
         let base = {
             let wd = meta
                 .as_ref()
@@ -342,40 +392,6 @@ impl<'a> Builder<'a> {
                 .collect();
         }
 
-        // Assign synthetic ids to surviving turns whose source message didn't
-        // carry one, numbered by position among the surviving turns.
-        let mut surviving = 0usize;
-        // Final id of each surviving turn, indexed by its position in
-        // `self.turns`; `None` for dropped turns. Seeds the event-id
-        // dedup set below.
-        let mut turn_final_id: Vec<Option<String>> = vec![None; self.turns.len()];
-        for (idx, t) in self.turns.iter_mut().enumerate() {
-            if !keep[idx] {
-                continue;
-            }
-            surviving += 1;
-            if t.id.is_empty() {
-                t.id = format!("codex-turn-{:04}", surviving);
-            }
-            turn_final_id[idx] = Some(t.id.clone());
-        }
-
-        // Disambiguate event ids. `event_from_raw` synthesizes
-        // `<event_type>-<timestamp>`, which collides when codex emits
-        // multiple events of the same type at the same timestamp (rare
-        // but real). Suffix duplicates with their position so each step
-        // gets a unique id.
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for id in turn_final_id.iter().flatten() {
-            seen.insert(id.clone());
-        }
-        for (i, (_, e)) in self.events.iter_mut().enumerate() {
-            if !seen.insert(e.id.clone()) {
-                e.id = format!("{}-{:04}", e.id, i);
-                seen.insert(e.id.clone());
-            }
-        }
-
         // Merge the two streams back into rollout order. An event's
         // watermark `w` means it arrived after turn `w - 1` and before
         // turn `w`, so it flushes ahead of turn `w`; events past the last
@@ -394,22 +410,10 @@ impl<'a> Builder<'a> {
         }
         items.extend(events.map(|(_, e)| Item::Event(e)));
 
-        // Codex records no linkage on the wire, so the chain is the rollout
-        // order: each item parents on the one emitted before it.
-        let mut prev: Option<String> = None;
-        for item in &mut items {
-            let (id, parent_id) = match item {
-                Item::Turn(t) => (&t.id, &mut t.parent_id),
-                Item::Event(e) => (&e.id, &mut e.parent_id),
-            };
-            *parent_id = prev.take();
-            prev = Some(id.clone());
-        }
-
         ConversationView {
-            id: self.session.id.clone(),
-            started_at: self.session.started_at(),
-            last_activity: self.session.last_activity(),
+            id: session.id.clone(),
+            started_at: session.started_at(),
+            last_activity: session.last_activity(),
             items,
             total_usage: if self.total_usage_set {
                 Some(self.total_usage)
@@ -467,7 +471,7 @@ impl<'a> Builder<'a> {
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.attach_tool_output(&out.call_id, &out.output, is_error);
+                self.attach_tool_output(timestamp, &out.call_id, &out.output, is_error);
             }
             ResponseItem::CustomToolCall(ct) => {
                 let input = Value::String(ct.input.clone());
@@ -479,7 +483,7 @@ impl<'a> Builder<'a> {
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.attach_tool_output(&out.call_id, &out.output, is_error);
+                self.attach_tool_output(timestamp, &out.call_id, &out.output, is_error);
             }
             ResponseItem::Other { kind, payload } => {
                 self.push_event(ConversationEvent {
@@ -536,13 +540,53 @@ impl<'a> Builder<'a> {
                 // round, so the grouping key resets. Totals are computed
                 // once in `finalize_usage`.
                 self.current_round_id = None;
+                self.epoch += 1;
                 self.push_event(event_from_raw(timestamp, "task_complete", raw_payload));
             }
             EventMsg::AgentMessage(_) | EventMsg::UserMessage(_) => {
                 self.push_event(event_from_raw(timestamp, ev.kind(), raw_payload));
             }
             EventMsg::Other { kind, payload } => {
+                if kind == "item_completed"
+                    && let Some(item) = payload.get("item")
+                {
+                    let effects = self.tracker.item_completed(item, timestamp);
+                    self.apply(effects);
+                }
                 self.push_event(event_from_raw(timestamp, &kind, &payload));
+            }
+        }
+    }
+
+    /// Set what the background fold says on the calls it names.
+    fn apply(&mut self, effects: Vec<crate::background::Effect>) {
+        use crate::background::Effect;
+        for effect in effects {
+            let call = match &effect {
+                Effect::Launch { call, .. } | Effect::Finish { call, .. } => call,
+            };
+            let Some((turn_idx, tool_idx)) = self.call_index.get(call).copied() else {
+                continue;
+            };
+            let Some(inv) = self.turns[turn_idx].tool_uses.get_mut(tool_idx) else {
+                continue;
+            };
+            match effect {
+                Effect::Launch { mut work, .. } => {
+                    if inv.background.is_none() {
+                        work.label = work
+                            .label
+                            .or_else(|| crate::background::label_for(&inv.name, &inv.input));
+                        inv.background = Some(work);
+                    }
+                }
+                Effect::Finish { finish, .. } => {
+                    if let Some(work) = inv.background.as_mut()
+                        && work.finished.is_none()
+                    {
+                        work.finished = Some(finish);
+                    }
+                }
             }
         }
     }
@@ -579,7 +623,21 @@ impl<'a> Builder<'a> {
         self.call_index.insert(call_id, (turn_idx, tool_idx));
     }
 
-    fn attach_tool_output(&mut self, call_id: &str, output: &str, is_error: bool) {
+    fn attach_tool_output(&mut self, timestamp: &str, call_id: &str, output: &str, is_error: bool) {
+        if self.answered.insert(call_id.to_string())
+            && let Some((turn_idx, tool_idx)) = self.call_index.get(call_id).copied()
+            && let Some(inv) = self.turns[turn_idx].tool_uses.get(tool_idx)
+        {
+            let effects = self.tracker.result(
+                call_id,
+                &inv.name,
+                &inv.input.clone(),
+                output,
+                is_error,
+                timestamp,
+            );
+            self.apply(effects);
+        }
         if let Some((turn_idx, tool_idx)) = self.call_index.get(call_id).copied() {
             let turn = &mut self.turns[turn_idx];
             if let Some(inv) = turn.tool_uses.get_mut(tool_idx) {
@@ -669,9 +727,118 @@ impl<'a> Builder<'a> {
         if turn.role == Role::Assistant && turn.group_id.is_none() {
             turn.group_id = self.current_round_id.clone();
         }
-        self.kept
-            .push(!(turn.text.is_empty() && turn.thinking.is_none() && turn.tool_uses.is_empty()));
+        let kept = !(turn.text.is_empty() && turn.thinking.is_none() && turn.tool_uses.is_empty());
+        if kept {
+            // A turn whose source message carried no id is numbered by its
+            // position among the kept turns.
+            self.surviving += 1;
+            if turn.id.is_empty() {
+                turn.id = format!("codex-turn-{:04}", self.surviving);
+            }
+            self.item_ids.insert(turn.id.clone());
+            turn.parent_id = self.last_item_id.replace(turn.id.clone());
+            if let Some(fresh) = self.fresh.as_mut() {
+                fresh.push(Fresh::Turn(self.turns.len()));
+            }
+        }
+        if turn.role == Role::Assistant {
+            self.assistants.push(self.turns.len());
+        }
+        self.kept.push(kept);
+        self.turn_epoch.push(self.epoch);
         self.turns.push(turn);
+    }
+
+    /// What was pushed since the last call, in rollout order.
+    pub(crate) fn take_fresh(&mut self) -> Vec<Fresh> {
+        self.fresh.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The turn at `idx` as [`Self::finish`] would give it now.
+    pub(crate) fn render(&self, idx: usize) -> Turn {
+        let mut turn = self.turns[idx].clone();
+        turn.delegations = turn
+            .tool_uses
+            .iter()
+            .filter_map(ToolInvocation::as_delegation)
+            .collect();
+        if turn.role != Role::Assistant {
+            return turn;
+        }
+        // `finalize_usage`, for this turn: spend still waiting for an
+        // assistant turn lands on the last one, and a run of assistant
+        // turns sharing a group carries its total on its last turn.
+        let last = self.assistants.last().copied();
+        let attributed = |i: usize| {
+            let mut a = self.turns[i].attributed_token_usage.clone();
+            if Some(i) == last
+                && let Some(pending) = &self.pending_attributed
+            {
+                add_usage(a.get_or_insert_with(TokenUsage::default), pending);
+            }
+            a
+        };
+        turn.attributed_token_usage = attributed(idx);
+        let Ok(at) = self.assistants.binary_search(&idx) else {
+            return turn;
+        };
+        let group = &self.turns[idx].group_id;
+        if group.is_some()
+            && self
+                .assistants
+                .get(at + 1)
+                .is_some_and(|&next| &self.turns[next].group_id == group)
+        {
+            return turn;
+        }
+        let mut start = at;
+        if group.is_some() {
+            while start > 0 && &self.turns[self.assistants[start - 1]].group_id == group {
+                start -= 1;
+            }
+        }
+        let mut total: Option<TokenUsage> = None;
+        for &i in &self.assistants[start..=at] {
+            if let Some(a) = attributed(i) {
+                add_usage(total.get_or_insert_with(TokenUsage::default), &a);
+            }
+        }
+        if total.is_some() {
+            turn.token_usage = total;
+        }
+        turn
+    }
+
+    /// Whether a line still to come can change the turn at `idx`: it is
+    /// the last assistant turn (spend and calls land there) or the last
+    /// turn, its round is still on (a command's or a patch's end comes
+    /// after its output), or a call on it has no output yet or background
+    /// work still running.
+    pub(crate) fn can_change(&self, idx: usize) -> bool {
+        if self.assistants.last() == Some(&idx)
+            || idx + 1 == self.turns.len()
+            || self.turn_epoch[idx] == self.epoch
+        {
+            return true;
+        }
+        self.turns[idx].tool_uses.iter().any(|call| {
+            call.result.is_none() || call.background.as_ref().is_some_and(|w| w.may_be_running())
+        })
+    }
+
+    /// Let go of the turn at `idx`, which can no longer change: keep only
+    /// what the turns after it are folded with (its role, group and spend),
+    /// and forget its calls, so a late record for one is not read.
+    pub(crate) fn release(&mut self, idx: usize) {
+        let turn = &mut self.turns[idx];
+        for call in turn.tool_uses.drain(..) {
+            self.call_index.remove(&call.id);
+        }
+        turn.text = String::new();
+        turn.thinking = None;
+        turn.environment = None;
+        turn.file_mutations = Vec::new();
+        turn.delegations = Vec::new();
     }
 
     fn drain_pending_onto(&mut self, turn: &mut Turn) {
@@ -728,6 +895,7 @@ impl<'a> Builder<'a> {
             return;
         }
         self.current_round_id = Some(round_id.to_string());
+        self.epoch += 1;
     }
 
     /// Set each message group's total `token_usage` to the sum of its
@@ -1039,6 +1207,13 @@ fn data_from_value(v: &Value) -> HashMap<String, Value> {
 // ── ConversationProvider trait impl ────────────────────────────────
 
 impl ConversationProvider for CodexConvo {
+    /// Codex leaves `exec` cells, unified-exec processes and subagents
+    /// running past their calls, and records their ends; see
+    /// [`ToolInvocation::background`] and the crate's `background` module.
+    fn reports_background_work(&self) -> bool {
+        true
+    }
+
     fn list_conversations(&self, _project: &str) -> toolpath_convo::Result<Vec<String>> {
         let metas = self
             .list_sessions()

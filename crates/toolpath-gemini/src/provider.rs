@@ -14,8 +14,8 @@ use crate::types::{ChatFile, Conversation, GeminiMessage, GeminiRole, Thought, T
 use serde_json::Value;
 use toolpath_convo::{
     ConversationMeta, ConversationProvider, ConversationView, ConvoError, DelegatedWork,
-    EnvironmentSnapshot, Item, Role, TokenUsage, ToolCategory, ToolInvocation, ToolResult, Turn,
-    base_id,
+    EndRecording, EnvironmentSnapshot, Item, Role, TokenUsage, ToolCategory, ToolInvocation,
+    ToolResult, Turn, base_id,
 };
 
 // ── Role/tool mapping ────────────────────────────────────────────────
@@ -41,7 +41,9 @@ pub fn tool_category(name: &str) -> Option<ToolCategory> {
         "write_file" | "replace" | "edit" => Some(ToolCategory::FileWrite),
         "run_shell_command" => Some(ToolCategory::Shell),
         "web_fetch" | "google_web_search" => Some(ToolCategory::Network),
-        "task" | "activate_skill" | "invoke_agent" => Some(ToolCategory::Delegation),
+        // `activate_skill` loads a skill's instructions into the context:
+        // no other model runs, so it is no delegation.
+        "task" | "invoke_agent" => Some(ToolCategory::Delegation),
         _ => None,
     }
 }
@@ -365,7 +367,10 @@ fn first_user_text(chat: &ChatFile) -> Option<String> {
 
 // ── Conversation → View ──────────────────────────────────────────────
 
-fn conversation_to_view(convo: &Conversation) -> ConversationView {
+pub(crate) fn conversation_to_view(
+    convo: &Conversation,
+    recording: EndRecording,
+) -> ConversationView {
     let working_dir: Option<String> = convo.project_path.clone().or_else(|| {
         convo
             .main
@@ -407,6 +412,8 @@ fn conversation_to_view(convo: &Conversation) -> ConversationView {
 
         turns.push(turn);
     }
+
+    crate::background::fill(&mut turns, recording);
 
     // Leftover sub-agents (no matching task invocation) attach to the
     // last assistant turn, or get dropped if there is none.
@@ -597,7 +604,17 @@ pub(crate) fn file_path_from_args(args: &Value) -> Option<String> {
 
 /// Convert a Gemini [`Conversation`] into a [`ConversationView`].
 pub fn to_view(convo: &Conversation) -> ConversationView {
-    conversation_to_view(convo)
+    conversation_to_view(convo, EndRecording::Unknown)
+}
+
+/// Whether this machine's Gemini settings make the CLI write a background
+/// command's end into the chat, for a session of `project`.
+pub(crate) fn shell_end_recording(manager: &GeminiConvo, project: Option<&str>) -> EndRecording {
+    let dir = manager.resolver().gemini_dir().ok();
+    crate::background::completion_recording(&crate::background::settings_files(
+        dir.as_deref(),
+        project,
+    ))
 }
 
 /// Convert a single [`GeminiMessage`] into a [`Turn`]. Does not perform
@@ -609,6 +626,13 @@ pub fn to_turn(msg: &GeminiMessage) -> Turn {
 // ── Trait impls ──────────────────────────────────────────────────────
 
 impl ConversationProvider for GeminiConvo {
+    /// Gemini delegates synchronously, so a delegation is never left
+    /// running; a shell command can be, and is read with its end where the
+    /// chat records one. See [`ToolInvocation::background`].
+    fn reports_background_work(&self) -> bool {
+        true
+    }
+
     fn list_conversations(&self, project: &str) -> toolpath_convo::Result<Vec<String>> {
         GeminiConvo::list_conversations(self, project)
             .map_err(|e| ConvoError::Provider(e.to_string()))
@@ -622,7 +646,8 @@ impl ConversationProvider for GeminiConvo {
         let convo = self
             .read_conversation(project, conversation_id)
             .map_err(|e| ConvoError::Provider(e.to_string()))?;
-        let view = conversation_to_view(&convo);
+        let recording = shell_end_recording(self, convo.project_path.as_deref().or(Some(project)));
+        let view = conversation_to_view(&convo, recording);
         Ok(view)
     }
 
@@ -739,10 +764,7 @@ mod tests {
         );
         assert_eq!(tool_category("web_fetch"), Some(ToolCategory::Network));
         assert_eq!(tool_category("task"), Some(ToolCategory::Delegation));
-        assert_eq!(
-            tool_category("activate_skill"),
-            Some(ToolCategory::Delegation)
-        );
+        assert_eq!(tool_category("activate_skill"), None);
         assert_eq!(tool_category("unknown"), None);
     }
 

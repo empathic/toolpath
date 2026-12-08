@@ -57,6 +57,16 @@ The forward pipeline is `EventReader::read_session_dir` → `provider::to_view`
 toolpath's `ToolCategory` ontology, and — for file writes whose args carry full
 content — a `raw` unified-diff perspective.
 
+## Watching a session
+
+`ConversationWatcher` follows a live session: each poll reads only the lines
+appended to `events.jsonl` since the last, runs them through the same fold as
+`to_view`, and returns new turns as `WatcherEvent::Turn` and changed ones (a
+late tool result, a finished sub-agent) as `WatcherEvent::TurnUpdated`, so a
+consumer replacing turns by id ends up with what a whole read gives. It
+implements `toolpath_convo::ConversationWatcher`; `reports_background_work()`
+is `false` (no background launch or end has been seen in a Copilot session).
+
 ## Status & limitations
 
 - **Both directions.** Forward (`path p import/list/show copilot`, `path share`)
