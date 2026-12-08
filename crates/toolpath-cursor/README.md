@@ -72,7 +72,8 @@ let path = derive_path(&session, &DeriveConfig::default());
 
 `ConversationWatcher` follows one composer in `state.vscdb`: a poll
 reads the composer header, its head and each bubble row's key, size and
-rowid (a rewrite takes a new rowid), then only the bubbles that are new,
+rowid (a rewrite with `INSERT`, as Cursor is assumed to write, takes a
+new rowid), then only the bubbles that are new,
 rewritten or still streaming or running, renders only those again, and
 sends `Turn`, `TurnUpdated` and `TurnRemoved` so a consumer holds what
 `load_conversation` gives. Cursor reports no background work

@@ -187,9 +187,11 @@ impl DbReader {
     /// bytes, rowid)`, in row order (the order [`Self::load_session`] meets
     /// its leftovers in). A range over the key index: no bubble body is
     /// read, since `octet_length` takes the size from the record header and
-    /// the index holds the rowid. A row written again (`INSERT`, which the
-    /// table's `ON CONFLICT REPLACE` turns into a delete and an insert)
-    /// takes a new rowid.
+    /// the index holds the rowid. A row written again with `INSERT` (which
+    /// the table's `ON CONFLICT REPLACE` turns into a delete and an insert)
+    /// takes a new rowid; one changed with `UPDATE` keeps it. Which Cursor
+    /// does is assumed (`INSERT`, as VS Code writes `ItemTable`), not
+    /// verified.
     pub(crate) fn bubble_rows(&self, composer_id: &str) -> Result<Vec<(String, i64, i64)>> {
         let lo = format!("{BUBBLE_PREFIX}{composer_id}:");
         let hi = format!("{BUBBLE_PREFIX}{composer_id};");

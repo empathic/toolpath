@@ -209,20 +209,23 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
 - **`toolpath-cursor`**: `ConversationWatcher` follows one composer in
   `state.vscdb`: a poll reads the composer header, its head, and each
   bubble row's key, size and rowid, then only bubbles that are new,
-  rewritten (Cursor's writes replace the row, which takes a new rowid, so
-  a rewrite at the same size shows too), or still streaming or running.
+  rewritten (an `INSERT` into the `ON CONFLICT REPLACE` table takes a new
+  rowid, so a rewrite at the same size shows too; that Cursor writes with
+  `INSERT`, as VS Code writes `ItemTable`, is assumed, not verified, and
+  if wrong only the old same-size gap comes back), or still streaming or
+  running.
   A whole read and the watcher share the code that renders each bubble on
   its own and places the results (fanned-out calls, system text,
   parents); the watcher renders again only the bubbles it read again and
   puts together and sends only the turns whose fingerprint (their
   bubbles' hashes and parent) changed, so a changed poll no longer
   rebuilds and hashes the whole view (on 6000 bubbles, a streaming poll
-  34 → 9.5 ms). It keeps each bubble once and only the blobs the
+  26 → 7.4 ms; `tests/watcher_bench.rs`, ignored by default). It keeps each bubble once and only the blobs the
   composer still names. A deleted bubble's turn is sent as
   `TurnRemoved`; a poll that fails keeps no row it read. A settled
   bubble updated in place by a writer that keeps the rowid (`UPDATE`;
-  Cursor does not) at exactly its old size is missed (pinned by a
-  test).
+  assumed not Cursor's way) at exactly its old size is missed (pinned by
+  a test).
   `reports_background_work()` is `false`: background terminals and
   subagents have not been seen stored.
 - **`toolpath-copilot`**: `ConversationWatcher` reads only the lines

@@ -439,9 +439,9 @@ fn reset_sends_every_turn_again() {
     assert_eq!(again.turns, s.whole());
 }
 
-/// An old, settled bubble rewritten at exactly its old size is seen: the
-/// write replaces its row, which takes a new rowid, and the poll reads the
-/// rowid with the size. Only the rewritten bubble's body is read.
+/// An old, settled bubble rewritten at exactly its old size with `INSERT`
+/// (as Cursor is assumed to write) is seen: the write replaces its row,
+/// which takes a new rowid, and the poll reads the rowid with the size. Only the rewritten bubble's body is read.
 #[test]
 fn a_settled_bubble_rewritten_at_the_same_size_is_seen() {
     let mut s = Store::new(false);
@@ -463,9 +463,10 @@ fn a_settled_bubble_rewritten_at_the_same_size_is_seen() {
 
 /// A pinned limit: a writer that updates a settled row in place (`UPDATE`,
 /// which keeps the rowid) at exactly its old size is not seen until the
-/// row changes size or is written again. Cursor writes rows with `INSERT`
-/// into a table declared `ON CONFLICT REPLACE`, as VS Code writes its
-/// `ItemTable`.
+/// row changes size or is written again. We assume Cursor writes rows with
+/// `INSERT` into its table declared `ON CONFLICT REPLACE`, as VS Code
+/// writes `ItemTable`; that is not verified, and if Cursor wrote this way
+/// this pinned case would be the same gap a size-only watcher had.
 #[test]
 fn a_settled_bubble_updated_in_place_at_the_same_size_is_not_seen() {
     let mut s = Store::new(false);

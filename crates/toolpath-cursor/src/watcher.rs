@@ -8,10 +8,14 @@
 //! from `running` to `completed` with its result. Nothing is appended and
 //! no row carries a version or a write time, so the watcher cannot ask
 //! the store for "what changed since"; it keeps the parsed rows and asks
-//! only for what may have. What it has is SQLite's rowid: Cursor writes a
-//! row with `INSERT` into a table declared `ON CONFLICT REPLACE`, which
-//! deletes the old row and inserts a new one under a new rowid, so a
-//! rewritten row shows in the key index even at its old size.
+//! only for what may have. What it has is SQLite's rowid. The table is
+//! declared `ON CONFLICT REPLACE`, as VS Code declares `ItemTable`, and
+//! VS Code writes that table with a plain `INSERT`; we assume Cursor writes
+//! `cursorDiskKV` the same way (not verified against Cursor's code). An
+//! `INSERT` deletes the old row and inserts a new one under a new rowid, so
+//! a rewritten row shows in the key index even at its old size. Were the
+//! assumption wrong, the one thing lost is a settled bubble rewritten at
+//! exactly its old size: the gap a size-only watcher had.
 //!
 //! # What a poll reads
 //!
@@ -73,8 +77,8 @@
 //! - A bubble other than the last, not an unfinished tool call, that a
 //!   writer updates in place (`UPDATE`, keeping its rowid) at exactly its
 //!   old size is not seen until its size or rowid changes or the watcher
-//!   is [`reset`](ConversationWatcher::reset). Cursor does not write that
-//!   way.
+//!   is [`reset`](ConversationWatcher::reset). We assume Cursor does not
+//!   write that way (see above).
 //! - A turn a whole read no longer gives (a bubble deleted, an undo) is sent
 //!   as [`WatcherEvent::TurnRemoved`].
 //! - A poll that fails part way keeps none of the rows it read; the next

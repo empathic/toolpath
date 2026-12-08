@@ -864,11 +864,25 @@ source. Suggested mapping into `ConversationView` + `toolpath::v1::Path`:
 `store.db` is not watched). Nothing in the bubble store is appended:
 rows are rewritten in place and carry no version or write time, so the
 watcher keeps the rows it parsed and, in one read transaction per poll,
-asks only for what may have changed. Cursor writes a row with `INSERT`
-into a table declared `ON CONFLICT REPLACE` (as VS Code writes
-`ItemTable`), which deletes the old row and inserts the new one under a
-new SQLite rowid (checked: the rowid changes even for the table's newest
-row), so the rowid serves as the row's version:
+asks only for what may have changed. The table is declared `ON CONFLICT
+REPLACE`, as VS Code declares `ItemTable`, which VS Code writes with a
+plain `INSERT`; we **assume, without having verified it in Cursor's
+code**, that Cursor writes `cursorDiskKV` the same way. An `INSERT` into
+such a table deletes the old row and inserts the new one under a new
+SQLite rowid (checked against SQLite: the rowid changes even for the
+table's newest row), so the rowid serves as the row's version. To check
+the assumption, look in the workbench bundle for how `cursorDiskKV` is
+written:
+
+```sh
+grep -oE '.{0,80}cursorDiskKV.{0,80}' \
+  '/Applications/Cursor.app/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js' \
+  | sort -u
+```
+
+If Cursor wrote with `UPDATE` instead, the rowid would not change and
+the watcher would be back to the old gap (a settled bubble rewritten at
+exactly its old size is missed), nothing worse. A poll reads:
 
 1. `composerData:<id>` by key, compared as text with the last poll's.
 2. The head: its `composerHeaders` row by key (Cursor 3.24+); else the
@@ -904,10 +918,12 @@ Every piece is kept, since any bubble can be rewritten and a turn
 depends on its neighbours.
 
 On a synthetic composer of 6000 bubbles (~2 KB each), a poll that
-re-reads one streaming bubble went from 34 ms to 9.5 ms and one that
-appends a bubble from 36 ms to 12 ms (minimums over 50 polls on a loaded
-machine; an idle poll is 8–10 ms either way, mostly the header row and
-the key range).
+re-reads one streaming bubble went from 26 ms to 7.4 ms and one that
+appends a bubble from 26 ms to 12 ms (minimums over 50 polls; an idle
+poll is 6–8 ms either way, mostly the header row and the key range).
+The benchmark is `crates/toolpath-cursor/tests/watcher_bench.rs`, an
+ignored test: `cargo test --release -p toolpath-cursor --test
+watcher_bench -- --ignored --nocapture`.
 
 A turn a whole read stops giving (a deleted bubble, an undo) is sent as
 `TurnRemoved`. The watcher keeps each parsed bubble once, and only the
@@ -916,7 +932,7 @@ poll that fails keeps none of the rows it read; the next reads the
 composer whole and sends only what differs from what was sent.
 
 Limits: an older settled bubble updated in place (`UPDATE`, which keeps
-the rowid; Cursor does not write that way) at exactly its old size is
+the rowid; assumed not to be how Cursor writes) at exactly its old size is
 missed until its size or rowid changes (or `reset`); a turn a rewrite
 places before turns already sent arrives after them.
 
