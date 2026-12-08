@@ -852,8 +852,9 @@ They are trees in the same snapshot repository as the older tables'
 (`snapshot/<project-id>/<hash(worktree)>`, `snapshot.ts`).
 `toolpath-opencode` diffs them exactly as it diffs the older tables' step
 snapshots: from the snapshot the previous assistant message ended on
-(`end`, else `start`) — this message's `start` for the first — to this
-message's last, through the same resolution of the repository from the
+(`end`, else `start`) — this message's `start` for the first, or when the
+repository does not hold that snapshot (one written in another
+repository) — to this message's last, through the same resolution of the repository from the
 session's `project_id` and `directory`.
 
 In both schemas, each file-writing call (`write`, `edit`, `multiedit`,

@@ -149,7 +149,9 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   derived document. `ConversationView.files_changed` and the document's
   `meta.files_changed` now name each file once, relative. A migrated
   session's document is therefore 05aae5c7's with exactly those changes
-  (`tests/migrated_store.rs` pins the difference). Content items are read part rows first, then inline content, as
+  (`tests/migrated_store.rs` pins the difference). A turn whose previous
+  snapshot the repository does not hold is diffed from its own first
+  snapshot rather than not at all. Content items are read part rows first, then inline content, as
   opencode's `withParts` does. A watcher on a session in the older tables
   follows it into the current schema when opencode copies it there. `ConversationWatcher`
   for one session: each poll, in one read transaction with a 2 s busy

@@ -235,7 +235,8 @@ fn the_expected_document_is_the_baseline_with_attribution_fixed() {
 /// A session of the current schema alone: each file-writing call is
 /// attributed the snapshot diff's change of the file it names, whether it
 /// names it by absolute or relative path; a read makes no change; a write
-/// the diff does not cover (a gitignored path) gets one from the call.
+/// the diff does not cover (a gitignored path) gets one from the call. A
+/// previous snapshot the repository does not hold is skipped.
 #[test]
 fn current_schema_calls_are_attributed_their_snapshot_diffs() {
     let store = Store::new(|s| s);
@@ -253,6 +254,17 @@ fn current_schema_calls_are_attributed_their_snapshot_diffs() {
             "c1",
             "user",
             serde_json::json!({"text": "go", "time": {"created": 1}}).to_string(),
+        ),
+        // Its snapshot is in no repository here (one the session moved
+        // from): the next diff starts from that message's own `start`.
+        (
+            "c1b",
+            "assistant",
+            assistant(
+                vec![],
+                "dead00000000000000000000000000000000beef",
+                "dead00000000000000000000000000000000beef",
+            ),
         ),
         (
             "c2",

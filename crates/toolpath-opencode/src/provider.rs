@@ -704,8 +704,8 @@ impl<'a> Builder<'a> {
 
 /// An assistant turn's file mutations, for either schema: the snapshot
 /// repository's diff from the snapshot the previous assistant turn ended
-/// on (`prev_snapshot`; this turn's first snapshot when there is none) to
-/// the last one this turn names.
+/// on (`prev_snapshot`; this turn's first snapshot when there is none, or
+/// when the repository does not hold it) to the last one this turn names.
 /// Each file-writing call (`ToolCategory::FileWrite`) is matched to the
 /// diff's change of the file it names (its path taken relative to
 /// `working_dir`, as the derived document keys it) and attributed to it;
@@ -724,7 +724,13 @@ pub(crate) fn turn_mutations(
 
     // Snapshot diff (when repo + pair available).
     if let (Some(repo), Some(first), Some(last)) = (repo, snapshots.first(), snapshots.last()) {
-        let before = prev_snapshot.clone().unwrap_or_else(|| first.clone());
+        let mut before = prev_snapshot.clone().unwrap_or_else(|| first.clone());
+        // The snapshot an earlier turn ended on may live in another
+        // repository (a session moved, a migrated session re-homed):
+        // this turn's own first snapshot is then where it starts.
+        if before != *first && repo.revparse_single(&before).is_err() {
+            before = first.clone();
+        }
         let after = last.clone();
         *prev_snapshot = Some(after.clone());
         if before != after {
