@@ -432,8 +432,10 @@ mod tests {
 /// A fingerprint of one message's rows: its own `time_updated`, and its
 /// part rows' count, newest `time_updated` and sum of `time_updated`.
 /// opencode stamps a row on every write, so a write to any of them changes
-/// it, whatever the stamp is (only a second write in the same millisecond
-/// as the last does not).
+/// it whatever the stamp is, except a write that keeps its row's stamp (a
+/// second write in the same millisecond) or two writes to one message's
+/// parts whose stamp changes cancel out in the sum with the count and the
+/// newest stamp unchanged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Print {
     pub message: i64,

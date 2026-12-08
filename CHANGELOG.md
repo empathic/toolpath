@@ -167,7 +167,10 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   are new, changed or gone, and once more on the next poll a message that
   changed (a second write in the same millisecond keeps a stamp); stamps
   are compared only for equality, so a row rewritten with an old stamp,
-  or after the clock stepped back, is found; a message reverted away is sent as `TurnRemoved`, and a poll that
+  or after the clock stepped back, is found (missed: a same-millisecond
+  rewrite committed a poll late, and two writes to one message's parts
+  whose stamp changes cancel out in the sum, which takes stamps from the
+  same few milliseconds or a clock stepped back); a message reverted away is sent as `TurnRemoved`, and a poll that
   fails keeps nothing it read. Background work: `task` runs in the
   background (older schema); subagents, background shell commands and
   jobs — Code Mode scripts started in or moved to the background, image

@@ -947,10 +947,10 @@ a new stamp). A poll:
 - asks for every message of the session (`id`, its place, its own
   `time_updated`) and, grouped by message, its part rows' count, newest
   `time_updated` and sum of `time_updated`, selecting no `data`: a
-  fingerprint any write to the message or its parts changes, whatever
-  stamp it carries (stamps are compared only for equality, so a row
-  rewritten with an old stamp, or after the clock stepped back, is
-  found); a message gone or parts deleted (a revert) show there too;
+  fingerprint a write to the message or its parts changes whatever stamp
+  it carries (stamps are compared only for equality, so a row rewritten
+  with an old stamp, or after the clock stepped back, is found); a
+  message gone or parts deleted (a revert) show there too;
 - reloads the messages that are new or whose fingerprint or place
   changed, and once more on the next poll each message that changed (a
   second write in the same millisecond keeps a row's stamp), and renders
@@ -968,9 +968,14 @@ and part rows through their `session_id` indexes and reading each row's
 `time_updated` (it precedes `data`, so no `data` page is read): page walks
 over the session, decoding no JSON, as the stamp filter they replace did.
 An idle poll reloads no message. Between polls the watcher keeps a small
-record per message, not the turns. Limit: a row written twice in the
-same millisecond with the second write committed more than a poll after
-the first is missed (its fingerprint does not change).
+record per message, not the turns. Limits: A write leaves the fingerprint unchanged only if it keeps its row's
+stamp (a second write in the same millisecond) or if two rows of one
+message change in the same poll by stamps that cancel out in the sum and
+leave the count and newest stamp alone (one stamped back exactly as far
+as another forward, which takes stamps from the same few milliseconds or
+a clock stepped back); the first is caught by reading a changed message
+once more unless the second write commits more than a poll after the
+first; the second is missed.
 
 ## What a `toolpath-opencode` provider needs
 

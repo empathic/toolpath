@@ -78,7 +78,7 @@ typed `read_session` reads the older tables only.
 `ConversationWatcher` follows one session: each poll lists the session's
 messages with a fingerprint of their rows' stamps (no `data` read) and
 reads only the messages that are new, changed or gone, whatever their
-stamps, and a consumer that keeps the turns it is
+stamps (see the format doc for the writes a fingerprint can miss), and a consumer that keeps the turns it is
 sent (`Turn`, `TurnUpdated`, `TurnRemoved`) holds what a whole read
 gives. Work a call leaves running is in `ToolInvocation.background`
 (`reports_background_work()` is `true`): background `task` runs in the

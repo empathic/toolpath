@@ -21,8 +21,14 @@
 //!    place changed, or when it changed in the poll before (a second write
 //!    in the same millisecond keeps a row's stamp); a message gone, or one
 //!    whose parts were deleted (a revert), shows there too. Stamps are only
-//!    compared for equality, so a row rewritten with any stamp — older than
-//!    every other, or after the clock stepped back — is found.
+//!    compared for equality, so a row rewritten with an older stamp than
+//!    others, or after the clock stepped back, is found. The fingerprint
+//!    misses a write only when it keeps its row's stamp (a second write in
+//!    the same millisecond, which the read on the next poll catches unless
+//!    it commits a poll later), or when two rows of one message change in
+//!    one poll by stamps that cancel out in the sum while the count and the
+//!    newest stamp stay put (in practice, stamps from the same few
+//!    milliseconds, or a clock that stepped back).
 //! 2. Reloads each changed message and renders it through the same
 //!    per-message code a whole read runs.
 //! 3. Renders again any message whose rendering depends on what changed: a
