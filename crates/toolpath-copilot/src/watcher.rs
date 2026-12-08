@@ -1,15 +1,18 @@
 //! Follow a Copilot CLI session as it is written.
 //!
 //! `events.jsonl` is append-only, so a [`ConversationWatcher`] reads it from
-//! where the last poll stopped: each poll costs one `stat`, and a read of
-//! only the bytes appended since. A line is read once it is whole; a partial
+//! where the last poll stopped: each poll costs one `stat`, a read of the
+//! file's first bytes (up to 256, hashed to tell a replaced file), and a
+//! read of only the bytes appended since. A line is read once it is whole; a partial
 //! last line (the CLI mid-write) waits for the next poll. A file that is
 //! shorter than what was read, a different file at the same path (by
 //! device and inode on Unix, by creation time elsewhere), or one whose
 //! first bytes (up to 256, the start of `session.start`) changed, is read again
-//! from its start, and every turn is sent again as a
-//! [`WatcherEvent::Turn`] under the same id; a turn read before that the
-//! new file no longer has is sent as [`WatcherEvent::TurnRemoved`].
+//! from its start: a turn the consumer was sent before comes again as a
+//! [`WatcherEvent::TurnUpdated`] only when it changed (a `Turn` is only ever a
+//! turn's first sending), a new one as a [`WatcherEvent::Turn`], and a turn
+//! read before that the new file no longer has as a
+//! [`WatcherEvent::TurnRemoved`].
 //!
 //! The lines go through the same fold a whole read ([`crate::to_view`])
 //! runs, so a consumer that replaces its copy of each turn by id ends up
@@ -40,7 +43,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use crate::error::Result;
-use crate::provider::{CopilotConvo, Fold};
+use crate::provider::{CopilotConvo, Fold, turn_id};
 use crate::types::EventLine;
 use toolpath_convo::{ConversationEvent, WatcherEvent};
 
@@ -166,8 +169,12 @@ impl ConversationWatcher {
             || (self.identity.is_some() && self.identity != identity)
             || new_head
         {
+            // What the consumer holds stays known: a turn of the new file
+            // it already has comes as an update, and only when it differs.
             let before = std::mem::take(&mut self.ids);
+            let sent = std::mem::take(&mut self.sent);
             self.reset();
+            self.sent = sent;
             self.before_rewrite = Some(before);
         }
         self.identity = identity;
@@ -211,12 +218,15 @@ impl ConversationWatcher {
         self.emit(events.as_deref_mut());
         self.fold.release_settled();
         // A replaced file read again: the turns it no longer has are gone.
-        if let Some(before) = self.before_rewrite.take()
-            && let Some(events) = events
-        {
+        if let Some(before) = self.before_rewrite.take() {
             let mut gone: Vec<String> = before.difference(&self.ids).cloned().collect();
             gone.sort();
-            events.extend(gone.into_iter().map(WatcherEvent::TurnRemoved));
+            // A turn removed is new again if it comes back.
+            self.sent
+                .retain(|&k, _| gone.binary_search(&turn_id(k)).is_err());
+            if let Some(events) = events {
+                events.extend(gone.into_iter().map(WatcherEvent::TurnRemoved));
+            }
         }
         Ok(())
     }
@@ -227,7 +237,11 @@ impl ConversationWatcher {
         for (k, turn) in self.fold.visible() {
             // A turn sent since the file was last read from its start is
             // held by the consumer: a change to it is an update.
-            let known = !self.ids.insert(turn.id.clone());
+            let known = !self.ids.insert(turn.id.clone())
+                || self
+                    .before_rewrite
+                    .as_ref()
+                    .is_some_and(|before| before.contains(&turn.id));
             let shape = {
                 let mut h = DefaultHasher::new();
                 serde_json::to_string(&turn)
@@ -491,10 +505,9 @@ mod tests {
         w.poll().unwrap();
         fs::write(&path, format!("{START}\n{USER}\n")).unwrap();
         let events = w.poll().unwrap();
-        // The assistant turn the shorter file lacks is removed.
-        let removed: Vec<&str> = events.iter().filter_map(|e| e.removed()).collect();
-        assert_eq!(removed.len(), 1, "{events:?}");
-        assert_eq!(turns(&events)[0], ("turn", "t0".into()));
+        // The assistant turn the shorter file lacks is removed; the user
+        // turn, held by the consumer and unchanged, is not sent.
+        assert_eq!(turns(&events), [("removed", "t1".into())]);
         assert_eq!(w.seen_count(), 1);
     }
 
@@ -513,10 +526,10 @@ mod tests {
         .unwrap();
         fs::rename(&other, &path).unwrap();
         let events = w.poll().unwrap();
+        // The turn the consumer holds comes as an update; the new one as new.
         assert_eq!(
             turns(&events),
-            [("turn", "t0".into()), ("turn", "t1".into())],
-            "every turn sent again"
+            [("updated", "t0".into()), ("turn", "t1".into())]
         );
         assert_eq!(events[0].as_turn().unwrap().text, "yo");
     }
@@ -530,12 +543,50 @@ mod tests {
         // Truncated and written again (same inode), longer, with another
         // start: only its first bytes tell.
         let start = START.replace("15:28:00", "16:00:00");
-        fs::write(&path, format!("{start}\n{USER}\n{TURN}\n{CALL}\n")).unwrap();
+        fs::write(
+            &path,
+            format!("{start}\n{}\n{TURN}\n{CALL}\n", USER.replace("hi", "yo")),
+        )
+        .unwrap();
         let events = w.poll().unwrap();
         assert_eq!(
             turns(&events),
-            [("turn", "t0".into()), ("turn", "t1".into())]
+            [("updated", "t0".into()), ("turn", "t1".into())]
         );
+        assert_eq!(events[0].as_turn().unwrap().text, "yo");
+    }
+
+    #[test]
+    fn after_a_replacement_a_turn_is_sent_as_new_only_if_it_is() {
+        let (_t, mgr, path) = setup();
+        append(&path, &format!("{START}\n{USER}\n{TURN}\n{CALL}\n"));
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        let mut new: HashMap<String, usize> = HashMap::new();
+        let mut count = |events: Vec<WatcherEvent>| {
+            for e in events {
+                if let WatcherEvent::Turn(t) = e {
+                    *new.entry(t.id).or_default() += 1;
+                }
+            }
+        };
+        count(w.poll().unwrap());
+        // Replaced by a file with the same first turn, a changed second and
+        // a third.
+        let other = path.with_file_name("events.new");
+        let start = START.replace("15:28:00", "16:00:00");
+        fs::write(
+            &other,
+            format!("{start}\n{USER}\n{TURN}\n{CALL}\n{DONE}\n{END}\n{USER}\n"),
+        )
+        .unwrap();
+        fs::rename(&other, &path).unwrap();
+        let events = w.poll().unwrap();
+        assert_eq!(
+            turns(&events),
+            [("updated", "t1".into()), ("turn", "t2".into())]
+        );
+        count(events);
+        assert!(new.values().all(|&n| n == 1), "{new:?}");
     }
 
     #[test]

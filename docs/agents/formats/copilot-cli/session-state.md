@@ -105,8 +105,10 @@ start time) changed. The last covers what identity misses: Windows
 file-system tunneling gives a file renamed over another the old one's
 creation time, and a file truncated and written again keeps its inode.
 A replacement no shorter than what was read that starts with the very
-same bytes is not seen. It sends
-`TurnRemoved` for each turn read before that the new file no longer has. The lines go through the same fold as a whole read, so a consumer
+same bytes is not seen. Read again, a turn the consumer already has
+comes as `TurnUpdated` only when it changed (`Turn` is only ever a
+turn's first sending), and each turn read before that the new file no
+longer has as `TurnRemoved`. The lines go through the same fold as a whole read, so a consumer
 that replaces each turn by id converges on the whole read's turns. The
 watcher holds only the turns a later line can still change (the open
 assistant turn, a turn with a call that has no result yet or a sub-agent

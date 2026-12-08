@@ -233,7 +233,9 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   the open turn, turns awaiting results or a sub-agent's end, and the
   last assistant turn; a replaced file (a shorter one, another file at
   the path by device and inode on Unix or creation time elsewhere, or one
-  whose first 256 bytes changed) is read again, with `TurnRemoved` for the turns it no longer has. A
+  whose first 256 bytes changed) is read again: a turn the consumer has
+  comes as `TurnUpdated` only when it changed, `Turn` is only a turn's
+  first sending, and `TurnRemoved` goes for the turns it no longer has. A
   `subagent.completed` repeated after its turn was let go of is not kept.
   The default model is the first `session.start`'s, given up front as a
   whole read gives it: when lines before that line made turns, the

@@ -704,7 +704,7 @@ impl Fold {
 }
 
 /// A turn's id: its position among the turns a whole read shows.
-fn turn_id(position: usize) -> String {
+pub(crate) fn turn_id(position: usize) -> String {
     format!("t{position}")
 }
 
