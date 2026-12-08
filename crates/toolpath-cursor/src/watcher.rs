@@ -40,7 +40,7 @@
 //! A poll on a session that did not change costs steps 1–3 plus the
 //! bubbles of step 4: a few key lookups and one index range. When
 //! something changed, the turns are put together the way a whole read
-//! ([`session_to_view`]) puts them together, from what each bubble renders
+//! ([`session_to_view`](crate::session_to_view)) puts them together, from what each bubble renders
 //! to on its own (its *piece*, kept with a hash of its JSON) and the model
 //! history's outline. Only the pieces of the bubbles read again are
 //! rendered again (every piece when the composer's workspace or default
