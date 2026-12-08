@@ -136,7 +136,20 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   session derives the document it derived before the upgrade (JSON-equal,
   tested against the document toolpath 05aae5c7 derived), followed by
   what came after. A revert after the upgrade that reaches into the copied
-  rows is not seen. Content items are read part rows first, then inline content, as
+  rows is not seen. **Behaviour** (both schemas) — a turn's file changes
+  are attributed by tool category and path: only a file-writing call
+  (`ToolCategory::FileWrite`) is matched to the file its input names, its
+  path taken relative to the turn's working directory before it is
+  compared with the snapshot diff, and the diff's change of that file is
+  attributed to it (`tool_id`). Before, every call naming a file was:
+  each `read` (and any other call with a `filePath`) made a `file.write`
+  change with `operation: "touch"`, and an `edit`/`write` naming its file
+  by absolute path (as opencode does) never matched the diff's relative
+  path, so its tool-only change replaced the snapshot diff in the
+  derived document. `ConversationView.files_changed` and the document's
+  `meta.files_changed` now name each file once, relative. A migrated
+  session's document is therefore 05aae5c7's with exactly those changes
+  (`tests/migrated_store.rs` pins the difference). Content items are read part rows first, then inline content, as
   opencode's `withParts` does. A watcher on a session in the older tables
   follows it into the current schema when opencode copies it there. `ConversationWatcher`
   for one session: each poll, in one read transaction with a 2 s busy

@@ -650,7 +650,8 @@ impl<'a> Builder<'a> {
         //      (catches gitignored paths and the no-repo case).
         // A delegation-type tool call (`task`) is a delegation too, beside the `subtask` parts.
         delegations.extend(tool_uses.iter().filter_map(ToolInvocation::as_delegation));
-        let file_mutations = self.compute_turn_mutations(&snapshots, &tool_uses);
+        let file_mutations =
+            self.compute_turn_mutations(&snapshots, &tool_uses, &a.path.cwd.to_string_lossy());
 
         self.turns.push(Turn {
             provider: None,
@@ -689,12 +690,14 @@ impl<'a> Builder<'a> {
         &mut self,
         snapshots: &[String],
         tool_uses: &[ToolInvocation],
+        working_dir: &str,
     ) -> Vec<FileMutation> {
         turn_mutations(
             self.snapshot_repo,
             &mut self.prev_snapshot_after,
             snapshots,
             tool_uses,
+            Some(working_dir),
         )
     }
 }
@@ -702,17 +705,22 @@ impl<'a> Builder<'a> {
 /// An assistant turn's file mutations, for either schema: the snapshot
 /// repository's diff from the snapshot the previous assistant turn ended
 /// on (`prev_snapshot`; this turn's first snapshot when there is none) to
-/// the last one this turn names, then a tool-input-derived mutation for
-/// each file a call names that the diff does not cover (a gitignored path,
-/// no repository). Advances `prev_snapshot` to this turn's last snapshot.
+/// the last one this turn names.
+/// Each file-writing call (`ToolCategory::FileWrite`) is matched to the
+/// diff's change of the file it names (its path taken relative to
+/// `working_dir`, as the derived document keys it) and attributed to it;
+/// a file it names that the diff does not cover (a gitignored path, no
+/// repository) gets a change from the call alone. Reads, searches and
+/// other calls make none. Advances `prev_snapshot` to this turn's last
+/// snapshot.
 pub(crate) fn turn_mutations(
     repo: Option<&git2::Repository>,
     prev_snapshot: &mut Option<String>,
     snapshots: &[String],
     tool_uses: &[ToolInvocation],
+    working_dir: Option<&str>,
 ) -> Vec<FileMutation> {
     let mut out: Vec<FileMutation> = Vec::new();
-    let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // Snapshot diff (when repo + pair available).
     if let (Some(repo), Some(first), Some(last)) = (repo, snapshots.first(), snapshots.last()) {
@@ -721,12 +729,7 @@ pub(crate) fn turn_mutations(
         *prev_snapshot = Some(after.clone());
         if before != after {
             match diff_trees(repo, &before, &after) {
-                Ok(mutations) => {
-                    for fm in mutations {
-                        covered.insert(fm.path.clone());
-                        out.push(fm);
-                    }
-                }
+                Ok(mutations) => out.extend(mutations),
                 Err(e) => {
                     eprintln!(
                         "Warning: snapshot diff {}..{} failed: {}",
@@ -743,27 +746,29 @@ pub(crate) fn turn_mutations(
         *prev_snapshot = Some(last.clone());
     }
 
-    // Tool-input fallback for file-write tools whose paths aren't
-    // already covered by a snapshot-diff mutation.
+    // Each file-writing call: the diff's change of its file, attributed
+    // to it, or a change from its input when the diff has none.
     for tu in tool_uses {
-        // Only tools that write: read, list, glob and grep also carry a
-        // path-shaped input, but they change nothing (a directory even).
-        if tool_category(&tu.name) != Some(ToolCategory::FileWrite) {
+        if tu.category != Some(ToolCategory::FileWrite) {
             continue;
         }
         let Some(path) = tool_input_file_path(tu) else {
             continue;
         };
-        if covered.contains(&path) {
-            continue;
+        let path = toolpath_convo::derive::normalize_artifact_path(&path, working_dir);
+        match out.iter_mut().find(|m| m.path == path) {
+            Some(m) => {
+                if m.tool_id.is_none() {
+                    m.tool_id = Some(tu.id.clone());
+                }
+            }
+            None => out.push(FileMutation {
+                path,
+                tool_id: Some(tu.id.clone()),
+                operation: Some(tool_to_operation(&tu.name).to_string()),
+                ..Default::default()
+            }),
         }
-        covered.insert(path.clone());
-        out.push(FileMutation {
-            path,
-            tool_id: Some(tu.id.clone()),
-            operation: Some(tool_to_operation(&tu.name).to_string()),
-            ..Default::default()
-        });
     }
 
     out
@@ -1235,7 +1240,8 @@ mod tests {
     fn files_changed_from_tool_input() {
         let (_t, mgr) = setup(BASIC_SQL);
         let view = to_view(&mgr.read_session("ses_x").unwrap());
-        assert_eq!(view.files_changed, vec!["/tmp/proj/main.cpp".to_string()]);
+        // Relative to the turn's working directory, as the document keys it.
+        assert_eq!(view.files_changed, vec!["main.cpp".to_string()]);
     }
 
     #[test]
@@ -1265,7 +1271,8 @@ mod tests {
             .iter()
             .map(|m| (m.path.as_str(), m.operation.as_deref()))
             .collect();
-        assert_eq!(paths, vec![("/p/out.txt", Some("add"))]);
+        // Normalised against the session directory, as every mutation path is.
+        assert_eq!(paths, vec![("out.txt", Some("add"))]);
     }
 
     #[test]

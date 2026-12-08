@@ -403,8 +403,13 @@ pub(crate) fn render(
                 .filter_map(ToolInvocation::as_delegation)
                 .collect();
             let mut prev = prev_snapshot;
-            t.file_mutations =
-                crate::provider::turn_mutations(repo, &mut prev, &snapshots(row), &t.tool_uses);
+            t.file_mutations = crate::provider::turn_mutations(
+                repo,
+                &mut prev,
+                &snapshots(row),
+                &t.tool_uses,
+                Some(&session.directory),
+            );
             Rendered::Turn(Box::new(t))
         }
         other => Rendered::Event(ConversationEvent {

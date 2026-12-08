@@ -854,8 +854,18 @@ They are trees in the same snapshot repository as the older tables'
 snapshots: from the snapshot the previous assistant message ended on
 (`end`, else `start`) — this message's `start` for the first — to this
 message's last, through the same resolution of the repository from the
-session's `project_id` and `directory`, then a tool-input-derived change
-for each file a call names that the diff does not cover.
+session's `project_id` and `directory`.
+
+In both schemas, each file-writing call (`write`, `edit`, `multiedit`,
+`patch`, `delete`: `ToolCategory::FileWrite`) is matched to the diff's
+change of the file its input names (`filePath`, `file_path` or `path`,
+absolute or relative, taken relative to the turn's working directory as
+the derived document keys files) and that change is attributed to it
+(`tool_id`); a file it names that the diff does not cover (a gitignored
+path, no snapshot repository) gets a change from the call alone
+(`operation` from the tool: `write` → `add`, `edit` → `update`). Reads,
+searches, listings and shell calls make no change of their own; what a
+shell command wrote shows in the diff, unattributed.
 
 ### Migrated sessions
 

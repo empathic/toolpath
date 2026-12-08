@@ -18,11 +18,11 @@
         "opencode://ses_mig": {
           "structural": {
             "type": "conversation.append",
+            "role": "user",
+            "text": "Fix the greeting in hello.txt.",
             "environment": {
               "working_dir": "/work/demo"
-            },
-            "text": "Fix the greeting in hello.txt.",
-            "role": "user"
+            }
           }
         }
       }
@@ -41,6 +41,11 @@
           "structural": {
             "type": "conversation.append",
             "thinking": "Read it first.",
+            "environment": {
+              "working_dir": "/work/demo"
+            },
+            "text": "",
+            "stop_reason": "tool-calls",
             "tool_uses": [
               {
                 "category": "file_read",
@@ -55,6 +60,7 @@
                 }
               }
             ],
+            "role": "assistant",
             "token_usage": {
               "breakdowns": {
                 "output": {
@@ -63,21 +69,7 @@
               },
               "input_tokens": 100,
               "output_tokens": 25
-            },
-            "environment": {
-              "working_dir": "/work/demo"
-            },
-            "stop_reason": "tool-calls",
-            "text": "",
-            "role": "assistant"
-          }
-        },
-        "hello.txt": {
-          "structural": {
-            "type": "file.write",
-            "tool": "read",
-            "operation": "touch",
-            "tool_id": "call_read"
+            }
           }
         }
       }
@@ -95,11 +87,6 @@
         "opencode://ses_mig": {
           "structural": {
             "type": "conversation.append",
-            "token_usage": {
-              "cache_read_tokens": 100,
-              "input_tokens": 20,
-              "output_tokens": 30
-            },
             "environment": {
               "working_dir": "/work/demo"
             },
@@ -121,15 +108,21 @@
             ],
             "role": "assistant",
             "text": "",
+            "token_usage": {
+              "cache_read_tokens": 100,
+              "input_tokens": 20,
+              "output_tokens": 30
+            },
             "stop_reason": "tool-calls"
           }
         },
         "hello.txt": {
+          "raw": "diff --git a/hello.txt b/hello.txt\nindex ce01362..4b5fa63 100644\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+hello, world\n",
           "structural": {
             "type": "file.write",
             "tool": "edit",
-            "operation": "update",
-            "tool_id": "call_edit"
+            "tool_id": "call_edit",
+            "operation": "update"
           }
         }
       }
@@ -147,16 +140,16 @@
         "opencode://ses_mig": {
           "structural": {
             "type": "conversation.append",
-            "text": "Fixed the greeting.",
             "environment": {
               "working_dir": "/work/demo"
             },
-            "role": "assistant",
             "token_usage": {
               "cache_read_tokens": 150,
               "input_tokens": 5,
               "output_tokens": 10
             },
+            "text": "Fixed the greeting.",
+            "role": "assistant",
             "stop_reason": "stop"
           }
         }
@@ -172,10 +165,10 @@
         "opencode://ses_mig": {
           "structural": {
             "type": "conversation.append",
-            "role": "user",
             "environment": {
               "working_dir": "/work/demo"
             },
+            "role": "user",
             "text": "Now write the build output, and a note."
           }
         }
@@ -191,26 +184,23 @@
         "timestamp": "1970-01-01T00:00:01.210+00:00"
       },
       "change": {
+        "notes.md": {
+          "raw": "diff --git a/notes.md b/notes.md\nnew file mode 100644\nindex 0000000..519dd58\n--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1 @@\n+note\n",
+          "structural": {
+            "type": "file.write",
+            "operation": "add"
+          }
+        },
         "opencode://ses_mig": {
           "structural": {
             "type": "conversation.append",
-            "token_usage": {
-              "breakdowns": {
-                "output": {
-                  "reasoning": 12
-                }
-              },
-              "cache_read_tokens": 160,
-              "cache_write_tokens": 8,
-              "input_tokens": 40,
-              "output_tokens": 72
-            },
+            "stop_reason": "tool-calls",
             "environment": {
               "working_dir": "/work/demo"
             },
-            "text": "",
             "thinking": "build/ is ignored; the note is not.",
-            "stop_reason": "tool-calls",
+            "role": "assistant",
+            "text": "",
             "tool_uses": [
               {
                 "category": "file_write",
@@ -239,14 +229,17 @@
                 }
               }
             ],
-            "role": "assistant"
-          }
-        },
-        "notes.md": {
-          "raw": "diff --git a/notes.md b/notes.md\nnew file mode 100644\nindex 0000000..519dd58\n--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1 @@\n+note\n",
-          "structural": {
-            "type": "file.write",
-            "operation": "add"
+            "token_usage": {
+              "breakdowns": {
+                "output": {
+                  "reasoning": 12
+                }
+              },
+              "cache_read_tokens": 160,
+              "cache_write_tokens": 8,
+              "input_tokens": 40,
+              "output_tokens": 72
+            }
           }
         },
         "build/out.txt": {
@@ -272,17 +265,17 @@
         "opencode://ses_mig": {
           "structural": {
             "type": "conversation.append",
-            "role": "assistant",
             "environment": {
               "working_dir": "/work/demo"
             },
             "text": "Done.",
+            "role": "assistant",
+            "stop_reason": "stop",
             "token_usage": {
               "cache_read_tokens": 220,
               "input_tokens": 6,
               "output_tokens": 3
-            },
-            "stop_reason": "stop"
+            }
           }
         }
       }
@@ -302,10 +295,9 @@
       }
     },
     "files_changed": [
-      "/work/demo/hello.txt",
       "hello.txt",
       "notes.md",
-      "/work/demo/build/out.txt"
+      "build/out.txt"
     ],
     "producer": {
       "name": "opencode",

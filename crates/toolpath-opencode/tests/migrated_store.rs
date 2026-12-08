@@ -4,14 +4,23 @@
 //! `fixtures/migrated_store.sql` is a store opencode migrated: one session
 //! in the older `session` / `message` / `part` tables with snapshots, and
 //! the copy opencode's migration wrote of it into `session_v2` /
-//! `session_message`. `fixtures/migrated_store.expected.json` is what
-//! toolpath 05aae5c7 (before the current schema was read) derived from the
-//! older tables, with the same snapshot repository: its own
-//! `derive_path_with_resolver`, as path-cli called it then: that commit's
-//! workspace, checked out outside the repository, ran a 40-line example
-//! that builds this same store and snapshot repository and prints
-//! `serde_json::to_string_pretty(&path)`. The fixture is opencode's
-//! migration (`transformSession`) applied by hand to the older rows.
+//! `session_message`. The fixture is opencode's migration
+//! (`transformSession`) applied by hand to the older rows.
+//!
+//! `fixtures/migrated_store.baseline.json` is what toolpath 05aae5c7
+//! (before the current schema was read) derived from the older tables,
+//! with the same snapshot repository: its own `derive_path_with_resolver`,
+//! as path-cli called it then. That commit's workspace, checked out
+//! outside the repository, ran a 40-line example that builds this same
+//! store and snapshot repository and prints
+//! `serde_json::to_string_pretty(&path)`. Kept as provenance.
+//!
+//! `fixtures/migrated_store.expected.json` is what the older tables derive
+//! now: the baseline with the file-change attribution fixed (a read makes
+//! no change; an edit's change keeps the snapshot diff; files are listed
+//! once, relative), which [`the_expected_document_is_the_baseline_with_attribution_fixed`]
+//! pins to exactly those differences. A migrated session derives it
+//! whether read from the older tables or not.
 //!
 //! Beyond the copy, what opencode writes after the upgrade is read from the
 //! current schema, its file changes diffed from its `snapshot` references
@@ -28,6 +37,7 @@ use toolpath_opencode::{ConversationWatcher, OpencodeConvo, PathResolver};
 
 const SCHEMA_V2: &str = include_str!("fixtures/current_schema.sql");
 const STORE: &str = include_str!("fixtures/migrated_store.sql");
+const BASELINE: &str = include_str!("fixtures/migrated_store.baseline.json");
 const EXPECTED: &str = include_str!("fixtures/migrated_store.expected.json");
 
 /// A snapshot tree holding `files`, written into the repo; its id.
@@ -171,6 +181,188 @@ fn the_current_schema_copy_derives_what_the_older_tables_did() {
         expected(),
         "got:\n{}",
         serde_json::to_string_pretty(&got).unwrap()
+    );
+}
+
+/// The expected document is 05aae5c7's with the tool-input fallback's
+/// mistakes fixed, and nothing else: msg_02's `read` makes no change, the
+/// `edit` in msg_03 keeps the snapshot diff of `hello.txt` (attributed to
+/// it), and `files_changed` names each file once, relative to the session.
+#[test]
+fn the_expected_document_is_the_baseline_with_attribution_fixed() {
+    let mut patched: serde_json::Value = serde_json::from_str(BASELINE).unwrap();
+    let want = expected();
+    let at = |doc: &serde_json::Value, id: &str| {
+        doc["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|s| s["step"]["id"] == id)
+            .unwrap()
+    };
+    // msg_02: the read's "touch" change is gone.
+    let i = at(&patched, "msg_02");
+    let removed = patched["steps"][i]["change"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hello.txt")
+        .unwrap();
+    assert_eq!(removed["structural"]["tool"], "read");
+    // msg_03: the edit's change carries the snapshot diff, attributed.
+    let i = at(&patched, "msg_03");
+    let hello = &mut patched["steps"][i]["change"]["hello.txt"];
+    assert!(hello.get("raw").is_none(), "05aae5c7 lost the diff");
+    hello["raw"] = serde_json::json!(
+        "diff --git a/hello.txt b/hello.txt\nindex ce01362..4b5fa63 100644\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+hello, world\n"
+    );
+    assert_eq!(hello["structural"]["tool_id"], "call_edit");
+    assert_eq!(hello["structural"]["operation"], "update");
+    // Each file once, as the document keys it.
+    assert_eq!(
+        patched["meta"]["files_changed"],
+        serde_json::json!([
+            "/work/demo/hello.txt",
+            "hello.txt",
+            "notes.md",
+            "/work/demo/build/out.txt"
+        ])
+    );
+    patched["meta"]["files_changed"] =
+        serde_json::json!(["hello.txt", "notes.md", "build/out.txt"]);
+    assert_eq!(patched, want);
+}
+
+/// A session of the current schema alone: each file-writing call is
+/// attributed the snapshot diff's change of the file it names, whether it
+/// names it by absolute or relative path; a read makes no change; a write
+/// the diff does not cover (a gitignored path) gets one from the call.
+#[test]
+fn current_schema_calls_are_attributed_their_snapshot_diffs() {
+    let store = Store::new(|s| s);
+    let tool = |id: &str, name: &str, input: serde_json::Value| {
+        serde_json::json!({"type": "tool", "id": id, "name": name, "state": {"status": "completed", "input": input,
+            "content": [{"type": "text", "text": "ok"}]}, "time": {"created": 1, "completed": 2}})
+    };
+    let assistant = |content: Vec<serde_json::Value>, start: &str, end: &str| {
+        serde_json::json!({"agent": "build", "model": {"providerID": "p", "id": "m"}, "content": content,
+            "snapshot": {"start": start, "end": end}, "finish": "stop", "time": {"created": 1}})
+            .to_string()
+    };
+    let rows = [
+        (
+            "c1",
+            "user",
+            serde_json::json!({"text": "go", "time": {"created": 1}}).to_string(),
+        ),
+        (
+            "c2",
+            "assistant",
+            assistant(
+                vec![
+                    tool(
+                        "t_read",
+                        "read",
+                        serde_json::json!({"path": "/work/demo/hello.txt"}),
+                    ),
+                    tool(
+                        "t_edit",
+                        "edit",
+                        serde_json::json!({"path": "/work/demo/hello.txt", "oldString": "hello", "newString": "hello, world"}),
+                    ),
+                ],
+                "{S0}",
+                "{S1}",
+            ),
+        ),
+        (
+            "c3",
+            "assistant",
+            assistant(
+                vec![
+                    tool(
+                        "t_note",
+                        "write",
+                        serde_json::json!({"path": "notes.md", "content": "note\n"}),
+                    ),
+                    tool(
+                        "t_build",
+                        "write",
+                        serde_json::json!({"path": "/work/demo/build/x.txt", "content": "x"}),
+                    ),
+                ],
+                "{S1}",
+                "{S2}",
+            ),
+        ),
+        (
+            "c4",
+            "assistant",
+            assistant(
+                vec![tool(
+                    "t_edit2",
+                    "edit",
+                    serde_json::json!({"path": "hello.txt", "oldString": "world", "newString": "world!"}),
+                )],
+                "{S2}",
+                "{S3}",
+            ),
+        ),
+    ];
+    store.load(
+        "INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
+         VALUES ('ses_cur', 'proj', 'cur', '/work/demo', 'Current', '2.0.0', 1, 1);",
+    );
+    for (seq, (id, kind, data)) in rows.iter().enumerate() {
+        store.load(&format!(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES ('{id}', 'ses_cur', '{kind}', {seq}, {seq}, {seq}, '{}');",
+            data.replace('\'', "''")
+        ));
+    }
+    let path = derive_session(&store.manager(), "ses_cur", &DeriveConfig::default()).unwrap();
+    let doc = serde_json::to_value(&path).unwrap();
+    let changes = |id: &str| {
+        let step = doc["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["step"]["id"] == id)
+            .unwrap();
+        file_changes(step)
+    };
+    let c2 = changes("c2");
+    assert_eq!(
+        c2.as_object().unwrap().len(),
+        1,
+        "the read makes none: {c2}"
+    );
+    assert_eq!(c2["hello.txt"]["structural"]["tool_id"], "t_edit");
+    assert!(
+        c2["hello.txt"]["raw"]
+            .as_str()
+            .unwrap()
+            .contains("+hello, world\n")
+    );
+    let c3 = changes("c3");
+    assert_eq!(c3["notes.md"]["structural"]["tool_id"], "t_note");
+    assert_eq!(c3["notes.md"]["structural"]["operation"], "add");
+    assert!(c3["notes.md"]["raw"].as_str().unwrap().contains("+note"));
+    assert_eq!(c3["build/x.txt"]["structural"]["tool_id"], "t_build");
+    assert!(
+        c3["build/x.txt"].get("raw").is_none(),
+        "no snapshot holds it"
+    );
+    let c4 = changes("c4");
+    assert_eq!(c4["hello.txt"]["structural"]["tool_id"], "t_edit2");
+    assert!(
+        c4["hello.txt"]["raw"]
+            .as_str()
+            .unwrap()
+            .contains("+hello, world!")
+    );
+    assert_eq!(
+        doc["meta"]["files_changed"],
+        serde_json::json!(["hello.txt", "notes.md", "build/x.txt"])
     );
 }
 
