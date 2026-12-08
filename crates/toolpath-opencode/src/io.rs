@@ -61,9 +61,13 @@ impl ConvoIO {
         db.list_projects()
     }
 
-    /// List every session, optionally filtered by project id.
+    /// List every session of the older tables (none when the store has
+    /// only the current schema), optionally filtered by project id.
     pub fn list_sessions(&self, project_id: Option<&str>) -> Result<Vec<Session>> {
         let db = self.open_db()?;
+        if !crate::v2::has_table(db.conn(), "session")? {
+            return Ok(Vec::new());
+        }
         db.list_sessions(project_id)
     }
 
@@ -96,9 +100,10 @@ impl ConvoIO {
         Ok(out)
     }
 
-    /// Lightweight per-session metadata. One DB query per session
-    /// header + one aggregated query per session for the message
-    /// count — cheap enough for interactive listing.
+    /// Lightweight per-session metadata, from both schemas (the current
+    /// one's copy of a migrated session wins), newest first. One DB query
+    /// per session header + one aggregated query per session for the
+    /// message count — cheap enough for interactive listing.
     pub fn list_session_metadata(&self, project_id: Option<&str>) -> Result<Vec<SessionMetadata>> {
         let db = self.open_db()?;
         // The current schema's sessions first; the older tables only for a
@@ -119,6 +124,9 @@ impl ConvoIO {
             .into_iter()
             .filter(|s| !current.contains(&s.id))
             .collect();
+        if sessions.is_empty() {
+            return Ok(out);
+        }
         out.reserve(sessions.len());
         for s in sessions {
             let full = match db.load_session(&s.id) {
@@ -143,6 +151,8 @@ impl ConvoIO {
                 summary_files: full.summary_files,
             });
         }
+        // Both schemas' sessions, newest first.
+        out.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
         Ok(out)
     }
 

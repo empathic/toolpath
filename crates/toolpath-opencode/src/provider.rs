@@ -94,17 +94,21 @@ impl OpencodeConvo {
         self.io.list_session_metadata(None)
     }
 
+    /// The most recent session of the older tables, typed. A store with
+    /// only the current schema has none; the most recent session of either
+    /// schema is the first of [`Self::list_sessions`], read with
+    /// [`Self::load_view`].
     pub fn most_recent_session(&self) -> Result<Option<Session>> {
-        let metas = self.list_sessions()?;
-        match metas.first() {
-            Some(m) => Ok(Some(self.read_session(&m.id)?)),
+        match self.io.list_sessions(None)?.first() {
+            Some(s) => Ok(Some(self.read_session(&s.id)?)),
             None => Ok(None),
         }
     }
 
-    /// Read every session. Expensive on large histories.
+    /// Read every session the older tables hold, typed. Expensive on large
+    /// histories.
     pub fn read_all_sessions(&self) -> Result<Vec<Session>> {
-        let metas = self.list_sessions()?;
+        let metas = self.io.list_sessions(None)?;
         let mut out = Vec::with_capacity(metas.len());
         for m in metas {
             match self.read_session(&m.id) {

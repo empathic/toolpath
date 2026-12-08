@@ -118,7 +118,14 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `OpencodeConvo::load_view` / `ConvoIO::load_view_with`,
   `derive::derive_session` and `ConvoIO::list_session_heads` read either,
   and path-cli's opencode import, share and cache sync now derive and
-  stamp through them, so a current-schema session it lists also derives.
+  stamp through them, so a current-schema session it lists also derives;
+  so does `path show opencode` (the share and import pickers' preview),
+  and `p import opencode` with no session and no picker takes the newest
+  session of either schema. `ConvoIO::list_session_metadata` lists both
+  schemas' sessions newest first; `ConvoIO::list_sessions`,
+  `OpencodeConvo::most_recent_session` and `read_all_sessions` (the older
+  tables, typed) give none for a store with only the current schema
+  instead of failing.
   An assistant message's `snapshot.start` / `end` are diffed in the same
   snapshot repository, by the same code, as the older tables' step
   snapshots. A session both schemas hold (opencode copies it, lossily,
