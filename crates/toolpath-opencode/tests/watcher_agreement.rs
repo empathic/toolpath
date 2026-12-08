@@ -947,7 +947,8 @@ fn ddl_table(name: &str) -> String {
 
 /// opencode upgraded while a session is watched: it copies the session
 /// into the current schema and writes there from then on. The watcher
-/// follows it there.
+/// keeps what the older tables gave, as a whole read does, and follows
+/// what opencode writes after the copy.
 #[test]
 fn a_session_copied_into_the_current_schema_mid_watch_is_followed_there() {
     let (store, mut w, mut c) = two_messages();
@@ -962,8 +963,8 @@ fn a_session_copied_into_the_current_schema_mid_watch_is_followed_there() {
             params![DIR],
         )
         .unwrap();
-    // The copy: msg_a only (msg_b reverted on the way), then a new message.
-    for (id, seq, text) in [("msg_a", 1, "one"), ("msg_c", 2, "three")] {
+    // The copy (its text differs, to show it is not what is read).
+    for (id, seq, text) in [("msg_a", 0, "one (copy)"), ("msg_b", 1, "two (copy)")] {
         store
             .conn
             .execute(
@@ -974,14 +975,28 @@ fn a_session_copied_into_the_current_schema_mid_watch_is_followed_there() {
             .unwrap();
     }
     let events = w.poll().unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter_map(|e| e.removed())
-            .collect::<Vec<_>>(),
-        ["msg_b"]
+    assert!(events.is_empty(), "the copy is no news: {events:?}");
+    // Written after the copy.
+    store
+        .conn
+        .execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES ('msg_c', 'ses_1', 'user', 2, 3100, 3100, ?1)",
+            params![v2_user("three", 3100).to_string()],
+        )
+        .unwrap();
+    let events = w.poll().unwrap();
+    assert!(
+        matches!(events.as_slice(), [WatcherEvent::Turn(t)] if t.id == "msg_c" && t.parent_id.as_deref() == Some("msg_b")),
+        "{events:?}"
     );
     c.take(events);
-    assert_eq!(json(&c.turns), json(&store.whole()));
+    let whole = store.whole();
+    assert_eq!(json(&c.turns), json(&whole));
+    assert_eq!(
+        whole.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+        ["one", "two", "three"]
+    );
+    assert_eq!(w.seen_count(), 3);
     assert!(w.poll().unwrap().is_empty());
 }

@@ -30,8 +30,10 @@ addressed by content hash.
 > describes the `session` / `message` / `part` tables opencode wrote
 > through mid-2026. Current releases write `session_v2` /
 > `session_message` / `session_part` instead and copy older sessions
-> into them under the same ids; `toolpath-opencode` reads a session from
-> the current schema when it has it, from the older tables otherwise.
+> into them under the same ids, keeping the older tables;
+> `toolpath-opencode` reads a session from whichever schema has it, and a
+> session both have from the older tables, then from the current schema
+> for what was written after the copy (see [Migrated sessions](#migrated-sessions)).
 
 Date: **2026-04-21**. Revisit when the schema migrations advance past
 `0010` (tracked in `__drizzle_migrations`), the opencode minor
@@ -835,10 +837,54 @@ error}}`) are `session_part` rows by `ordinal`; a row written before the
 split keeps them inline in `data.content`. `toolpath-opencode` maps
 `user` to a user turn, `assistant` to an assistant turn, `synthetic` /
 `system` / `skill` to system turns and the rest to events, in `seq`
-order; it reads no snapshot diffs from this schema. On a migrated store a
-session from before the upgrade is read, and derived by path-cli, from
-its current-schema copy, so it loses the snapshot-diff file mutations
-the older tables gave it.
+order, each chained to the item before it.
+
+An assistant message records the snapshots of its step as `snapshot
+{start, end, files}` (`session/message-updater.ts`: `start` when the step
+begins, `end` and `files` when it ends; opencode's own turn diff,
+`session/diff.ts`, compares a range's first `start` with its last `end`).
+They are trees in the same snapshot repository as the older tables'
+(`snapshot/<project-id>/<hash(worktree)>`, `snapshot.ts`).
+`toolpath-opencode` diffs them exactly as it diffs the older tables' step
+snapshots: from the snapshot the previous assistant message ended on
+(`end`, else `start`) — this message's `start` for the first — to this
+message's last, through the same resolution of the repository from the
+session's `project_id` and `directory`, then a tool-input-derived change
+for each file a call names that the diff does not cover.
+
+### Migrated sessions
+
+opencode's one-time migration (`database/v1-migration.bun.ts`,
+`transformSession`) copies each older session under the same ids,
+`seq` from 0 in `(time_created, id)` order, and keeps the older tables.
+The copy is lossy: an assistant message loses its `parentID`, its step
+parts (per-step snapshots, reasons and tokens; the first `step-start`
+snapshot becomes `snapshot.start`, the last `step-finish` one
+`snapshot.end`, `patch` files `snapshot.files`) and its file, agent and
+retry parts; a user message's synthetic text parts move to a `synthetic`
+message of their own; subtask-only user messages and compaction summaries
+are dropped; and when the history calls a tool that was renamed (`bash`,
+`task`, `apply_patch`) or whose input changed (`read`, `edit`, `write`,
+`skill`) or that was removed (`todowrite`), a `system` notice closes the
+copy. Rows the migration adds are named `syntheticID(<row before>)`: the
+first 16 characters of that id, then 14 base-62 digits of
+`sha256("v1-synthetic:<id>")` (a `:<salt>` is appended on a collision).
+
+So `toolpath-opencode` reads a session both schemas hold from the older
+tables, exactly as it read them before the current schema existed, and
+reads from the current schema only the rows after the copy: the copy is
+every row up to the last one whose id the older tables hold, plus the
+rows right after it each named `syntheticID` of the row before. Those
+later rows chain to the older tables' last turn, and their snapshot diffs
+start from the snapshot the older tables' last assistant turn ended on.
+A derived document of a migrated session is the one derived before the
+upgrade, followed by what was written after it. A revert after the
+upgrade that reaches back into the copied rows is not seen (the older
+tables keep them). Without the older tables, the copy alone gives the
+same file changes as long as each assistant message is one step, as
+opencode wrote them (its `start` and `end` are then the snapshots the
+older tables' diff was taken between); its conversation steps differ
+(no `parentID`, the added rows).
 
 Background work in this schema: a subagent always runs in the
 background (its call's result says `The subagent is working in the

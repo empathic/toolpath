@@ -1,0 +1,308 @@
+//! A session opencode copied into its current schema derives the document
+//! it derived from the older tables before the current schema was read.
+//!
+//! `fixtures/migrated_store.sql` is a store opencode migrated: one session
+//! in the older `session` / `message` / `part` tables with snapshots, and
+//! the copy opencode's migration wrote of it into `session_v2` /
+//! `session_message`. `fixtures/migrated_store.expected.json` is what
+//! toolpath 05aae5c7 (before the current schema was read) derived from the
+//! older tables, with the same snapshot repository: its own
+//! `derive_path_with_resolver`, as path-cli called it then: that commit's
+//! workspace, checked out outside the repository, ran a 40-line example
+//! that builds this same store and snapshot repository and prints
+//! `serde_json::to_string_pretty(&path)`. The fixture is opencode's
+//! migration (`transformSession`) applied by hand to the older rows.
+//!
+//! Beyond the copy, what opencode writes after the upgrade is read from the
+//! current schema, its file changes diffed from its `snapshot` references
+//! in the same repository; the watcher agrees with the whole read
+//! throughout.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use tempfile::TempDir;
+use toolpath_convo::{ConversationProvider, Turn, WatcherEvent};
+use toolpath_opencode::derive::{DeriveConfig, derive_path_with_resolver, derive_session};
+use toolpath_opencode::{ConversationWatcher, OpencodeConvo, PathResolver};
+
+const SCHEMA_V2: &str = include_str!("fixtures/current_schema.sql");
+const STORE: &str = include_str!("fixtures/migrated_store.sql");
+const EXPECTED: &str = include_str!("fixtures/migrated_store.expected.json");
+
+/// A snapshot tree holding `files`, written into the repo; its id.
+fn tree(repo: &git2::Repository, files: &[(&str, &str)]) -> String {
+    let mut b = repo.treebuilder(None).unwrap();
+    for (name, body) in files {
+        let blob = repo.blob(body.as_bytes()).unwrap();
+        b.insert(name, blob, 0o100644).unwrap();
+    }
+    b.write().unwrap().to_string()
+}
+
+struct Store {
+    _temp: TempDir,
+    home: PathBuf,
+    data: PathBuf,
+    conn: Connection,
+    /// The snapshot trees, `{S0}` to `{S3}`.
+    trees: [String; 4],
+}
+
+/// Where the fixture's copy into the current schema starts.
+const COPY: &str = "-- ── The copy in the current schema";
+
+impl Store {
+    /// The fixture, with its snapshot repository; `edit` runs on the SQL
+    /// before it is loaded.
+    fn new(edit: impl FnOnce(String) -> String) -> Self {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().to_path_buf();
+        let data = home.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        let resolver = PathResolver::new().with_home(&home).with_data_dir(&data);
+        let gitdir = resolver
+            .snapshot_gitdir("proj", Path::new("/work/demo"))
+            .unwrap();
+        let repo = git2::Repository::init_bare(gitdir).unwrap();
+        let s0 = tree(&repo, &[("hello.txt", "hello\n"), ("README.md", "demo\n")]);
+        let s1 = tree(
+            &repo,
+            &[("hello.txt", "hello, world\n"), ("README.md", "demo\n")],
+        );
+        let s2 = tree(
+            &repo,
+            &[
+                ("hello.txt", "hello, world\n"),
+                ("README.md", "demo\n"),
+                ("notes.md", "note\n"),
+            ],
+        );
+        // Written after the upgrade: the greeting changed again.
+        let s3 = tree(
+            &repo,
+            &[
+                ("hello.txt", "hello, world!\n"),
+                ("README.md", "demo\n"),
+                ("notes.md", "note\n"),
+            ],
+        );
+        let conn = Connection::open(data.join("opencode.db")).unwrap();
+        conn.execute_batch(SCHEMA_V2).unwrap();
+        let store = Self {
+            _temp: temp,
+            home,
+            data,
+            conn,
+            trees: [s0, s1, s2, s3],
+        };
+        store.load(&edit(STORE.to_string()));
+        store
+    }
+
+    /// Run `sql` with the snapshot ids filled in.
+    fn load(&self, sql: &str) {
+        let mut sql = sql.to_string();
+        for (i, t) in self.trees.iter().enumerate() {
+            sql = sql.replace(&format!("{{S{i}}}"), t);
+        }
+        self.conn.execute_batch(&sql).unwrap();
+    }
+
+    fn resolver(&self) -> PathResolver {
+        PathResolver::new()
+            .with_home(&self.home)
+            .with_data_dir(&self.data)
+    }
+
+    fn manager(&self) -> OpencodeConvo {
+        OpencodeConvo::with_resolver(self.resolver())
+    }
+
+    fn whole(&self) -> Vec<Turn> {
+        self.manager()
+            .load_conversation("", "ses_mig")
+            .unwrap()
+            .turns()
+            .cloned()
+            .collect()
+    }
+}
+
+/// What opencode writes into the current schema after the upgrade, one
+/// write at a time: a user message, and an assistant message (streamed
+/// into part rows) whose shell command edits the greeting, its `snapshot`
+/// from `{S2}` to `{S3}`.
+const AFTER: &[&str] = &[
+    r#"INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+       VALUES ('msg_08', 'ses_mig', 'user', 8, 5000, 5000, '{"text":"Add an exclamation mark.","time":{"created":5000}}')"#,
+    r#"INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+       VALUES ('msg_09', 'ses_mig', 'assistant', 9, 5010, 5010, '{"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6","variant":"default"},"content":[],"snapshot":{"start":"{S2}"},"time":{"created":5010}}')"#,
+    r#"INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data)
+       VALUES ('msg_09', 'ses_mig', 0, 'tool', 5011, 5011, '{"type":"tool","id":"call_sh","name":"shell","state":{"status":"running","input":{"command":"sed -i.bak s/world/world!/ hello.txt","description":"Edit the greeting"}},"time":{"created":5011}}')"#,
+    r#"UPDATE session_part SET time_updated = 5020, data = '{"type":"tool","id":"call_sh","name":"shell","state":{"status":"completed","input":{"command":"sed -i.bak s/world/world!/ hello.txt","description":"Edit the greeting"},"content":[{"type":"text","text":""}],"metadata":{"exit":0}},"time":{"created":5011,"completed":5020}}'
+       WHERE message_id = 'msg_09' AND ordinal = 0"#,
+    r#"INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data)
+       VALUES ('msg_09', 'ses_mig', 1, 'text', 5021, 5021, '{"type":"text","text":"Done: hello, world!"}')"#,
+    r#"UPDATE session_message SET time_updated = 5030, data = '{"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6","variant":"default"},"content":[],"snapshot":{"start":"{S2}","end":"{S3}","files":["hello.txt"]},"finish":"stop","tokens":{"input":7,"output":5,"reasoning":0,"cache":{"read":240,"write":0}},"time":{"created":5010,"completed":5030}}'
+       WHERE id = 'msg_09'"#,
+    "UPDATE session_v2 SET time_updated = 5030 WHERE id = 'ses_mig'",
+];
+
+fn expected() -> serde_json::Value {
+    serde_json::from_str(EXPECTED).unwrap()
+}
+
+#[test]
+fn the_older_tables_still_derive_what_they_did() {
+    let store = Store::new(|s| s);
+    let session = store.manager().read_session("ses_mig").unwrap();
+    let path = derive_path_with_resolver(&session, &DeriveConfig::default(), &store.resolver());
+    assert_eq!(serde_json::to_value(&path).unwrap(), expected());
+}
+
+#[test]
+fn the_current_schema_copy_derives_what_the_older_tables_did() {
+    let store = Store::new(|s| s);
+    let path = derive_session(&store.manager(), "ses_mig", &DeriveConfig::default()).unwrap();
+    let got = serde_json::to_value(&path).unwrap();
+    assert_eq!(
+        got,
+        expected(),
+        "got:\n{}",
+        serde_json::to_string_pretty(&got).unwrap()
+    );
+}
+
+/// A step's file changes: every artifact but the conversation.
+fn file_changes(step: &serde_json::Value) -> serde_json::Value {
+    let mut change = step["change"].as_object().unwrap().clone();
+    change.retain(|k, _| !k.starts_with("opencode://"));
+    serde_json::Value::Object(change)
+}
+
+/// opencode may drop the older tables one day: the copy alone then gives
+/// the same file changes, from its `snapshot` references, step by step.
+#[test]
+fn the_copy_alone_gives_the_same_file_changes() {
+    let store = Store::new(|s| s + "DELETE FROM part; DELETE FROM message; DELETE FROM session;");
+    let path = derive_session(&store.manager(), "ses_mig", &DeriveConfig::default()).unwrap();
+    let got = serde_json::to_value(&path).unwrap();
+    let want = expected();
+    for step in want["steps"].as_array().unwrap() {
+        let id = &step["step"]["id"];
+        let ours = got["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| &s["step"]["id"] == id)
+            .unwrap_or_else(|| panic!("no step {id}"));
+        assert_eq!(file_changes(ours), file_changes(step), "step {id}");
+    }
+    assert_eq!(got["meta"]["files_changed"], want["meta"]["files_changed"]);
+    assert!(
+        file_changes(&want["steps"][5])["notes.md"]["raw"]
+            .as_str()
+            .unwrap()
+            .contains("+note"),
+        "the fixture has a snapshot diff to compare"
+    );
+}
+
+/// What opencode writes after the copy follows the older tables' steps:
+/// chained to their last turn, its snapshot diff starting where theirs
+/// ended.
+#[test]
+fn what_opencode_writes_after_the_copy_follows_it() {
+    let store = Store::new(|s| s);
+    for sql in AFTER {
+        store.load(sql);
+    }
+    let path = derive_session(&store.manager(), "ses_mig", &DeriveConfig::default()).unwrap();
+    let got = serde_json::to_value(&path).unwrap();
+    let want = expected();
+    let steps = got["steps"].as_array().unwrap();
+    assert_eq!(
+        &steps[..7],
+        want["steps"].as_array().unwrap().as_slice(),
+        "the older tables' steps are unchanged"
+    );
+    let ids: Vec<&str> = steps[7..]
+        .iter()
+        .map(|s| s["step"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["msg_08", "msg_09"],
+        "the notice the copy added is not read"
+    );
+    assert_eq!(steps[7]["step"]["parents"], serde_json::json!(["msg_07"]));
+    assert_eq!(steps[8]["step"]["parents"], serde_json::json!(["msg_08"]));
+    let hello = &steps[8]["change"]["hello.txt"];
+    let raw = hello["raw"].as_str().expect("a snapshot diff");
+    assert!(
+        raw.contains("-hello, world\n+hello, world!"),
+        "diffed from {{S2}}, where the older tables ended: {raw}"
+    );
+    assert_eq!(got["path"]["head"], "msg_09");
+}
+
+/// Turns compare by their serialized form.
+fn json(turns: &[Turn]) -> serde_json::Value {
+    serde_json::to_value(turns).unwrap()
+}
+
+/// A watcher on the session from before the upgrade, through the copy, to
+/// what opencode writes after it, agrees with a whole read after every
+/// write.
+#[test]
+fn a_watcher_agrees_through_the_upgrade() {
+    let at = STORE.find(COPY).unwrap();
+    let store = Store::new(|s| s[..at].to_string());
+    let mut w = ConversationWatcher::new(store.manager(), "ses_mig".into());
+    let mut turns: Vec<Turn> = Vec::new();
+    let take = |turns: &mut Vec<Turn>, events: Vec<WatcherEvent>| {
+        for e in events {
+            match e {
+                WatcherEvent::Turn(t) | WatcherEvent::TurnUpdated(t) => {
+                    match turns.iter_mut().find(|h| h.id == t.id) {
+                        Some(h) => *h = *t,
+                        None => turns.push(*t),
+                    }
+                }
+                WatcherEvent::TurnRemoved(id) => turns.retain(|t| t.id != id),
+                WatcherEvent::Progress { .. } => {}
+            }
+        }
+    };
+    take(&mut turns, w.poll().unwrap());
+    assert_eq!(json(&turns), json(&store.whole()), "before the upgrade");
+    assert_eq!(turns.len(), 7);
+
+    store.load(&STORE[at..]);
+    let events = w.poll().unwrap();
+    assert!(events.is_empty(), "the copy is no news: {events:?}");
+    assert_eq!(json(&turns), json(&store.whole()), "after the copy");
+
+    for (i, sql) in AFTER.iter().enumerate() {
+        store.load(sql);
+        take(&mut turns, w.poll().unwrap());
+        assert_eq!(json(&turns), json(&store.whole()), "after write {i}");
+    }
+    assert!(
+        turns
+            .last()
+            .unwrap()
+            .file_mutations
+            .iter()
+            .any(|m| m.path == "hello.txt" && m.raw_diff.is_some())
+    );
+    assert!(w.poll().unwrap().is_empty(), "idle");
+
+    // A watcher started after the upgrade agrees too.
+    let mut late = ConversationWatcher::new(store.manager(), "ses_mig".into());
+    let mut from_late: Vec<Turn> = Vec::new();
+    take(&mut from_late, late.poll().unwrap());
+    assert_eq!(json(&from_late), json(&store.whole()));
+    assert_eq!(late.seen_count(), 9);
+}

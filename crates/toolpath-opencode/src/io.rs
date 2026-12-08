@@ -152,30 +152,84 @@ impl ConvoIO {
         db.load_session(session_id)
     }
 
-    /// The whole read of one session, from the current schema when it has
-    /// the session and from the older tables otherwise.
+    /// The whole read of one session: from the older tables when they hold
+    /// it, then from the current schema for what opencode wrote there
+    /// after copying it (a migrated store); from the current schema alone
+    /// when only it holds the session.
     pub fn load_view(&self, session_id: &str) -> Result<toolpath_convo::ConversationView> {
         self.load_view_with(session_id, true)
     }
 
-    /// [`Self::load_view`], with or without the older schema's snapshot
-    /// diffs (git IO; the current schema reads none).
+    /// [`Self::load_view`], with or without snapshot diffs (git IO).
     pub fn load_view_with(
         &self,
         session_id: &str,
         snapshot_diffs: bool,
     ) -> Result<toolpath_convo::ConversationView> {
         let db = self.open_db()?;
-        if let Some(s) = crate::v2::get_session(db.conn(), session_id)? {
-            let rows = crate::v2::messages(db.conn(), session_id)?;
-            return Ok(crate::v2::view(&s, &rows));
+        let legacy = |db: &DbReader| -> Result<Option<Session>> {
+            if !crate::v2::has_table(db.conn(), "session")? || db.get_session(session_id)?.is_none()
+            {
+                return Ok(None);
+            }
+            db.load_session(session_id).map(Some)
+        };
+        let legacy_view = |session: &Session| {
+            if snapshot_diffs {
+                crate::provider::to_view_with_resolver(session, &self.resolver)
+            } else {
+                crate::provider::to_view(session)
+            }
+        };
+        let Some(s) = crate::v2::get_session(db.conn(), session_id)? else {
+            return Ok(legacy_view(&db.load_session(session_id)?));
+        };
+        let rows = crate::v2::messages(db.conn(), session_id)?;
+        let repo = snapshot_diffs
+            .then(|| crate::v2::open_snapshot_repo(&s, &self.resolver))
+            .flatten();
+        let Some(old) = legacy(&db)? else {
+            return Ok(crate::v2::view(
+                &s,
+                &rows,
+                repo.as_ref(),
+                crate::v2::Start::default(),
+            ));
+        };
+        // A migrated session: the older tables, then what opencode wrote
+        // after its copy.
+        let mut view = legacy_view(&old);
+        let ids: std::collections::HashSet<String> =
+            old.messages.iter().map(|m| m.id.clone()).collect();
+        let copied = crate::v2::copied(rows.iter().map(|r| r.id.as_str()), &ids);
+        let since: Vec<crate::v2::Row> = rows
+            .into_iter()
+            .filter(|r| !copied.contains(&r.id))
+            .collect();
+        if since.is_empty() {
+            return Ok(view);
         }
-        let session = db.load_session(session_id)?;
-        Ok(if snapshot_diffs {
-            crate::provider::to_view_with_resolver(&session, &self.resolver)
-        } else {
-            crate::provider::to_view(&session)
-        })
+        let start = crate::v2::Start {
+            parent: view.turns().last().map(|t| t.id.clone()),
+            prev_snapshot: old
+                .messages
+                .iter()
+                .rev()
+                .filter(|m| matches!(m.data, MessageData::Assistant(_)))
+                .find_map(|m| crate::provider::last_snapshot(&m.parts)),
+        };
+        let more = crate::v2::view(&s, &since, repo.as_ref(), start);
+        view.items.extend(more.items);
+        if let Some(u) = more.total_usage {
+            crate::v2::add(view.total_usage.get_or_insert_with(Default::default), &u);
+        }
+        for path in more.files_changed {
+            if !view.files_changed.contains(&path) {
+                view.files_changed.push(path);
+            }
+        }
+        view.last_activity = view.last_activity.max(more.last_activity);
+        Ok(view)
     }
 
     /// Return one session's metadata by id.

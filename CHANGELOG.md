@@ -119,10 +119,17 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `derive::derive_session` and `ConvoIO::list_session_heads` read either,
   and path-cli's opencode import, share and cache sync now derive and
   stamp through them, so a current-schema session it lists also derives.
-  On a migrated store a pre-upgrade session now derives from its
-  current-schema copy, without the snapshot-diff file mutations the older
-  tables gave it (the current schema's snapshots are not read).
-  Content items are read part rows first, then inline content, as
+  An assistant message's `snapshot.start` / `end` are diffed in the same
+  snapshot repository, by the same code, as the older tables' step
+  snapshots. A session both schemas hold (opencode copies it, lossily,
+  and keeps the older tables) is read from the older tables, then from
+  the current schema for the rows after the copy (told apart by id: the
+  older tables' ids, and the ids opencode's migration gives the rows it
+  adds), which chain to the older tables' last turn and snapshot: such a
+  session derives the document it derived before the upgrade (JSON-equal,
+  tested against the document toolpath 05aae5c7 derived), followed by
+  what came after. A revert after the upgrade that reaches into the copied
+  rows is not seen. Content items are read part rows first, then inline content, as
   opencode's `withParts` does. A watcher on a session in the older tables
   follows it into the current schema when opencode copies it there. `ConversationWatcher`
   for one session: each poll, in one read transaction with a 2 s busy

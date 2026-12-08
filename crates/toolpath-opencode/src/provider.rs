@@ -685,70 +685,83 @@ impl<'a> Builder<'a> {
         snapshots: &[String],
         tool_uses: &[ToolInvocation],
     ) -> Vec<FileMutation> {
-        let mut out: Vec<FileMutation> = Vec::new();
-        let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+        turn_mutations(
+            self.snapshot_repo,
+            &mut self.prev_snapshot_after,
+            snapshots,
+            tool_uses,
+        )
+    }
+}
 
-        // Snapshot diff (when repo + pair available).
-        if let (Some(repo), Some(first), Some(last)) = (
-            self.snapshot_repo.as_ref(),
-            snapshots.first(),
-            snapshots.last(),
-        ) {
-            let before = self
-                .prev_snapshot_after
-                .clone()
-                .unwrap_or_else(|| first.clone());
-            let after = last.clone();
-            self.prev_snapshot_after = Some(after.clone());
-            if before != after {
-                match diff_trees(repo, &before, &after) {
-                    Ok(mutations) => {
-                        for fm in mutations {
-                            covered.insert(fm.path.clone());
-                            out.push(fm);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "Warning: snapshot diff {}..{} failed: {}",
-                            &before[..before.len().min(8)],
-                            &after[..after.len().min(8)],
-                            e
-                        );
+/// An assistant turn's file mutations, for either schema: the snapshot
+/// repository's diff from the snapshot the previous assistant turn ended
+/// on (`prev_snapshot`; this turn's first snapshot when there is none) to
+/// the last one this turn names, then a tool-input-derived mutation for
+/// each file a call names that the diff does not cover (a gitignored path,
+/// no repository). Advances `prev_snapshot` to this turn's last snapshot.
+pub(crate) fn turn_mutations(
+    repo: Option<&git2::Repository>,
+    prev_snapshot: &mut Option<String>,
+    snapshots: &[String],
+    tool_uses: &[ToolInvocation],
+) -> Vec<FileMutation> {
+    let mut out: Vec<FileMutation> = Vec::new();
+    let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Snapshot diff (when repo + pair available).
+    if let (Some(repo), Some(first), Some(last)) = (repo, snapshots.first(), snapshots.last()) {
+        let before = prev_snapshot.clone().unwrap_or_else(|| first.clone());
+        let after = last.clone();
+        *prev_snapshot = Some(after.clone());
+        if before != after {
+            match diff_trees(repo, &before, &after) {
+                Ok(mutations) => {
+                    for fm in mutations {
+                        covered.insert(fm.path.clone());
+                        out.push(fm);
                     }
                 }
+                Err(e) => {
+                    eprintln!(
+                        "Warning: snapshot diff {}..{} failed: {}",
+                        &before[..before.len().min(8)],
+                        &after[..after.len().min(8)],
+                        e
+                    );
+                }
             }
-        } else if let Some(last) = snapshots.last() {
-            // Track even when we can't diff, so subsequent turns still
-            // chain off the right `before`.
-            self.prev_snapshot_after = Some(last.clone());
         }
-
-        // Tool-input fallback for file-write tools whose paths aren't
-        // already covered by a snapshot-diff mutation.
-        for tu in tool_uses {
-            // Only tools that write: read, list, glob and grep also carry a
-            // path-shaped input, but they change nothing (a directory even).
-            if tool_category(&tu.name) != Some(ToolCategory::FileWrite) {
-                continue;
-            }
-            let Some(path) = tool_input_file_path(tu) else {
-                continue;
-            };
-            if covered.contains(&path) {
-                continue;
-            }
-            covered.insert(path.clone());
-            out.push(FileMutation {
-                path,
-                tool_id: Some(tu.id.clone()),
-                operation: Some(tool_to_operation(&tu.name).to_string()),
-                ..Default::default()
-            });
-        }
-
-        out
+    } else if let Some(last) = snapshots.last() {
+        // Track even when we can't diff, so subsequent turns still
+        // chain off the right `before`.
+        *prev_snapshot = Some(last.clone());
     }
+
+    // Tool-input fallback for file-write tools whose paths aren't
+    // already covered by a snapshot-diff mutation.
+    for tu in tool_uses {
+        // Only tools that write: read, list, glob and grep also carry a
+        // path-shaped input, but they change nothing (a directory even).
+        if tool_category(&tu.name) != Some(ToolCategory::FileWrite) {
+            continue;
+        }
+        let Some(path) = tool_input_file_path(tu) else {
+            continue;
+        };
+        if covered.contains(&path) {
+            continue;
+        }
+        covered.insert(path.clone());
+        out.push(FileMutation {
+            path,
+            tool_id: Some(tu.id.clone()),
+            operation: Some(tool_to_operation(&tu.name).to_string()),
+            ..Default::default()
+        });
+    }
+
+    out
 }
 
 fn concat_text_parts(parts: &[Part]) -> String {
