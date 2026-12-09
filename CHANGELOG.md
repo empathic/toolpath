@@ -35,7 +35,10 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `KillShell`; from a monitor's expiry; and from a resume, which ends
   every earlier run of that agent as `Ended` until a notification naming
   its call says how (final once a later run of the agent has finished,
-  when the watcher lets the turn go). An end written before its receipt is kept for it. A
+  when the watcher lets the turn go). An end written before its receipt
+  is kept for it, only while a call awaiting its result when the end was
+  read still awaits it: in 1598 sampled transcripts no early end met a
+  receipt, and none arrived while a call awaited one. A
   result written twice is read once. An entry with an `origin` other
   than `task-notification` is never read as a notification; one with no
   `origin` is, only when its text is nothing but notification blocks.

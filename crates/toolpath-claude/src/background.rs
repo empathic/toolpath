@@ -63,11 +63,6 @@ use crate::types::ConversationEntry;
 /// The most of a label taken from a call's input.
 const LABEL_CHARS: usize = 120;
 
-/// Ends held for a launch not yet read, at most. The ones that never meet
-/// one (a second notification for an agent already finished, an end whose
-/// launch predates the transcript) are dropped oldest first.
-const EARLY_ENDS: usize = 256;
-
 /// The calls a fold can reach, wherever their turns are held.
 pub(crate) trait Calls {
     /// The call `id`, and the time of the turn that made it.
@@ -80,6 +75,9 @@ pub(crate) trait Calls {
 
     /// Note that the call `id` changed, so its turn is due an update.
     fn touched(&mut self, id: &str);
+
+    /// The calls read whose results have not been read yet.
+    fn awaiting(&self) -> Vec<String>;
 }
 
 /// The fold over a transcript's background work.
@@ -87,13 +85,24 @@ pub(crate) trait Calls {
 pub(crate) struct Tracker {
     /// Calls whose work is running, by the work's id, in launch order.
     running: HashMap<String, Vec<String>>,
-    /// Ends read before the launch they end, oldest first.
-    early: Vec<End>,
+    /// Ends read before the launch they end, oldest first. A launch is a
+    /// call's result, so only a call already read whose result is still to
+    /// come can be one: an end is held only while such a call, awaiting
+    /// when the end was read, still awaits its result.
+    early: Vec<Early>,
     /// Runs a resume ended ([`BackgroundStatus::Ended`]) whose own end
     /// may still come and say how, by the work's id. Once a later run of
     /// the same work has finished, an earlier run's queued end would have
     /// been written: the run is final, and leaves this list.
     refinable: HashMap<String, Vec<String>>,
+}
+
+/// An end read before any run it could end, and the calls whose results,
+/// still to come, could be the launch it ends.
+#[derive(Debug)]
+struct Early {
+    end: End,
+    awaiting: Vec<String>,
 }
 
 /// An end the transcript recorded.
@@ -138,6 +147,23 @@ impl Tracker {
         entry: &ConversationEntry,
         single: bool,
     ) -> Vec<String> {
+        let made_final = self.read_result(calls, call_id, entry, single);
+        // That call is answered: an end that only it could still have
+        // launched has no launch to come.
+        self.early.retain_mut(|early| {
+            early.awaiting.retain(|c| c != call_id);
+            !early.awaiting.is_empty()
+        });
+        made_final
+    }
+
+    fn read_result(
+        &mut self,
+        calls: &mut impl Calls,
+        call_id: &str,
+        entry: &ConversationEntry,
+        single: bool,
+    ) -> Vec<String> {
         let structured = if single {
             entry.tool_use_result.as_ref()
         } else {
@@ -174,7 +200,7 @@ impl Tracker {
             // written (it may be queued, or never come). How is not known
             // until a notification naming its call says. An end held for
             // the task alone belongs to one of those runs, not this one.
-            self.early.retain(|end| match &end.run {
+            self.early.retain(|early| match &early.end.run {
                 Run::Oldest(task) | Run::Newest(task) => *task != id,
                 Run::Call { .. } => true,
             });
@@ -194,17 +220,20 @@ impl Tracker {
         }
         // An end written between the call and its receipt is this run's;
         // one written before the call is an earlier run's.
-        let early = self.early.iter().position(|end| match &end.run {
-            Run::Call { call, .. } => call == call_id,
-            Run::Oldest(task) | Run::Newest(task) => {
-                *task == id
-                    && match (end.finish.at, called_at) {
-                        (Some(ended), Some(called)) => ended >= called,
-                        _ => true,
-                    }
-            }
-        });
-        let finished = early.map(|k| self.early.remove(k).finish);
+        let early = self
+            .early
+            .iter()
+            .position(|Early { end, .. }| match &end.run {
+                Run::Call { call, .. } => call == call_id,
+                Run::Oldest(task) | Run::Newest(task) => {
+                    *task == id
+                        && match (end.finish.at, called_at) {
+                            (Some(ended), Some(called)) => ended >= called,
+                            _ => true,
+                        }
+                }
+            });
+        let finished = early.map(|k| self.early.remove(k).end.finish);
         if finished.is_none() {
             self.running
                 .entry(id.clone())
@@ -287,10 +316,12 @@ impl Tracker {
             Run::Newest(task) => self.running.get(task).and_then(|r| r.last()).cloned(),
         };
         let Some(call_id) = call_id else {
-            if self.early.len() == EARLY_ENDS {
-                self.early.remove(0);
+            // Ended already, or launched before this transcript, when no
+            // call awaits its result: no launch is to come.
+            let awaiting = calls.awaiting();
+            if !awaiting.is_empty() {
+                self.early.push(Early { end, awaiting });
             }
-            self.early.push(end);
             return Vec::new();
         };
         let Some((call, _)) = calls.call_mut(&call_id) else {
@@ -822,6 +853,14 @@ mod tests {
         fn touched(&mut self, id: &str) {
             self.touched.push(id.to_string());
         }
+
+        fn awaiting(&self) -> Vec<String> {
+            self.calls
+                .iter()
+                .filter(|c| c.result.is_none())
+                .map(|c| c.id.clone())
+                .collect()
+        }
     }
 
     fn notification(at: &str, task: &str) -> ConversationEntry {
@@ -842,6 +881,7 @@ mod tests {
         }))
     }
 
+    /// An `Agent` call `c1` made at `called_at`, its result not read yet.
     fn agent_call(called_at: &str) -> OneTurn {
         let mut c = call(
             "Agent",
@@ -849,11 +889,21 @@ mod tests {
             "Async agent launched successfully.",
         );
         c.category = Some(ToolCategory::Delegation);
+        c.result = None;
         OneTurn {
             calls: vec![c],
             at: time(called_at),
             touched: vec![],
         }
+    }
+
+    /// Merge `c1`'s receipt, written at `at`, and read it.
+    fn receive(tracker: &mut Tracker, turn: &mut OneTurn, at: &str) {
+        turn.calls[0].result.get_or_insert(ToolResult {
+            content: "Async agent launched successfully.".into(),
+            is_error: false,
+        });
+        tracker.result(turn, "c1", &receipt(at), true);
     }
 
     #[test]
@@ -863,7 +913,7 @@ mod tests {
         let mut tracker = Tracker::default();
         tracker.entry(&mut turn, &notification("2026-01-01T00:00:11Z", "a1"));
         assert!(turn.touched.is_empty());
-        tracker.result(&mut turn, "c1", &receipt("2026-01-01T00:00:12Z"), true);
+        receive(&mut tracker, &mut turn, "2026-01-01T00:00:12Z");
         let work = turn.calls[0].background.as_ref().unwrap();
         assert_eq!(
             work.finished.as_ref().unwrap().at,
@@ -875,14 +925,59 @@ mod tests {
         let mut turn = agent_call("2026-01-01T00:00:10Z");
         let mut tracker = Tracker::default();
         tracker.entry(&mut turn, &notification("2026-01-01T00:00:05Z", "a1"));
-        tracker.result(&mut turn, "c1", &receipt("2026-01-01T00:00:12Z"), true);
+        receive(&mut tracker, &mut turn, "2026-01-01T00:00:12Z");
         assert!(turn.calls[0].background.as_ref().unwrap().is_running());
 
         // A result is read once: a second does not launch again.
         tracker.entry(&mut turn, &notification("2026-01-01T00:00:20Z", "a1"));
         assert!(!turn.calls[0].background.as_ref().unwrap().is_running());
-        tracker.result(&mut turn, "c1", &receipt("2026-01-01T00:00:21Z"), true);
+        receive(&mut tracker, &mut turn, "2026-01-01T00:00:21Z");
         assert!(!turn.calls[0].background.as_ref().unwrap().is_running());
+    }
+
+    /// An end is held only while a call awaiting its result, the one
+    /// place a launch can still come from, was awaiting when the end was
+    /// read and still is.
+    #[test]
+    fn an_early_end_is_held_only_while_a_call_awaiting_its_result_could_launch_it() {
+        // No call awaits a result: a repeat, or the end of a run launched
+        // before this transcript. Not held.
+        let mut turn = agent_call("2026-01-01T00:00:10Z");
+        turn.calls[0].result = Some(ToolResult {
+            content: "done".into(),
+            is_error: false,
+        });
+        let mut tracker = Tracker::default();
+        tracker.entry(&mut turn, &notification("2026-01-01T00:00:11Z", "zz"));
+        assert!(tracker.early.is_empty());
+
+        // c1 awaits its result: held until it comes, then let go of when
+        // it launched other work.
+        let mut turn = agent_call("2026-01-01T00:00:10Z");
+        let mut tracker = Tracker::default();
+        tracker.entry(&mut turn, &notification("2026-01-01T00:00:11Z", "zz"));
+        assert_eq!(tracker.early.len(), 1);
+        receive(&mut tracker, &mut turn, "2026-01-01T00:00:12Z");
+        assert!(tracker.early.is_empty());
+        assert!(turn.calls[0].background.as_ref().unwrap().is_running());
+
+        // Held through another call's result, and still met by its own.
+        let mut turn = agent_call("2026-01-01T00:00:10Z");
+        let mut other = call("Read", serde_json::json!({}), "");
+        other.id = "c2".into();
+        other.result = None;
+        turn.calls.push(other);
+        let mut tracker = Tracker::default();
+        tracker.entry(&mut turn, &notification("2026-01-01T00:00:11Z", "a1"));
+        turn.calls[1].result = Some(ToolResult {
+            content: "text".into(),
+            is_error: false,
+        });
+        tracker.result(&mut turn, "c2", &receipt("2026-01-01T00:00:11Z"), false);
+        assert_eq!(tracker.early.len(), 1);
+        receive(&mut tracker, &mut turn, "2026-01-01T00:00:12Z");
+        assert!(tracker.early.is_empty());
+        assert!(turn.calls[0].background.as_ref().unwrap().has_ended());
     }
 
     #[test]
@@ -1052,11 +1147,14 @@ mod tests {
     #[test]
     fn the_structured_result_is_read_only_when_it_is_the_entry_s_one_result() {
         let mut turn = agent_call("2026-01-01T00:00:10Z");
-        turn.calls[0].result.as_mut().unwrap().content = "Some answer".into();
+        turn.calls[0].result = Some(ToolResult {
+            content: "Some answer".into(),
+            is_error: false,
+        });
         let mut tracker = Tracker::default();
         tracker.result(&mut turn, "c1", &receipt("2026-01-01T00:00:12Z"), false);
         assert!(turn.calls[0].background.is_none());
-        tracker.result(&mut turn, "c1", &receipt("2026-01-01T00:00:12Z"), true);
+        receive(&mut tracker, &mut turn, "2026-01-01T00:00:12Z");
         assert!(turn.calls[0].background.is_some());
     }
 }

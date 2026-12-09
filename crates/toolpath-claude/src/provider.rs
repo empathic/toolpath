@@ -587,6 +587,20 @@ impl background::Calls for ItemCalls<'_> {
     }
 
     fn touched(&mut self, _: &str) {}
+
+    fn awaiting(&self) -> Vec<String> {
+        self.index
+            .iter()
+            .filter(|(id, k)| {
+                self.items
+                    .get(**k)
+                    .and_then(Item::as_turn)
+                    .and_then(|t| t.tool_uses.iter().find(|c| c.id == **id))
+                    .is_some_and(|c| c.result.is_none())
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
 }
 
 /// Closes an open headerless run at a uuid-bearing item: when the item's
@@ -1201,6 +1215,17 @@ impl background::Calls for LiveCalls<'_> {
         if let Some(turn) = self.calls.get(id) {
             self.touched.push(turn.clone());
         }
+    }
+
+    /// A call awaiting its result is on a held turn: a turn is let go of
+    /// only once every call on it has one.
+    fn awaiting(&self) -> Vec<String> {
+        self.held
+            .values()
+            .flat_map(|h| &h.turn.tool_uses)
+            .filter(|c| c.result.is_none())
+            .map(|c| c.id.clone())
+            .collect()
     }
 }
 
