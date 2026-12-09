@@ -35,7 +35,7 @@ use toolpath_convo::{ConversationEvent, Turn, WatcherEvent};
 
 use crate::CodexConvo;
 use crate::error::{ConvoError, Result};
-use crate::provider::{Builder, Fresh};
+use crate::provider::{Builder, Pushed};
 use crate::types::RolloutLine;
 
 /// Watches one Codex session's rollout for new and changed turns.
@@ -95,7 +95,7 @@ impl ConversationWatcher {
             session_id,
             path: None,
             offset: 0,
-            builder: Builder::watching(),
+            builder: Builder::default(),
             held: BTreeMap::new(),
             seen: 0,
             ids: Default::default(),
@@ -116,7 +116,7 @@ impl ConversationWatcher {
     /// Forget everything read: the next poll sends the whole session again.
     pub fn reset(&mut self) {
         self.offset = 0;
-        self.builder = Builder::watching();
+        self.builder = Builder::default();
         self.held.clear();
         self.seen = 0;
         self.ids.clear();
@@ -173,6 +173,7 @@ impl ConversationWatcher {
             self.reset();
             self.before_shrink = Some(before);
         }
+        let mut pushed = Vec::new();
         if len > self.offset {
             let mut file = File::open(&path)?;
             file.seek(SeekFrom::Start(self.offset))?;
@@ -189,7 +190,7 @@ impl ConversationWatcher {
                 // A line that does not parse is skipped, as a whole read
                 // skips it.
                 if let Ok(line) = serde_json::from_str::<RolloutLine>(raw) {
-                    self.builder.line(&line);
+                    pushed.extend(self.builder.line(&line));
                 }
             }
             self.offset += complete as u64;
@@ -197,9 +198,9 @@ impl ConversationWatcher {
 
         // What this read pushed, rendered as it stands at the read's end.
         let earlier: Vec<usize> = self.held.keys().copied().collect();
-        for fresh in self.builder.take_fresh() {
-            match fresh {
-                Fresh::Turn(idx) => {
+        for item in pushed {
+            match item {
+                Pushed::Turn(idx) => {
                     self.seen += 1;
                     let turn = self.builder.render(idx);
                     self.ids.insert(turn.id.clone());
@@ -208,7 +209,7 @@ impl ConversationWatcher {
                     }
                     self.held.insert(idx, turn);
                 }
-                Fresh::Event(event) => {
+                Pushed::Event { event, .. } => {
                     if let Some(events) = events.as_deref_mut() {
                         events.push(progress(event));
                     }
