@@ -105,11 +105,11 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `run_shell_command` (`is_background`, or moved to the background) is
   read as `Task` background work, ended by the `[Background command
   completed …]` note the CLI writes under the `inject`/`notify` settings.
-  Under the default, `silent`, no end is written: `end_recording` is read
-  from the settings files (system, workspace, user, system defaults —
-  `NotRecorded` for `silent` or unset, `Recorded` for `inject`/`notify`,
-  `Unknown` for a file that does not parse), and `Recorded` for a chat
-  that holds a completion note. Delegation is synchronous;
+  Under the default, `silent`, no end is written, and the chat does not
+  name the setting: `end_recording` is `Recorded` for a chat that holds a
+  completion note and `Unknown` otherwise. The settings files are not
+  read (they say how the CLI is set now, not when the session ran).
+  Delegation is synchronous;
   `reports_background_work()` is `true`. **Breaking** (watcher
   consumers) — the watcher now reads the session as a whole read does (it
   found only the older per-session directory layout before, not
@@ -118,8 +118,8 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   the delegating turn's delegation, no longer as turns of their own; a
   call's status change that changes no turn sends nothing; a turn carries
   the whole read's parent, group and environment. A poll first stats the
-  chat files, the sub-agent folder and the settings files and reads
-  nothing when none changed size or modification time.
+  chat files and the sub-agent folder and reads nothing when none
+  changed size or modification time.
 - **`toolpath-opencode`**: reads opencode's current schema
   (`session_v2` / `session_message` / `session_part`, which current
   releases write and copy older sessions into) for load, list and the

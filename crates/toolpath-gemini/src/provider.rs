@@ -14,8 +14,8 @@ use crate::types::{ChatFile, Conversation, GeminiMessage, GeminiRole, Thought, T
 use serde_json::Value;
 use toolpath_convo::{
     ConversationMeta, ConversationProvider, ConversationView, ConvoError, DelegatedWork,
-    EndRecording, EnvironmentSnapshot, Item, Role, TokenUsage, ToolCategory, ToolInvocation,
-    ToolResult, Turn, base_id,
+    EnvironmentSnapshot, Item, Role, TokenUsage, ToolCategory, ToolInvocation, ToolResult, Turn,
+    base_id,
 };
 
 // ── Role/tool mapping ────────────────────────────────────────────────
@@ -367,10 +367,7 @@ fn first_user_text(chat: &ChatFile) -> Option<String> {
 
 // ── Conversation → View ──────────────────────────────────────────────
 
-pub(crate) fn conversation_to_view(
-    convo: &Conversation,
-    recording: EndRecording,
-) -> ConversationView {
+pub(crate) fn conversation_to_view(convo: &Conversation) -> ConversationView {
     let working_dir: Option<String> = convo.project_path.clone().or_else(|| {
         convo
             .main
@@ -413,7 +410,7 @@ pub(crate) fn conversation_to_view(
         turns.push(turn);
     }
 
-    crate::background::fill(&mut turns, recording);
+    crate::background::fill(&mut turns);
 
     // Leftover sub-agents (no matching task invocation) attach to the
     // last assistant turn, or get dropped if there is none.
@@ -604,17 +601,7 @@ pub(crate) fn file_path_from_args(args: &Value) -> Option<String> {
 
 /// Convert a Gemini [`Conversation`] into a [`ConversationView`].
 pub fn to_view(convo: &Conversation) -> ConversationView {
-    conversation_to_view(convo, EndRecording::Unknown)
-}
-
-/// Whether this machine's Gemini settings make the CLI write a background
-/// command's end into the chat, for a session of `project`.
-pub(crate) fn shell_end_recording(manager: &GeminiConvo, project: Option<&str>) -> EndRecording {
-    let dir = manager.resolver().gemini_dir().ok();
-    crate::background::completion_recording(&crate::background::settings_files(
-        dir.as_deref(),
-        project,
-    ))
+    conversation_to_view(convo)
 }
 
 /// Convert a single [`GeminiMessage`] into a [`Turn`]. Does not perform
@@ -646,9 +633,7 @@ impl ConversationProvider for GeminiConvo {
         let convo = self
             .read_conversation(project, conversation_id)
             .map_err(|e| ConvoError::Provider(e.to_string()))?;
-        let recording = shell_end_recording(self, convo.project_path.as_deref().or(Some(project)));
-        let view = conversation_to_view(&convo, recording);
-        Ok(view)
+        Ok(conversation_to_view(&convo))
     }
 
     fn load_metadata(

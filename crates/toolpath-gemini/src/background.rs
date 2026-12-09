@@ -17,15 +17,12 @@
 //! …/background-<pid>.log]`, or `… completed with error: <message>. …`
 //! (`ShellExecutionService.formatShellBackgroundCompletion`).
 //!
-//! So whether a command's end is recorded is the setting's, which the chat
-//! does not show. [`completion_recording`] reads it from the settings
-//! files, in Gemini's precedence (system over workspace over user over
-//! system defaults): `inject`/`notify` is
-//! [`EndRecording::Recorded`], `silent` (or no file setting it) is
-//! [`EndRecording::NotRecorded`], a file that cannot be read is
-//! [`EndRecording::Unknown`]. The files say how the CLI is set *now*, not
-//! when the session ran; a chat that holds a completion note was recorded
-//! with ends on, whatever the files say now.
+//! So whether a command's end is recorded is the setting's, which the
+//! chat does not name. A chat that holds a completion note was written
+//! with ends on: its commands are [`EndRecording::Recorded`]. Otherwise
+//! the chat does not say, and they are [`EndRecording::Unknown`]. The
+//! settings files are not read: they say how the CLI is set now, not when
+//! the session ran.
 //!
 //! Checked against the Gemini CLI source only: no chat on the machine this
 //! was written on ran a background command.
@@ -33,7 +30,6 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use std::path::{Path, PathBuf};
 
 use toolpath_convo::{
     BackgroundFinish, BackgroundKind, BackgroundStatus, BackgroundWork, EndRecording, Turn,
@@ -45,14 +41,14 @@ const LABEL_CHARS: usize = 120;
 /// Fill in the background work of a chat's turns, in chat order: each
 /// background command's launch from its call's result, and its end from
 /// the first later message that reports it. A completion for a PID with
-/// nothing running ends nothing. `recording` is what the settings say of
-/// ends ([`completion_recording`]); a chat holding any completion note
-/// records them.
-pub(crate) fn fill(turns: &mut [Turn], recording: EndRecording) {
+/// nothing running ends nothing. A chat holding any completion note
+/// records ends ([`EndRecording::Recorded`]); in one holding none, whether
+/// they are written is not known ([`EndRecording::Unknown`]).
+pub(crate) fn fill(turns: &mut [Turn]) {
     let recording = if turns.iter().any(|t| !ends(&t.text, None).is_empty()) {
         EndRecording::Recorded
     } else {
-        recording
+        EndRecording::Unknown
     };
     // (turn, call) of each command running, by PID.
     let mut running: HashMap<String, (usize, usize)> = HashMap::new();
@@ -93,110 +89,6 @@ pub(crate) fn fill(turns: &mut [Turn], recording: EndRecording) {
             running.insert(pid, (t, c));
         }
     }
-}
-
-/// The settings files Gemini CLI reads, highest precedence first: system,
-/// the project's workspace, the user's (`<gemini dir>/settings.json`),
-/// system defaults (`packages/cli/src/config/settings.ts`).
-pub(crate) fn settings_files(gemini_dir: Option<&Path>, project: Option<&str>) -> Vec<PathBuf> {
-    let system = std::env::var_os("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(if cfg!(target_os = "macos") {
-                "/Library/Application Support/GeminiCli/settings.json"
-            } else if cfg!(windows) {
-                "C:\\ProgramData\\gemini-cli\\settings.json"
-            } else {
-                "/etc/gemini-cli/settings.json"
-            })
-        });
-    let defaults = std::env::var_os("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| system.with_file_name("system-defaults.json"));
-    let mut files = vec![system];
-    if let Some(project) = project {
-        files.push(Path::new(project).join(".gemini/settings.json"));
-    }
-    if let Some(dir) = gemini_dir {
-        files.push(dir.join("settings.json"));
-    }
-    files.push(defaults);
-    files
-}
-
-/// Whether a background command's end is written, by the first of `files`
-/// (highest precedence first) that sets
-/// `tools.shell.backgroundCompletionBehavior`. No file setting it means
-/// the default, `silent`. A file that exists but cannot be read or parsed
-/// might set it: [`EndRecording::Unknown`].
-pub(crate) fn completion_recording(files: &[PathBuf]) -> EndRecording {
-    for file in files {
-        let text = match std::fs::read_to_string(file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return EndRecording::Unknown,
-        };
-        let Ok(settings) = serde_json::from_str::<serde_json::Value>(&strip_comments(&text)) else {
-            return EndRecording::Unknown;
-        };
-        let value = settings
-            .pointer("/tools/shell/backgroundCompletionBehavior")
-            .and_then(|v| v.as_str());
-        match value {
-            Some("inject" | "notify") => return EndRecording::Recorded,
-            Some("silent") => return EndRecording::NotRecorded,
-            Some(_) => return EndRecording::Unknown,
-            None => continue,
-        }
-    }
-    EndRecording::NotRecorded
-}
-
-/// `text` with `//` line comments and `/* */` block comments outside
-/// strings removed: Gemini's settings files are JSON with comments.
-fn strip_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if in_string {
-            out.push(c);
-            if c == '\\' {
-                if let Some(n) = chars.next() {
-                    out.push(n);
-                }
-            } else if c == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match (c, chars.peek()) {
-            ('"', _) => {
-                in_string = true;
-                out.push(c);
-            }
-            ('/', Some('/')) => {
-                for n in chars.by_ref() {
-                    if n == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            ('/', Some('*')) => {
-                chars.next();
-                let mut prev = ' ';
-                for n in chars.by_ref() {
-                    if prev == '*' && n == '/' {
-                        break;
-                    }
-                    prev = n;
-                }
-            }
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// The PID a shell call's result says it left running.
@@ -321,7 +213,7 @@ mod tests {
                 vec![],
             ),
         ];
-        fill(&mut turns, EndRecording::Unknown);
+        fill(&mut turns);
         let calls = &turns[0].tool_uses;
         let dev = calls[0].background.as_ref().unwrap();
         assert_eq!((dev.id.as_str(), dev.kind), ("4242", BackgroundKind::Task));
@@ -338,57 +230,20 @@ mod tests {
     }
 
     #[test]
-    fn with_no_completion_note_the_settings_say_whether_ends_are_recorded() {
-        let launch = || {
-            vec![turn(
-                "m1",
-                "2026-11-01T10:00:00Z",
-                "",
-                vec![shell(
-                    "c1",
-                    "Command is running in background. PID: 1. Initial output:\n",
-                )],
-            )]
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let user = dir.path().join("user.json");
-        let project = dir.path().join("project.json");
-        let missing = dir.path().join("none.json");
-        let recording = |files: &[PathBuf]| {
-            let mut turns = launch();
-            fill(&mut turns, completion_recording(files));
-            turns[0].tool_uses[0].background.clone().unwrap()
-        };
-        // No file sets it: the default, silent, writes no end.
-        let work = recording(std::slice::from_ref(&missing));
-        assert_eq!(work.end_recording, EndRecording::NotRecorded);
+    fn with_no_completion_note_whether_ends_are_recorded_is_unknown() {
+        let mut turns = vec![turn(
+            "m1",
+            "2026-11-01T10:00:00Z",
+            "",
+            vec![shell(
+                "c1",
+                "Command is running in background. PID: 1. Initial output:\n",
+            )],
+        )];
+        fill(&mut turns);
+        let work = turns[0].tool_uses[0].background.clone().unwrap();
+        assert_eq!(work.end_recording, EndRecording::Unknown);
         assert!(!work.is_running() && work.may_be_running());
-        std::fs::write(
-            &user,
-            r#"{ // mine
-          "tools": {"shell": {"backgroundCompletionBehavior": "notify"}} }"#,
-        )
-        .unwrap();
-        assert_eq!(
-            recording(&[missing, user.clone()]).end_recording,
-            EndRecording::Recorded
-        );
-        // A higher-precedence file wins.
-        std::fs::write(
-            &project,
-            r#"{"tools":{"shell":{"backgroundCompletionBehavior":"silent"}}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            recording(&[project.clone(), user.clone()]).end_recording,
-            EndRecording::NotRecorded
-        );
-        // One that does not parse might set anything.
-        std::fs::write(&project, "{ not json").unwrap();
-        assert_eq!(
-            recording(&[project, user]).end_recording,
-            EndRecording::Unknown
-        );
     }
 
     #[test]
