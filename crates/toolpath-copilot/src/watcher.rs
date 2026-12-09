@@ -27,10 +27,10 @@
 //! per poll is the new lines plus a render of the held turns.
 //!
 //! A whole read gives every turn the model of the session's first
-//! `session.start` when it names none. Copilot writes that line first; if
-//! lines before it made turns, the watcher folds what it has read again
-//! with the model known, and sends again the turns that come out changed
-//! along with those it had let go of.
+//! `session.start` when it names none; the watcher gives it to the turns
+//! read after that line. Copilot writes `session.start` first, so the two
+//! agree; a file whose turns come before its first `session.start` (never
+//! seen) leaves those turns without the model in the watcher, a known gap.
 //!
 //! Events that are not turns (`skill.invoked`, `hook.*`, `abort`, other
 //! `session.*` events) are sent as [`WatcherEvent::Progress`], with the
@@ -76,9 +76,9 @@ pub struct ConversationWatcher {
     identity: Option<FileIdentity>,
     fold: Fold,
     /// A hash of the last rendering sent (or skipped) of each turn, by
-    /// position, as JSON (`Turn` has no `PartialEq`). Kept after a turn is
-    /// let go of, so a turn that comes back unchanged (the fold read again
-    /// after a late `session.start`) is not sent again.
+    /// position, as JSON (`Turn` has no `PartialEq`). Kept across a
+    /// replaced file, so a turn the new file holds unchanged is not sent
+    /// again.
     sent: HashMap<usize, u64>,
     /// The length and hash of the file's first bytes read (up to
     /// [`HEAD`]): a file whose start changed was replaced, whatever its
@@ -198,21 +198,6 @@ impl ConversationWatcher {
                 && let Some(events) = events.as_deref_mut()
             {
                 events.push(progress(event));
-            }
-        }
-        if let Some(model) = self.fold.take_late_start() {
-            // The session's first `session.start` came after lines that
-            // made turns, which a whole read gives its model up front: fold
-            // everything read so far again with it. The turns held are sent
-            // again if they changed, and those let go of are sent again.
-            self.fold = Fold::live_known(Some(model));
-            file.seek(SeekFrom::Start(0))?;
-            let mut all = Vec::new();
-            (&mut file).take(self.offset).read_to_end(&mut all)?;
-            for raw in all.split(|&b| b == b'\n') {
-                if let Some(line) = parse_line(raw) {
-                    self.fold.line(&line);
-                }
             }
         }
         self.emit(events.as_deref_mut());

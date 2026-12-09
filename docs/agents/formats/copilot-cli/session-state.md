@@ -117,10 +117,10 @@ settles the session's unreported token counts), sends a changed one again
 as `TurnUpdated`, and lets go of a turn once nothing on it can change. A
 `subagent.completed` repeated after its turn was let go of is not kept.
 A whole read gives every turn that names no model the model of the
-session's first `session.start`, up front; Copilot writes that line
-first, and when lines before it made turns, the watcher folds what it
-has read again with the model known, sending as `TurnUpdated` only the
-turns that change (it keeps a hash of each turn sent, let go of or not,
-so a turn is sent as a new `Turn` once).
+session's first `session.start`, up front; the watcher gives it to the
+turns read after that line. Copilot writes `session.start` first, so they
+agree. A file whose turns come before its first `session.start` has not
+been seen; there the watcher's earlier turns lack the default model a
+whole read gives them (a known gap, pinned by a test).
 Non-turn events arrive as `Progress` with the event's `type` as the kind.
 

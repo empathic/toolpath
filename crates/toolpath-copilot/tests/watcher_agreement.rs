@@ -181,48 +181,22 @@ fn late_results_and_a_shutdown_agree_with_a_whole_read_after_every_poll() {
     replay_text("synthetic", &text);
 }
 
-/// A `session.start` written after lines that made turns: a whole read
-/// gives its model to every turn that names none, those before it too,
-/// and the watcher folds what it read again to agree.
+/// A known gap: a `session.start` written after lines that made turns
+/// (never seen; Copilot writes it first). A whole read gives its model to
+/// every turn that names none, those before it too; the watcher reads each
+/// line once and gives it only to the turns after it.
 #[test]
-fn a_late_session_start_agrees_with_a_whole_read_after_every_poll() {
-    let text = [
-        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:01.000Z","data":{"content":"go"}}"#,
-        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:02.000Z","data":{}}"#,
-        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:03.000Z","data":{"content":"one"}}"#,
-        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:04.000Z","data":{}}"#,
-        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:05.000Z","data":{"content":"more"}}"#,
-        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:06.000Z","data":{}}"#,
-        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:07.000Z","data":{"content":"two","model":"named"}}"#,
-        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:08.000Z","data":{}}"#,
-        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:09.000Z","data":{"content":"again"}}"#,
-        r#"{"type":"session.start","timestamp":"2026-07-02T10:00:10.000Z","data":{"model":"m","context":{"cwd":"/p"}}}"#,
-        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:11.000Z","data":{}}"#,
-        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:12.000Z","data":{"content":"three"}}"#,
-        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:13.000Z","data":{}}"#,
-        r#"{"type":"session.start","timestamp":"2026-07-02T10:00:14.000Z","data":{"model":"other","context":{"cwd":"/p"}}}"#,
-        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:15.000Z","data":{"content":"last"}}"#,
-    ]
-    .join("\n");
-    replay_text("late start", &text);
-}
-
-/// After a late `session.start`, the watcher folds what it read again; a
-/// turn it already sent comes again only as a `TurnUpdated`, and only when
-/// it changed: each id is sent as a new `Turn` once.
-#[test]
-fn a_late_session_start_sends_each_turn_as_new_once() {
+fn a_late_session_start_s_model_reaches_only_the_turns_after_it() {
     let lines = [
         r#"{"type":"user.message","timestamp":"2026-07-02T10:00:01.000Z","data":{"content":"go"}}"#,
         r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:02.000Z","data":{}}"#,
         r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:03.000Z","data":{"content":"one"}}"#,
         r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:04.000Z","data":{}}"#,
-        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:05.000Z","data":{"content":"more"}}"#,
-        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:06.000Z","data":{}}"#,
-        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:07.000Z","data":{"content":"two"}}"#,
-        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:08.000Z","data":{}}"#,
         r#"{"type":"session.start","timestamp":"2026-07-02T10:00:10.000Z","data":{"model":"m","context":{"cwd":"/p"}}}"#,
-        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:15.000Z","data":{"content":"last"}}"#,
+        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:11.000Z","data":{"content":"more"}}"#,
+        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:12.000Z","data":{}}"#,
+        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:13.000Z","data":{"content":"two"}}"#,
+        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:14.000Z","data":{}}"#,
     ];
     let temp = TempDir::new().unwrap();
     let copilot = temp.path().join(".copilot");
@@ -233,29 +207,18 @@ fn a_late_session_start_sends_each_turn_as_new_once() {
         CopilotConvo::with_resolver(PathResolver::new().with_copilot_dir(&copilot)),
         "late".into(),
     );
-    let mut new: std::collections::HashMap<String, usize> = Default::default();
-    let mut updated: std::collections::HashMap<String, usize> = Default::default();
+    let mut consumer = Consumer::default();
     for line in lines {
         writeln!(file, "{line}").unwrap();
         file.flush().unwrap();
-        for e in w.poll().unwrap() {
-            match e {
-                WatcherEvent::Turn(t) => *new.entry(t.id).or_default() += 1,
-                WatcherEvent::TurnUpdated(t) => *updated.entry(t.id).or_default() += 1,
-                _ => {}
-            }
-        }
+        consumer.take(w.poll().unwrap());
     }
-    assert!(new.values().all(|&n| n == 1), "{new:?}");
-    assert_eq!(new.len(), whole_read(&dir).len());
-    // The assistant turns took the model: updates; the user turns did
-    // not change: nothing.
-    assert!(
-        updated.contains_key("t1") && updated.contains_key("t3"),
-        "{updated:?}"
-    );
-    assert!(
-        !updated.contains_key("t0") && !updated.contains_key("t2"),
-        "{updated:?}"
-    );
+    let model = |turns: &[(String, Value)], id: &str| {
+        turns.iter().find(|(i, _)| i == id).unwrap().1["model"].clone()
+    };
+    let whole = whole_read(&dir);
+    let held = consumer.held();
+    assert_eq!(model(&whole, "t1"), "m");
+    assert_eq!(model(&held, "t1"), Value::Null, "the gap");
+    assert_eq!(model(&held, "t3"), model(&whole, "t3"));
 }

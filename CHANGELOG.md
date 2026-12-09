@@ -238,10 +238,11 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   comes as `TurnUpdated` only when it changed, `Turn` is only a turn's
   first sending, and `TurnRemoved` goes for the turns it no longer has. A
   `subagent.completed` repeated after its turn was let go of is not kept.
-  The default model is the first `session.start`'s, given up front as a
-  whole read gives it: when lines before that line made turns, the
-  watcher folds what it read again with the model known, and sends only
-  the turns that changed, as `TurnUpdated`.
+  The default model is the first `session.start`'s; the watcher gives it
+  to the turns after that line. Turns written before the first
+  `session.start` (never seen: Copilot writes it first) lack it in the
+  watcher, where a whole read gives it to them: a known gap, pinned by a
+  test.
   `reports_background_work()` is `false`: only `sync` `task` calls have
   been seen.
 
