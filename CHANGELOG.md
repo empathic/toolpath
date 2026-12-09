@@ -80,13 +80,10 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `reports_background_work()` is `true`. A cell's or process's end, and a
   v1 agent's, is written only if the model asks again, so their
   `end_recording` is `Unknown`; a v2 agent's is `Recorded`. A turn the
-  watcher let go of lingers, its calls indexed, through at least the
-  eighth round after its own (at most 1024 turns; eight is a judgment, no
-  sampled rollout has a late end; it expires only at a poll's end), so a
-  command's or patch's end written after its round is over updates it
-  (`TurnUpdated`) as it does a whole read, and a late record that
-  launches work has it held again; an end later still reaches a whole
-  read only. While the
+  watcher let go of forgets its calls, so a command's or patch's end
+  written after its round is over (Codex writes it within the round; no
+  sampled rollout has one later) reaches a whole read only, a known gap
+  pinned by a test. While the
   rollout does not exist yet, the watcher walks the session tree on its
   first poll and every sixteenth and otherwise lists only the date
   buckets of today and the id's time (`PathResolver::

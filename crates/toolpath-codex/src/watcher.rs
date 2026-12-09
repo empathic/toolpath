@@ -16,17 +16,11 @@
 //! or a call on it has no output yet or background work still running. A
 //! held turn whose rendering changes is sent again as a
 //! [`WatcherEvent::TurnUpdated`]; one that can no longer change is let go
-//! of. A turn let go of lingers whole through the eighth round after its
-//! own (`LINGER_ROUNDS`; eight is a judgment, not measured: no sampled
-//! rollout has a late end), at most 1024 such turns (a bound on turns, not
-//! bytes), expiring only at the end of a poll: a record for one of its calls written late (a
-//! command's or patch's end after the round of its call is over; Codex
-//! writes it before the round's end) still lands on it, and the turn is
-//! sent again as a `TurnUpdated`. Then only what later turns are folded
-//! with is kept. A consumer that replaces its copies by id has the turns a
-//! whole read of the same lines gives, but for a record written more than
-//! `LINGER_ROUNDS` rounds after its call's round, which reaches a whole
-//! read only.
+//! of, and only what later turns are folded with is kept. A consumer that
+//! replaces its copies by id has the turns a whole read of the same lines
+//! gives, but for a command's or patch's end written after the round of
+//! its call is over, which reaches a whole read only. Codex writes those
+//! ends within the round; no sampled rollout has one later.
 //!
 //! Non-turn records (`turn_context`, `token_count`, `item_completed`, …)
 //! come as [`WatcherEvent::Progress`] with the event's type as `kind` and
@@ -233,23 +227,6 @@ impl ConversationWatcher {
                 self.held.insert(idx, turn);
             }
         }
-        // Turns let go of before that a late record for one of their calls
-        // changed. A held turn's change was found above.
-        // One it made able to change again (a late output that launched
-        // work) is held again.
-        for idx in self.builder.take_touched() {
-            if self.held.contains_key(&idx) {
-                continue;
-            }
-            let turn = self.builder.render(idx);
-            if let Some(events) = events.as_deref_mut() {
-                events.push(WatcherEvent::TurnUpdated(Box::new(turn.clone())));
-            }
-            if self.builder.can_change(idx) {
-                self.builder.unrelease(idx);
-                self.held.insert(idx, turn);
-            }
-        }
         // Let go of what can no longer change.
         let settled: Vec<usize> = self
             .held
@@ -261,9 +238,6 @@ impl ConversationWatcher {
             self.held.remove(&idx);
             self.builder.release(idx);
         }
-        // Only now, with every change this read made sent, let the
-        // lingering turns past their window go for good.
-        self.builder.expire();
         // A shrunk file read again: the turns it no longer has are gone.
         if let Some(before) = self.before_shrink.take()
             && let Some(events) = events

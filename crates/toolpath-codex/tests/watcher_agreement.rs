@@ -237,25 +237,11 @@ fn round(n: usize, call: Option<(&str, &str)>) -> Vec<String> {
 const EXEC_END: &str = r#"{"timestamp":"2026-11-02T10:59:00.000Z","type":"event_msg","payload":{"type":"exec_command_end","call_id":"c1","command":["false"],"exit_code":1,"stdout":"","stderr":"","aggregated_output":""}}"#;
 const PATCH_END: &str = r#"{"timestamp":"2026-11-02T10:59:01.000Z","type":"event_msg","payload":{"type":"patch_apply_end","call_id":"p1","success":true,"changes":{"/tmp/proj/a.rs":{"type":"add","content":"fn main() {}\n"}}}}"#;
 
-/// The rounds `1..=rounds`, the first with an exec call `c1` and the
-/// second with a patch call `p1`, a line each.
-fn rounds_with_calls(rounds: std::ops::RangeInclusive<usize>) -> Vec<String> {
-    rounds
-        .flat_map(|n| {
-            let call = match n {
-                1 => Some(("c1", "exec_command")),
-                2 => Some(("p1", "apply_patch")),
-                _ => None,
-            };
-            round(n, call)
-        })
-        .collect()
-}
-
-/// Write each of `writes` (one or more lines) after the session meta, with
-/// a poll after each; with `agree`, the consumer must hold the whole read
-/// after every poll. Returns what the consumer holds and the whole read.
-fn replay_writes(writes: &[Vec<String>], agree: bool) -> (Vec<Turn>, Vec<Turn>) {
+/// A documented gap: a command's or patch's end written after its round
+/// is over (Codex writes it within the round; no sampled rollout has one
+/// later) reaches a whole read, but not a turn the watcher has let go of.
+#[test]
+fn a_command_or_patch_end_after_its_round_reaches_only_a_whole_read() {
     let temp = tempfile::tempdir().unwrap();
     let codex = temp.path().join(".codex");
     let day = codex.join("sessions/2026/11/02");
@@ -269,165 +255,34 @@ fn replay_writes(writes: &[Vec<String>], agree: bool) -> (Vec<Turn>, Vec<Turn>) 
         .append(true)
         .open(&file)
         .unwrap();
-    for (i, write) in writes.iter().enumerate() {
-        f.write_all(
-            write
-                .iter()
-                .map(|l| format!("{l}\n"))
-                .collect::<String>()
-                .as_bytes(),
-        )
-        .unwrap();
+    let lines = round(1, Some(("c1", "exec_command")))
+        .into_iter()
+        .chain(round(2, Some(("p1", "apply_patch"))))
+        .chain(round(3, None))
+        .chain([EXEC_END.to_string(), PATCH_END.to_string()]);
+    for line in lines {
+        writeln!(f, "{line}").unwrap();
         f.flush().unwrap();
         c.take(w.poll().unwrap());
-        if agree {
-            assert_eq!(
-                c.json(),
-                serde_json::to_value(whole(&file)).unwrap(),
-                "after write {i}"
-            );
-        }
     }
-    (c.turns, whole(&file))
-}
-
-/// `rounds` rounds, then the late ends `tail`, each line written and
-/// polled in turn.
-fn late_ends(rounds: usize, tail: &[&str]) -> (Vec<Turn>, Vec<Turn>) {
-    let writes: Vec<Vec<String>> = rounds_with_calls(1..=rounds)
-        .into_iter()
-        .chain(tail.iter().map(|l| l.to_string()))
-        .map(|l| vec![l])
-        .collect();
-    replay_writes(&writes, false)
-}
-
-fn failed(turns: &[Turn]) -> bool {
-    turns
-        .iter()
-        .flat_map(|t| &t.tool_uses)
-        .find(|t| t.id == "c1")
-        .and_then(|t| t.result.as_ref())
-        .is_some_and(|r| r.is_error)
-}
-
-fn patched(turns: &[Turn]) -> bool {
-    turns
-        .iter()
-        .flat_map(|t| &t.file_mutations)
-        .any(|m| m.tool_id.as_deref() == Some("p1"))
-}
-
-/// A command's or patch's end written after its round is over (Codex
-/// writes it within the round) reaches the turn the watcher let go of, as
-/// it reaches a whole read: the exit code's error and the patch's file
-/// mutations arrive as `TurnUpdated`.
-#[test]
-fn a_command_or_patch_end_after_its_round_updates_the_released_turn() {
-    let (got, want) = late_ends(4, &[EXEC_END, PATCH_END]);
-    assert!(failed(&want) && patched(&want), "the whole read takes both");
-    assert_eq!(
-        serde_json::to_value(&got).unwrap(),
-        serde_json::to_value(&want).unwrap()
-    );
-}
-
-/// The window is bounded: an end written in the eighth round after its
-/// call's (`LINGER_ROUNDS`) still lands; one written later reaches a whole
-/// read only.
-#[test]
-fn an_end_many_rounds_late_reaches_only_a_whole_read() {
-    let (got, want) = late_ends(1 + 8, &[EXEC_END]);
-    assert!(failed(&want) && failed(&got), "eight rounds on, it lands");
-    let (got, want) = late_ends(1 + 9, &[EXEC_END]);
-    assert!(failed(&want), "the whole read takes the late end");
-    assert!(!failed(&got), "the turn expired");
-}
-
-/// A late end for a turn in its last lingering round, written in one write
-/// with the next round's start (which takes the turn past its window): the
-/// end still lands and the turn is sent whole, before it expires at the
-/// end of the poll.
-#[test]
-fn a_late_end_written_with_the_round_that_expires_its_turn_lands_whole() {
-    let mut writes: Vec<Vec<String>> = rounds_with_calls(1..=9)
-        .into_iter()
-        .map(|l| vec![l])
-        .collect();
-    let mut last = vec![EXEC_END.to_string()];
-    last.extend(round(10, None));
-    writes.push(last);
-    let (got, want) = replay_writes(&writes, true);
-    assert!(failed(&got));
-    assert_eq!(
-        serde_json::to_value(&got).unwrap(),
-        serde_json::to_value(&want).unwrap()
-    );
-}
-
-/// A late record that launches work on a turn the watcher let go of (a v2
-/// subagent's `started` item) makes it able to change again: it is held,
-/// so the agent's end many rounds later still reaches it.
-#[test]
-fn a_late_launch_holds_its_turn_again_until_the_work_ends() {
-    let item = |kind: &str, id: &str| {
-        format!(
-            r#"{{"timestamp":"2026-11-02T10:58:00.000Z","type":"event_msg","payload":{{"type":"item_completed","thread_id":"th-root","turn_id":"r","item":{{"type":"SubAgentActivity","id":"{id}","kind":"{kind}","agent_thread_id":"th-x","agent_path":"/root/x","model":null,"reasoning_effort":null}}}}}}"#
-        )
+    let want = whole(&file);
+    let failed = |turns: &[Turn]| {
+        turns
+            .iter()
+            .flat_map(|t| &t.tool_uses)
+            .find(|t| t.id == "c1")
+            .and_then(|t| t.result.as_ref())
+            .is_some_and(|r| r.is_error)
     };
-    let mut writes: Vec<Vec<String>> = rounds_with_calls(1..=3)
-        .into_iter()
-        .map(|l| vec![l])
-        .collect();
-    writes.push(vec![item("started", "c1")]);
-    writes.extend(rounds_with_calls(4..=20).into_iter().map(|l| vec![l]));
-    writes.push(vec![item("completed", "done-1")]);
-    let (got, _) = replay_writes(&writes, true);
-    let work = got
-        .iter()
-        .flat_map(|t| &t.tool_uses)
-        .find(|c| c.id == "c1")
-        .and_then(|c| c.background.as_ref())
-        .expect("the late launch");
-    assert!(work.finished.is_some(), "the end reached the held turn");
-}
-
-/// At most `LINGER_TURNS` (1024) released turns linger: a round of more
-/// than that many turns expires the older ones at once, and a late end for
-/// one of them reaches a whole read only.
-#[test]
-fn the_lingering_turns_are_capped_by_count() {
-    let mut big = vec![format!(
-        r#"{{"timestamp":"2026-11-02T10:02:00.000Z","type":"turn_context","payload":{{"turn_id":"r2","cwd":"/tmp/proj","model":"m"}}}}"#
-    )];
-    for k in 0..1030 {
-        big.push(format!(
-            r#"{{"timestamp":"2026-11-02T10:02:01.000Z","type":"response_item","payload":{{"type":"message","role":"assistant","id":"big{k}","content":[{{"type":"output_text","text":"step {k}"}}]}}}}"#
-        ));
-    }
-    big.push(
-        r#"{"timestamp":"2026-11-02T10:02:02.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"r2"}}"#
-            .to_string(),
-    );
-    let writes = vec![
-        round(1, Some(("c1", "exec_command"))),
-        big,
-        round(3, None),
-        vec![EXEC_END.to_string()],
-    ];
-    let (got, want) = replay_writes(&writes, false);
-    assert!(failed(&want), "the whole read takes the late end");
+    let patched = |turns: &[Turn]| {
+        turns
+            .iter()
+            .flat_map(|t| &t.file_mutations)
+            .any(|m| m.tool_id.as_deref() == Some("p1"))
+    };
+    assert!(failed(&want) && patched(&want), "the whole read takes both");
     assert!(
-        !failed(&got),
-        "c1's turn expired with the cap, rounds early"
+        !failed(&c.turns) && !patched(&c.turns),
+        "the watcher let both turns go with their rounds"
     );
-    // Without the flood, the same end lands.
-    let writes = vec![
-        round(1, Some(("c1", "exec_command"))),
-        round(2, None),
-        round(3, None),
-        vec![EXEC_END.to_string()],
-    ];
-    let (got, _) = replay_writes(&writes, false);
-    assert!(failed(&got));
 }
