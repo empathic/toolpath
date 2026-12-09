@@ -415,7 +415,6 @@ fn conversation_to_view(convo: &Conversation) -> ConversationView {
             },
             entry,
         );
-        tracker.take_final();
 
         let Some(msg) = &entry.message else {
             // Message-less entries (attachments, snapshots, compaction
@@ -990,7 +989,7 @@ impl LiveTurns {
         let mut emitted: HashMap<String, usize> = HashMap::new();
         for entry in entries {
             let mut touched: Vec<String> = Vec::new();
-            self.tracker.entry(
+            let mut made_final = self.tracker.entry(
                 &mut LiveCalls {
                     held: &mut self.held,
                     calls: &self.calls,
@@ -1019,7 +1018,7 @@ impl LiveTurns {
                             continue;
                         }
                         touched.push(held.turn.id.clone());
-                        self.tracker.result(
+                        made_final.extend(self.tracker.result(
                             &mut LiveCalls {
                                 held: &mut self.held,
                                 calls: &self.calls,
@@ -1029,7 +1028,7 @@ impl LiveTurns {
                             tr.tool_use_id,
                             entry,
                             results.len() == 1,
-                        );
+                        ));
                     }
                 }
                 Some(msg) => {
@@ -1070,7 +1069,7 @@ impl LiveTurns {
             }
             // Runs that can no longer change though nothing on their turn
             // did: let go of their turns, with no update to send.
-            for call in self.tracker.take_final() {
+            for call in made_final {
                 if let Some(turn) = self.calls.get(&call).cloned() {
                     self.release_if_settled(&turn);
                 }

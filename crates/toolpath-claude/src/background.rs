@@ -94,9 +94,6 @@ pub(crate) struct Tracker {
     /// the same work has finished, an earlier run's queued end would have
     /// been written: the run is final, and leaves this list.
     refinable: HashMap<String, Vec<String>>,
-    /// Calls that have just become final, for a holder of turns to let go
-    /// of ([`Self::take_final`]).
-    became_final: Vec<String>,
 }
 
 /// An end the transcript recorded.
@@ -131,14 +128,16 @@ impl Tracker {
     /// `entry`: a launch, or a stop. `single` says whether the result is
     /// the entry's only one, so that the entry's `toolUseResult` is its.
     /// The caller passes only a result it merged: a repeat of a result
-    /// already read is not read again.
+    /// already read is not read again. Returns the calls whose runs it made
+    /// final (see [`Self::is_refinable`]), so that a holder of their turns
+    /// can let them go.
     pub(crate) fn result(
         &mut self,
         calls: &mut impl Calls,
         call_id: &str,
         entry: &ConversationEntry,
         single: bool,
-    ) {
+    ) -> Vec<String> {
         let structured = if single {
             entry.tool_use_result.as_ref()
         } else {
@@ -146,14 +145,14 @@ impl Tracker {
         };
         let at = time(&entry.timestamp);
         let Some((call, called_at)) = calls.call_mut(call_id) else {
-            return;
+            return Vec::new();
         };
         if call.background.is_some() {
             // Read already: a result is read once.
-            return;
+            return Vec::new();
         }
         if let Some(task) = stopped(call, structured) {
-            self.end(
+            return self.end(
                 calls,
                 End {
                     run: Run::Newest(task),
@@ -164,10 +163,9 @@ impl Tracker {
                     },
                 },
             );
-            return;
         }
         let Some((id, kind, label)) = launch(call, structured) else {
-            return;
+            return Vec::new();
         };
         let resumes = resumed(call, structured).is_some();
         if resumes {
@@ -214,7 +212,7 @@ impl Tracker {
                 .push(call_id.to_string());
         }
         let Some((call, _)) = calls.call_mut(call_id) else {
-            return;
+            return Vec::new();
         };
         call.background = Some(BackgroundWork {
             id,
@@ -227,21 +225,30 @@ impl Tracker {
             end_recording: EndRecording::Recorded,
         });
         calls.touched(call_id);
+        Vec::new()
     }
 
     /// Read the ends `entry` records, if it is a task notification.
-    pub(crate) fn entry(&mut self, calls: &mut impl Calls, entry: &ConversationEntry) {
+    /// Returns the calls whose runs they made final, as
+    /// [`Self::result`] does.
+    pub(crate) fn entry(
+        &mut self,
+        calls: &mut impl Calls,
+        entry: &ConversationEntry,
+    ) -> Vec<String> {
         let at = time(&entry.timestamp);
-        for end in notified(entry, at) {
-            self.end(calls, end);
-        }
+        notified(entry, at)
+            .into_iter()
+            .flat_map(|end| self.end(calls, end))
+            .collect()
     }
 
     /// End the run `end` names, or hold the end for a launch not read
     /// yet. An end for a run already ended (the news repeated) ends
     /// nothing, except that it says how a run ended that was known only
-    /// to have ended ([`BackgroundStatus::Ended`]).
-    fn end(&mut self, calls: &mut impl Calls, end: End) {
+    /// to have ended ([`BackgroundStatus::Ended`]). Returns the calls whose
+    /// runs became final.
+    fn end(&mut self, calls: &mut impl Calls, end: End) -> Vec<String> {
         let (seen, refinable) = match &end.run {
             Run::Call { call, .. } => (calls.seen(call), self.is_refinable(call)),
             _ => (false, false),
@@ -257,10 +264,10 @@ impl Tracker {
                     // Its result not read yet: the end came first.
                     None if call.result.is_none() => None,
                     // Ended already, or launched nothing.
-                    _ => return,
+                    _ => return Vec::new(),
                 },
                 // Let go of once nothing on it could change.
-                None if seen => return,
+                None if seen => return Vec::new(),
                 // A call the transcript never showed: the task says whose.
                 None => match task {
                     Some(task) => {
@@ -273,7 +280,7 @@ impl Tracker {
                             },
                         );
                     }
-                    None => return,
+                    None => return Vec::new(),
                 },
             },
             Run::Oldest(task) => self.running.get(task).and_then(|r| r.first()).cloned(),
@@ -284,13 +291,13 @@ impl Tracker {
                 self.early.remove(0);
             }
             self.early.push(end);
-            return;
+            return Vec::new();
         };
         let Some((call, _)) = calls.call_mut(&call_id) else {
-            return;
+            return Vec::new();
         };
         let Some(work) = call.background.as_mut() else {
-            return;
+            return Vec::new();
         };
         let refined = work.finished.is_some();
         work.finished = Some(end.finish);
@@ -304,8 +311,7 @@ impl Tracker {
                     self.refinable.remove(&task);
                 }
             }
-            self.became_final.push(call_id);
-            return;
+            return vec![call_id];
         }
         if let Some(running) = self.running.get_mut(&task) {
             running.retain(|c| *c != call_id);
@@ -315,9 +321,7 @@ impl Tracker {
         }
         // A later run of this work has finished: the end of any earlier
         // run a resume ended would have been written by now.
-        if let Some(earlier) = self.refinable.remove(&task) {
-            self.became_final.extend(earlier);
-        }
+        self.refinable.remove(&task).unwrap_or_default()
     }
 
     /// Whether the call `id`'s run ended by a resume can still learn how.
@@ -325,12 +329,6 @@ impl Tracker {
         self.refinable
             .values()
             .any(|calls| calls.iter().any(|c| c == id))
-    }
-
-    /// The calls whose runs became final since the last call, so that a
-    /// holder of their turns can let them go.
-    pub(crate) fn take_final(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.became_final)
     }
 }
 
@@ -1018,7 +1016,7 @@ mod tests {
             ),
             true,
         );
-        tracker.result(
+        let made_final = tracker.result(
             &mut turn,
             "c2",
             &entry_at(
@@ -1029,16 +1027,16 @@ mod tests {
         );
         assert_eq!(status(&turn, 0), Some(BackgroundStatus::Ended));
         assert!(tracker.is_refinable("c1"));
-        assert!(tracker.take_final().is_empty());
+        assert!(made_final.is_empty());
 
         // The resumed run finishes: the first run's end would have come.
-        tracker.entry(
+        let made_final = tracker.entry(
             &mut turn,
             &entry_at("2026-01-01T00:02:00Z", note("<task-id>a1</task-id>")),
         );
         assert_eq!(status(&turn, 1), Some(BackgroundStatus::Completed));
         assert!(!tracker.is_refinable("c1"));
-        assert_eq!(tracker.take_final(), ["c1"]);
+        assert_eq!(made_final, ["c1"]);
 
         // A notification naming the first run's call after that says nothing.
         tracker.entry(
