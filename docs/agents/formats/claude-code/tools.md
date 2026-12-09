@@ -280,7 +280,11 @@ The end arrives as a `<task-notification>` block:
   `killed` notification may follow; for commands and monitors none
   does.
 - An end can be written before the launch's receipt, when the work is
-  short.
+  short: after the call, before its result. In the transcripts sampled
+  (1598 files, 672,893 entries) none is: each of the 1258 ends read with
+  no run of its task running is a repeat for a run already ended or the
+  end of one launched before the transcript, read while no call awaited
+  its result.
 - Work whose Claude Code process exits never gets its end written: a
   resumed conversation's history holds launches that read as running
   for ever.
@@ -289,7 +293,13 @@ The end arrives as a `<task-notification>` block:
 (see `toolpath_convo::BackgroundWork`). A run a resume ends gets the
 status `Ended` (ended, how unknown) until a notification naming its call
 says how; once a later run of the same agent has finished, any such
-notification would have been written, and `Ended` is final. An entry
+notification would have been written, and `Ended` is final. An end read
+before any run it could end is held only while a call that was
+awaiting its result when the end was read still awaits it: the receipt
+is that result, and, the file being written in the order things
+happened, no call read later can be its launch. None is held otherwise.
+(The rule before held every early end, up to 256, for any later launch
+its time allowed; of the 1258 measured, none ever met one.) An entry
 whose `origin.kind` is anything but `"task-notification"` (a person, a
 peer, a coordinator) is never taken for a notification. One with no
 `origin` is, only when its text is nothing but notification blocks: a

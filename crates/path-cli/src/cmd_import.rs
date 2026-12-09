@@ -1094,11 +1094,15 @@ fn derive_opencode(
             (None, false) => match pick_opencode(&manager, project.as_deref())? {
                 Some(picks) => picks,
                 None => {
-                    let s = manager
-                        .most_recent_session()
+                    // The newest session of either schema.
+                    let newest = manager
+                        .io()
+                        .list_session_metadata(project.as_deref())
                         .map_err(|e| anyhow::anyhow!("{}", e))?
+                        .into_iter()
+                        .next()
                         .ok_or_else(|| anyhow::anyhow!("No opencode sessions found"))?;
-                    return Ok(vec![derive_one(&s.id)?]);
+                    return Ok(vec![derive_one(&newest.id)?]);
                 }
             },
         };

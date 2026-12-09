@@ -24,8 +24,31 @@
 //! `user` is a user turn, `assistant` an assistant turn (text, reasoning
 //! as thinking, tool items as calls, `model.id`, `tokens`, `finish`);
 //! `synthetic`, `system` and `skill` are system turns (text opencode put
-//! before the model); everything else is an event of its type. File
-//! changes (snapshot diffs) are not read from this schema.
+//! before the model); everything else is an event of its type.
+//!
+//! An assistant message's file changes come from its `snapshot` (`start`,
+//! the tree opencode captured when the step began; `end`, when it ended),
+//! diffed in the same snapshot repository and by the same code as the
+//! older tables' step snapshots ([`crate::provider::turn_mutations`]): from
+//! the snapshot the previous assistant message ended on to this one's
+//! last.
+//!
+//! # Migrated sessions
+//!
+//! opencode's migration (`database/v1-migration.bun.ts`) copies a session
+//! from the older tables into these, under the same ids, and keeps the
+//! older tables. The copy loses what those held: each assistant message's
+//! `parentID`, file, agent and retry parts, the step parts (their token
+//! counts, reasons and snapshots, folded into one `snapshot`), and it adds
+//! rows of its own (a user message's synthetic text split into a message
+//! of its own, a closing notice that tools were renamed), named by
+//! [`synthetic_id`]. So a session both schemas hold is read from the older
+//! tables, as before the upgrade, and from these only for what opencode
+//! wrote after copying it ([`copy_of`] tells the copy's rows apart), which
+//! continue from the copy's last row the older tables hold. Any write to a
+//! copied row after the upgrade is not seen: the older tables are not
+//! changed by it. A revert removing copied rows leaves their turns as dead
+//! ends.
 //!
 //! # Background work
 //!
@@ -48,7 +71,7 @@
 //! revert staged; such work reads as running. A launch's end is the first such message
 //! after it that names its work.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -60,6 +83,7 @@ use toolpath_convo::{
 };
 
 use crate::error::Result;
+use crate::reader::{Stamps, changed_parts};
 
 /// The most of a label taken from a call's input.
 const LABEL_CHARS: usize = 120;
@@ -217,53 +241,35 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
-/// The `(message, time_updated)` of the session's message and part rows
-/// written at or after `since`. Reads no `data`.
-pub(crate) fn stamps_since(
-    conn: &Connection,
-    session: &str,
-    since: i64,
-) -> Result<Vec<(String, String, i64)>> {
-    let mut out = Vec::new();
-    let mut stmt = conn.prepare(
-        "SELECT id, time_updated FROM session_message
-         WHERE session_id = ?1 AND time_updated >= ?2",
-    )?;
-    for row in stmt.query_map(params![session, since], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })? {
-        let (id, at) = row?;
-        out.push((format!("m:{id}"), id, at));
-    }
-    let mut stmt = conn.prepare(
-        "SELECT message_id, ordinal, time_updated FROM session_part
-         WHERE session_id = ?1 AND time_updated >= ?2",
-    )?;
-    for row in stmt.query_map(params![session, since], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    })? {
-        let (message, ordinal, at) = row?;
-        out.push((format!("p:{message}:{ordinal}"), message, at));
-    }
-    Ok(out)
-}
-
-/// Every message of the session with its `seq` and how many part rows it
-/// has: what a deletion (a revert) changes. Reads no `data`.
+/// Every message of the session, in `seq` order: its id, `seq` and
+/// `time_updated`. Reads no `data`.
 pub(crate) fn shape(conn: &Connection, session: &str) -> Result<Vec<(String, i64, i64)>> {
     let mut stmt = conn.prepare(
-        "SELECT m.id, m.seq,
-                (SELECT count(*) FROM session_part p WHERE p.message_id = m.id)
-         FROM session_message m WHERE m.session_id = ?1 ORDER BY m.seq ASC",
+        "SELECT id, seq, time_updated FROM session_message
+         WHERE session_id = ?1 ORDER BY seq ASC",
     )?;
     let rows = stmt
         .query_map(params![session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// The part rows of each message of the session whose rows differ from
+/// `kept` (see [`changed_parts`]), keyed by their `ordinal`. Reads no
+/// `data`.
+pub(crate) fn part_stamps(
+    conn: &Connection,
+    session: &str,
+    kept: &HashMap<&str, &[(i64, i64)]>,
+    listed: &HashSet<&str>,
+) -> Result<HashMap<String, Stamps<i64>>> {
+    changed_parts(
+        conn,
+        "SELECT message_id, ordinal, time_updated FROM session_part WHERE session_id = ?1",
+        session,
+        kept,
+        listed,
+    )
 }
 
 // ── Rendering ────────────────────────────────────────────────────────
@@ -304,13 +310,17 @@ fn data_time(data: &Value, key: &str) -> Option<i64> {
     data.get("time")?.get(key)?.as_i64()
 }
 
-/// Render `row` of `session`, with `parent` as its parent and `finishes`
-/// (by call id) for its background launches.
+/// Render `row` of `session`, with `parent` as its parent, `finishes` (by
+/// call id) for its background launches, and its file changes diffed in
+/// `repo` from `prev_snapshot` (the snapshot the assistant message before
+/// it ended on).
 pub(crate) fn render(
     session: &SessionV2,
     row: &Row,
     parent: Option<String>,
     finishes: &HashMap<String, BackgroundFinish>,
+    repo: Option<&git2::Repository>,
+    prev_snapshot: Option<String>,
 ) -> Rendered {
     let created = data_time(&row.data, "created").unwrap_or(row.time_created);
     let text_of = |v: &Value| {
@@ -395,6 +405,14 @@ pub(crate) fn render(
                 .iter()
                 .filter_map(ToolInvocation::as_delegation)
                 .collect();
+            let mut prev = prev_snapshot;
+            t.file_mutations = crate::provider::turn_mutations(
+                repo,
+                &mut prev,
+                &snapshots(row),
+                &t.tool_uses,
+                Some(&session.directory),
+            );
             Rendered::Turn(Box::new(t))
         }
         other => Rendered::Event(ConversationEvent {
@@ -410,6 +428,121 @@ pub(crate) fn render(
     };
     out.set_parent(parent);
     out
+}
+
+/// The snapshots an assistant message names, in order: `snapshot.start`,
+/// then `snapshot.end` when it differs.
+pub(crate) fn snapshots(row: &Row) -> Vec<String> {
+    if row.kind != "assistant" {
+        return Vec::new();
+    }
+    let Some(snapshot) = row.data.get("snapshot") else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for key in ["start", "end"] {
+        if let Some(id) = snapshot.get(key).and_then(Value::as_str)
+            && out.last().is_none_or(|l| l != id)
+        {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// opencode's snapshot repository for `session`, found as for a session of
+/// the older tables.
+pub(crate) fn open_snapshot_repo(
+    session: &SessionV2,
+    resolver: &crate::paths::PathResolver,
+) -> Option<git2::Repository> {
+    resolver
+        .snapshot_gitdir(
+            &session.project_id,
+            std::path::Path::new(&session.directory),
+        )
+        .ok()
+        .and_then(|gd| git2::Repository::open(gd).ok())
+}
+
+/// What a session's rows are rendered from beyond themselves: the item the
+/// first row chains to, and the snapshot the last assistant message before
+/// them ended on. Empty for a session read from this schema alone; for a
+/// migrated one, the last turn and snapshot of the older tables.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Start {
+    pub parent: Option<String>,
+    pub prev_snapshot: Option<String>,
+}
+
+/// The id opencode's migration gives a row it adds after `source`
+/// (`syntheticID` in `database/v1-migration.bun.ts`): the first 16
+/// characters of `source`, then 14 base-62 digits of
+/// `sha256("v1-synthetic:<source>[:<salt>]")`. A salt is taken only when
+/// the unsalted id is already used.
+pub(crate) fn synthetic_id(source: &str, salt: u32) -> String {
+    use sha2::{Digest, Sha256};
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let input = if salt == 0 {
+        format!("v1-synthetic:{source}")
+    } else {
+        format!("v1-synthetic:{source}:{salt}")
+    };
+    // The digest as a big-endian number, divided by 62 fourteen times.
+    let mut n: Vec<u32> = Sha256::digest(input.as_bytes())
+        .iter()
+        .map(|&b| b as u32)
+        .collect();
+    let mut digits = Vec::with_capacity(14);
+    for _ in 0..14 {
+        let mut rem = 0u32;
+        for byte in n.iter_mut() {
+            let cur = (rem << 8) | *byte;
+            *byte = cur / 62;
+            rem = cur % 62;
+        }
+        digits.push(ALPHABET[rem as usize] as char);
+    }
+    let prefix: String = source.chars().take(16).collect();
+    prefix + &digits.iter().rev().collect::<String>()
+}
+
+/// opencode's copy of the older tables' messages among a session's rows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Copy {
+    /// The copy's rows.
+    pub rows: std::collections::HashSet<String>,
+    /// The last of them whose id the older tables hold: where the rows
+    /// written after the copy continue from.
+    pub boundary: Option<String>,
+}
+
+/// opencode's copy of the older tables' messages (`legacy`) among a
+/// session's rows (`ids`, in `seq` order): every row up to the last that
+/// is either one the older tables hold or one the migration added, named
+/// [`synthetic_id`] of the row before it. All rows are scanned, so a copy
+/// whose last older row has since gone from the older tables still ends
+/// at the migration's rows after it. Empty when no row is either.
+pub(crate) fn copy_of<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    legacy: &std::collections::HashSet<String>,
+) -> Copy {
+    let ids: Vec<&str> = ids.into_iter().collect();
+    let copied_at = |i: usize| {
+        legacy.contains(ids[i])
+            || (i > 0 && (0..4).any(|salt| synthetic_id(ids[i - 1], salt) == ids[i]))
+    };
+    let Some(last) = (0..ids.len()).rev().find(|&i| copied_at(i)) else {
+        return Copy::default();
+    };
+    Copy {
+        rows: ids[..=last].iter().map(|id| id.to_string()).collect(),
+        boundary: ids[..=last]
+            .iter()
+            .rev()
+            .find(|id| legacy.contains(**id))
+            .map(|id| id.to_string()),
+    }
 }
 
 /// One `tool` content item as a call.
@@ -717,6 +850,8 @@ pub(crate) fn launches(row: &Row) -> Vec<(String, String)> {
         row,
         None,
         &HashMap::new(),
+        None,
+        None,
     ) {
         Rendered::Turn(t) => t
             .tool_uses
@@ -747,8 +882,14 @@ pub(crate) fn finishes_of<'a>(
     out
 }
 
-/// The whole read of a current-schema session.
-pub(crate) fn view(session: &SessionV2, rows: &[Row]) -> ConversationView {
+/// The whole read of `rows` of a current-schema session, from `start`,
+/// with snapshot diffs from `repo`.
+pub(crate) fn view(
+    session: &SessionV2,
+    rows: &[Row],
+    repo: Option<&git2::Repository>,
+    start: Start,
+) -> ConversationView {
     let launched: Vec<Vec<(String, String)>> = rows.iter().map(launches).collect();
     let ended: Vec<Vec<(String, BackgroundFinish)>> = rows.iter().map(ends).collect();
     let finishes = finishes_of(
@@ -758,17 +899,36 @@ pub(crate) fn view(session: &SessionV2, rows: &[Row]) -> ConversationView {
             .map(|(l, e)| (l.as_slice(), e.as_slice())),
     );
     let mut items = Vec::with_capacity(rows.len());
-    let mut parent: Option<String> = None;
+    let Start {
+        mut parent,
+        mut prev_snapshot,
+    } = start;
     let mut total = TokenUsage::default();
     let mut total_set = false;
+    let mut files_changed: Vec<String> = Vec::new();
     for row in rows {
-        let rendered = render(session, row, parent.take(), &finishes);
+        let rendered = render(
+            session,
+            row,
+            parent.take(),
+            &finishes,
+            repo,
+            prev_snapshot.clone(),
+        );
+        if let Some(last) = snapshots(row).pop() {
+            prev_snapshot = Some(last);
+        }
         parent = Some(rendered.id().to_string());
         items.push(match rendered {
             Rendered::Turn(t) => {
                 if let Some(u) = &t.token_usage {
                     total_set = true;
                     add(&mut total, u);
+                }
+                for m in &t.file_mutations {
+                    if !files_changed.contains(&m.path) {
+                        files_changed.push(m.path.clone());
+                    }
                 }
                 Item::Turn(*t)
             }
@@ -782,7 +942,7 @@ pub(crate) fn view(session: &SessionV2, rows: &[Row]) -> ConversationView {
         items,
         total_usage: total_set.then_some(total),
         provider_id: Some("opencode".into()),
-        files_changed: Vec::new(),
+        files_changed,
         session_ids: vec![session.id.clone()],
         base: Some(SessionBase {
             working_dir: Some(session.directory.clone()),
@@ -797,7 +957,7 @@ pub(crate) fn view(session: &SessionV2, rows: &[Row]) -> ConversationView {
     }
 }
 
-fn add(acc: &mut TokenUsage, u: &TokenUsage) {
+pub(crate) fn add(acc: &mut TokenUsage, u: &TokenUsage) {
     let add = |a: &mut Option<u32>, b: Option<u32>| {
         if let Some(b) = b {
             *a = Some(a.unwrap_or(0) + b);
@@ -835,4 +995,63 @@ pub(crate) fn message_count(conn: &Connection, session: &str) -> Result<usize> {
         params![session],
         |r| r.get::<_, i64>(0),
     )? as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Ids computed by opencode's `syntheticID` algorithm (sha256, base 62),
+    /// independently, in Python.
+    #[test]
+    fn synthetic_ids_are_opencodes() {
+        let source = "msg_e03b4a6630018m4APFhFQVopnG";
+        assert_eq!(synthetic_id(source, 0), "msg_e03b4a663001fY6LFge5VRFvjr");
+        assert_eq!(synthetic_id(source, 1), "msg_e03b4a663001FQuiTmV679BuiN");
+        assert_eq!(
+            synthetic_id(&synthetic_id(source, 0), 0),
+            "msg_e03b4a663001eDSEO3PFSXG9gx"
+        );
+        assert_eq!(synthetic_id("msg_07", 0), "msg_07FikcNxu5ReG6HX");
+    }
+
+    #[test]
+    fn the_copy_is_the_rows_up_to_the_last_older_one_and_what_the_migration_added() {
+        let legacy: HashSet<String> = ["m1", "m2", "m3"].map(String::from).into();
+        let split = synthetic_id("m3", 0);
+        let notice = synthetic_id(&split, 0);
+        // m2 is not among the rows: a migration that dropped a message (a
+        // subtask's) keeps the rows around it.
+        let ids = ["m1", "x_between", "m3", &split, &notice, "m4", "m5"];
+        let copy = copy_of(ids, &legacy);
+        let mut got: Vec<&str> = copy.rows.iter().map(String::as_str).collect();
+        got.sort();
+        let mut want = vec!["m1", "x_between", "m3", split.as_str(), notice.as_str()];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(copy.boundary.as_deref(), Some("m3"));
+        // Rows written after the copy are not in it.
+        let copy = copy_of(["m1", "m9"], &legacy);
+        assert_eq!(copy.rows, HashSet::from(["m1".to_string()]));
+        // Nothing of the older tables: nothing copied.
+        assert_eq!(copy_of(["a", "b"], &legacy), Copy::default());
+        assert_eq!(copy_of(["m1"], &HashSet::new()), Copy::default());
+    }
+
+    /// The older tables lost their last copied message after the
+    /// migration: the notice the migration added after it still ends the
+    /// copy, and the boundary is the last row they still hold.
+    #[test]
+    fn the_copy_ends_at_the_migrations_rows_when_older_rows_are_gone() {
+        let legacy: HashSet<String> = ["m1"].map(String::from).into();
+        let notice = synthetic_id("m2", 0);
+        let copy = copy_of(["m1", "m2", notice.as_str(), "m3"], &legacy);
+        let mut got: Vec<&str> = copy.rows.iter().map(String::as_str).collect();
+        got.sort();
+        let mut want = vec!["m1", "m2", notice.as_str()];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(copy.boundary.as_deref(), Some("m1"));
+    }
 }

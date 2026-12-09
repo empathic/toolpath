@@ -157,16 +157,11 @@ fn derive_one(source: ShowSource, config: &Config) -> Result<toolpath::v1::Path>
             session,
             project: _,
         } => {
+            // Either schema, as import and share derive it.
             let manager = providers::opencode_convo(config);
-            let s = manager
-                .read_session(&session)
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
             let cfg = toolpath_opencode::derive::DeriveConfig::default();
-            Ok(toolpath_opencode::derive::derive_path_with_resolver(
-                &s,
-                &cfg,
-                manager.resolver(),
-            ))
+            toolpath_opencode::derive::derive_session(&manager, &session, &cfg)
+                .map_err(|e| anyhow::anyhow!("{}", e))
         }
         ShowSource::Cursor {
             session,

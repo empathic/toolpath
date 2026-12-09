@@ -61,20 +61,26 @@ let path = derive_path(&convo, &DeriveConfig::default());
 ## Schemas
 
 Current opencode releases write `session_v2` / `session_message` /
-`session_part` and copy older sessions into them; older releases wrote
-`session` / `message` / `part`. `OpencodeConvo::load_view`, the
-`ConversationProvider` impl (load, list) and the watcher read a session
-from the current schema when it has it and from the older tables
-otherwise, and so does `derive::derive_session` (what path-cli derives
-with). The typed `read_session` reads the older tables only. On a migrated store a session from before the upgrade is read (and
-derived) from its current-schema copy, which carries no snapshot-diff file
-mutations: `snapshot.start`/`end` of the current schema are not read.
+`session_part` and copy older sessions into them (keeping the older
+tables); older releases wrote `session` / `message` / `part`.
+`OpencodeConvo::load_view`, the `ConversationProvider` impl (load, list),
+the watcher and `derive::derive_session` (what path-cli derives with) read
+either. A session only one schema holds is read from it. A session both
+hold (a migrated store) is read from the older tables, which the copy
+loses detail of, and from the current schema for what opencode wrote
+after copying it; so it derives the document it derived before the
+upgrade, followed by what came after. File changes come from snapshot
+diffs in both schemas (the current one's `snapshot.start` / `end`). The
+typed `read_session` reads the older tables only.
 
 ## Watching a session and background work
 
-`ConversationWatcher` follows one session: each poll reads only the
-rows stamped since the last (and the session's message ids and part
-counts, to see deletions), and a consumer that keeps the turns it is
+`ConversationWatcher` follows one session: each poll lists the session's
+message and part rows with their stamps (no `data` read), compares them
+row by row with the last poll's, and reads only the messages that are
+new, changed or gone, whatever their stamps (see the format doc for the
+one write it can miss: a second write in the same millisecond, committed
+late), and a consumer that keeps the turns it is
 sent (`Turn`, `TurnUpdated`, `TurnRemoved`) holds what a whole read
 gives. Work a call leaves running is in `ToolInvocation.background`
 (`reports_background_work()` is `true`): background `task` runs in the

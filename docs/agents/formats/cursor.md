@@ -864,30 +864,66 @@ source. Suggested mapping into `ConversationView` + `toolpath::v1::Path`:
 `store.db` is not watched). Nothing in the bubble store is appended:
 rows are rewritten in place and carry no version or write time, so the
 watcher keeps the rows it parsed and, in one read transaction per poll,
-asks only for what may have changed:
+asks only for what may have changed. The table is declared `ON CONFLICT
+REPLACE`, as VS Code declares `ItemTable`, which VS Code writes with a
+plain `INSERT`; we **assume, without having verified it in Cursor's
+code**, that Cursor writes `cursorDiskKV` the same way. An `INSERT` into
+such a table deletes the old row and inserts the new one under a new
+SQLite rowid (checked against SQLite: the rowid changes even for the
+table's newest row), so the rowid serves as the row's version. To check
+the assumption, look in the workbench bundle for how `cursorDiskKV` is
+written:
+
+```sh
+grep -oE '.{0,80}cursorDiskKV.{0,80}' \
+  '/Applications/Cursor.app/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js' \
+  | sort -u
+```
+
+If Cursor wrote with `UPDATE` instead, the rowid would not change and
+the watcher would be back to the old gap (a settled bubble rewritten at
+exactly its old size is missed), nothing worse. A poll reads:
 
 1. `composerData:<id>` by key, compared as text with the last poll's.
 2. The head: its `composerHeaders` row by key (Cursor 3.24+); else the
    legacy `ItemTable` index, parsed again only when its size or the
    composer's header row changed (it holds every composer's head).
-3. Key and `octet_length(value)` of every `bubbleId:<id>:*` row: a range
-   over the key index, no body read. The one part of a poll that grows
-   with the session (one index entry per bubble).
-4. The body of each bubble that is new, changed size, or can still change
-   at the same size: the last bubble and any tool bubble not yet
-   `completed`/`error`.
-5. Content blobs (`composer.content.*`) and model-history blobs
-   (`agentKv:blob:*`) not read before; both are content-addressed, so
-   each is read once, and one a bubble names that is not there yet is
-   looked for again on the next poll.
+3. Key, `octet_length(value)` and rowid of every `bubbleId:<id>:*` row:
+   a range over the key index, no body read. With the header row, the
+   part of a poll that grows with the session (one index entry and one
+   header entry per bubble).
+4. The body of each bubble that is new, changed size or rowid, or can
+   still change at the same size and rowid (a writer updating in place):
+   the last bubble and any tool bubble not yet `completed`/`error`.
+5. Content blobs (`composer.content.*`) a bubble names and model-history
+   blobs (`agentKv:blob:*`) the header names, not read before; both are
+   content-addressed, so each is read once, and one named that is not
+   there yet is looked for again on the next poll.
 
-When something changed, the view is rebuilt from the kept rows by the
-same code as a whole read, in memory, and each turn's JSON is compared
-(by hash) with what was last sent: new turns go out as `Turn`, changed
-ones as `TurnUpdated`. A consumer that replaces its copies by id holds
-what `load_conversation` gives. Every turn is kept, since any bubble can
-be rewritten and a turn depends on its neighbours (fanned-out
-`<id>-tool-<k>` calls, system text anchored before it, its parent).
+When something changed, the turns are put together as a whole read puts
+them together (`session_to_view` and the watcher share the code): each
+bubble renders to a turn on its own (its piece: the bubble, the
+composer's workspace and default model, and the content blobs it names
+decide it), and the pieces are placed: fanned-out `<id>-tool-<k>` calls
+merged into their turn, the model history's system text placed, parents
+chained. The watcher keeps each piece with a hash of its JSON and renders
+again only the pieces of the bubbles it read again (every piece when the
+workspace or default model changed; those naming a blob that arrived).
+Placing walks the pieces by reference and gives each turn a fingerprint
+(its pieces' hashes, or its system text, and its parent); only a turn
+whose fingerprint differs from what was last sent is put together and
+sent, a new one as `Turn`, a changed one as `TurnUpdated`. A consumer
+that replaces its copies by id holds what `load_conversation` gives.
+Every piece is kept, since any bubble can be rewritten and a turn
+depends on its neighbours.
+
+On a synthetic composer of 6000 bubbles (~2 KB each), a poll that
+re-reads one streaming bubble went from 26 ms to 7.4 ms and one that
+appends a bubble from 26 ms to 12 ms (minimums over 50 polls; an idle
+poll is 6–8 ms either way, mostly the header row and the key range).
+The benchmark is `crates/toolpath-cursor/tests/watcher_bench.rs`, an
+ignored test: `cargo test --release -p toolpath-cursor --test
+watcher_bench -- --ignored --nocapture`.
 
 A turn a whole read stops giving (a deleted bubble, an undo) is sent as
 `TurnRemoved`. The watcher keeps each parsed bubble once, and only the
@@ -895,9 +931,10 @@ content and model-history blobs the current bubbles and header name. A
 poll that fails keeps none of the rows it read; the next reads the
 composer whole and sends only what differs from what was sent.
 
-Limits: an older settled bubble rewritten at exactly its old size is
-missed until its size changes (or `reset`); a turn a rewrite places
-before turns already sent arrives after them.
+Limits: an older settled bubble updated in place (`UPDATE`, which keeps
+the rowid; assumed not to be how Cursor writes) at exactly its old size is
+missed until its size or rowid changes (or `reset`); a turn a rewrite
+places before turns already sent arrives after them.
 
 ## Background work
 

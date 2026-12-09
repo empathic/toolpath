@@ -570,7 +570,7 @@ fn a_second_write_in_the_same_millisecond_is_read() {
 }
 
 #[test]
-fn a_write_stamped_before_the_look_back_is_found_only_if_it_adds_rows() {
+fn a_write_with_any_stamp_is_found() {
     let (store, mut w, mut c) = two_messages();
     store.apply(&Write::Part {
         id: "prt_b",
@@ -580,8 +580,7 @@ fn a_write_stamped_before_the_look_back_is_found_only_if_it_adds_rows() {
         data: text("two"),
     });
     c.take(w.poll().unwrap());
-    // A new message committed late with an old stamp: found by the
-    // per-poll id list.
+    // A new message committed late with an old stamp.
     store.apply(&Write::Message {
         id: "msg_c",
         created: 2300,
@@ -597,9 +596,7 @@ fn a_write_stamped_before_the_look_back_is_found_only_if_it_adds_rows() {
     });
     c.take(w.poll().unwrap());
     assert_eq!(json(&c.turns), json(&store.whole()));
-    // An in-place rewrite stamped more than LOOKBACK_MS before the newest
-    // stamp is not: the pinned gap (opencode stamps writes with the clock,
-    // so a rewrite is never stamped that far back).
+    // An in-place rewrite stamped long before the newest stamp read.
     store.apply(&Write::Part {
         id: "prt_a",
         message: "msg_a",
@@ -607,8 +604,265 @@ fn a_write_stamped_before_the_look_back_is_found_only_if_it_adds_rows() {
         updated: 2001,
         data: text("ONE"),
     });
+    let events = w.poll().unwrap();
+    assert!(
+        matches!(events.as_slice(), [WatcherEvent::TurnUpdated(t)] if t.text == "ONE"),
+        "{events:?}"
+    );
+    c.take(events);
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    // A message row rewritten with an old stamp too.
+    store.apply(&Write::Message {
+        id: "msg_a",
+        created: 2000,
+        updated: 2002,
+        data: serde_json::json!({"role":"user","time":{"created":0},"agent":"plan","model":{"providerID":"p","modelID":"m"}}).to_string(),
+    });
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    assert!(w.poll().unwrap().is_empty(), "idle");
+}
+
+/// The clock steps back between writes: every write after is stamped
+/// before what was read already, and is found all the same, a second
+/// write in the same (earlier) millisecond included.
+#[test]
+fn a_clock_stepped_back_loses_no_write() {
+    let (store, mut w, mut c) = two_messages();
+    store.apply(&Write::Part {
+        id: "prt_b",
+        message: "msg_b",
+        created: 2100,
+        updated: 90_000,
+        data: text("two, at 90 s"),
+    });
+    c.take(w.poll().unwrap());
+    // The clock is back at 3 s.
+    for (at, t) in [(3000, "two, at 3 s"), (3000, "two, at 3 s, again")] {
+        store.apply(&Write::Part {
+            id: "prt_b",
+            message: "msg_b",
+            created: 2100,
+            updated: at,
+            data: text(t),
+        });
+        c.take(w.poll().unwrap());
+        assert_eq!(json(&c.turns), json(&store.whole()), "{t}");
+    }
+    store.apply(&Write::Message {
+        id: "msg_c",
+        created: 3001,
+        updated: 3001,
+        data: user(),
+    });
+    store.apply(&Write::Part {
+        id: "prt_c",
+        message: "msg_c",
+        created: 3001,
+        updated: 3001,
+        data: text("three"),
+    });
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    assert_eq!(c.turns.len(), 3);
+}
+
+/// Writes that leave a message's part count, newest stamp and sum of
+/// stamps as they were (what a fingerprint of those would miss): two rows
+/// trading stamps, and a row deleted while another is added with its
+/// stamp. Each row is compared with itself, so both are found.
+#[test]
+fn writes_whose_stamps_cancel_out_are_found() {
+    let (store, mut w, mut c) = two_messages();
+    for (id, at, t) in [("prt_b2", 2101, "more"), ("prt_b3", 2105, "most")] {
+        store.apply(&Write::Part {
+            id,
+            message: "msg_b",
+            created: at,
+            updated: at,
+            data: text(t),
+        });
+    }
+    c.take(w.poll().unwrap());
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    // prt_b and prt_b2 trade stamps (2100, 2101): the count, newest and sum
+    // stay.
+    for (id, created, at, t) in [("prt_b", 2100, 2101, "TWO"), ("prt_b2", 2101, 2100, "MORE")] {
+        store.apply(&Write::Part {
+            id,
+            message: "msg_b",
+            created,
+            updated: at,
+            data: text(t),
+        });
+    }
+    let events = w.poll().unwrap();
+    assert!(events.iter().any(|e| e.is_update()), "{events:?}");
+    c.take(events);
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    // prt_b2 (stamped 2100) is deleted and prt_b4 added at 2100.
+    store
+        .conn
+        .execute("DELETE FROM part WHERE id = 'prt_b2'", [])
+        .unwrap();
+    store.apply(&Write::Part {
+        id: "prt_b4",
+        message: "msg_b",
+        created: 2101,
+        updated: 2100,
+        data: text("instead"),
+    });
+    let events = w.poll().unwrap();
+    assert!(events.iter().any(|e| e.is_update()), "{events:?}");
+    c.take(events);
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    assert!(c.turns[1].text.contains("instead"), "{}", c.turns[1].text);
+}
+
+/// The one write a poll cannot see: a row rewritten with the stamp it
+/// already had (a second write in the same millisecond), committed after
+/// the poll that follows the one that read the first write. Read again
+/// once more after a change, a message misses only that; the turn catches
+/// up with the message's next write.
+#[test]
+fn a_rewrite_that_keeps_its_stamp_is_seen_only_on_the_poll_after_a_change() {
+    let (store, mut w, mut c) = two_messages();
+    store.apply(&Write::Part {
+        id: "prt_b",
+        message: "msg_b",
+        created: 2100,
+        updated: 2200,
+        data: text("two!"),
+    });
+    c.take(w.poll().unwrap());
+    // The poll after the change reads the message again: nothing new.
+    assert!(w.poll().unwrap().is_empty());
+    // Now a rewrite at 2200 again is not seen.
+    store.apply(&Write::Part {
+        id: "prt_b",
+        message: "msg_b",
+        created: 2100,
+        updated: 2200,
+        data: text("two!!"),
+    });
     assert!(w.poll().unwrap().is_empty());
     assert_ne!(json(&c.turns), json(&store.whole()));
+    // Until the next write to the message.
+    store.apply(&Write::Part {
+        id: "prt_b",
+        message: "msg_b",
+        created: 2100,
+        updated: 2201,
+        data: text("two!!!"),
+    });
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&store.whole()));
+}
+
+/// The current schema: part rows trading stamps, one deleted while another
+/// is added with its stamp, and a rewrite that keeps its stamp.
+#[test]
+fn current_schema_rows_are_compared_one_by_one() {
+    let s = V2::new(false);
+    s.message("msg_01", "user", 1, 1100, v2_user("hi", 1100));
+    s.message("msg_02", "assistant", 2, 1200, v2_assistant(1200, false));
+    for (ordinal, at, t) in [(0, 1201, "a"), (1, 1202, "b"), (2, 1205, "c")] {
+        s.part(
+            "msg_02",
+            ordinal,
+            at,
+            serde_json::json!({"type": "text", "text": t}),
+        );
+    }
+    let mut w = ConversationWatcher::new(s.manager(), "ses_v2".into());
+    let mut c = Consumer::default();
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&s.whole()));
+    // Ordinals 0 and 1 trade stamps.
+    for (ordinal, at, t) in [(0, 1202, "A"), (1, 1201, "B")] {
+        s.part(
+            "msg_02",
+            ordinal,
+            at,
+            serde_json::json!({"type": "text", "text": t}),
+        );
+    }
+    let events = w.poll().unwrap();
+    assert!(events.iter().any(|e| e.is_update()), "{events:?}");
+    c.take(events);
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&s.whole()));
+    // Ordinal 1 (stamped 1201) is deleted and ordinal 3 added at 1201.
+    s.conn
+        .execute(
+            "DELETE FROM session_part WHERE message_id = 'msg_02' AND ordinal = 1",
+            [],
+        )
+        .unwrap();
+    s.part(
+        "msg_02",
+        3,
+        1201,
+        serde_json::json!({"type": "text", "text": "D"}),
+    );
+    let events = w.poll().unwrap();
+    assert!(events.iter().any(|e| e.is_update()), "{events:?}");
+    c.take(events);
+    assert_eq!(json(&c.turns), json(&s.whole()));
+    // After the poll that reads a change again, a rewrite keeping its
+    // stamp is not seen, until the message's next write.
+    assert!(w.poll().unwrap().is_empty());
+    s.part(
+        "msg_02",
+        3,
+        1201,
+        serde_json::json!({"type": "text", "text": "DD"}),
+    );
+    assert!(w.poll().unwrap().is_empty());
+    assert_ne!(json(&c.turns), json(&s.whole()));
+    s.part(
+        "msg_02",
+        3,
+        1206,
+        serde_json::json!({"type": "text", "text": "DDD"}),
+    );
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&s.whole()));
+}
+
+/// The current schema: a row rewritten in place with an old stamp, and
+/// after the clock stepped back.
+#[test]
+fn a_current_schema_write_with_any_stamp_is_found() {
+    let s = V2::new(false);
+    s.message("msg_01", "user", 1, 1100, v2_user("hi", 1100));
+    s.message("msg_02", "assistant", 2, 1200, v2_assistant(1200, false));
+    s.part(
+        "msg_02",
+        0,
+        1201,
+        serde_json::json!({"type": "text", "text": "Hello"}),
+    );
+    s.message("msg_03", "user", 3, 90_000, v2_user("later", 90_000));
+    let mut w = ConversationWatcher::new(s.manager(), "ses_v2".into());
+    let mut c = Consumer::default();
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&s.whole()));
+    for (at, t) in [(1202, "Hello there"), (1202, "Hello there!"), (1150, "Hi")] {
+        s.part(
+            "msg_02",
+            0,
+            at,
+            serde_json::json!({"type": "text", "text": t}),
+        );
+        let events = w.poll().unwrap();
+        assert!(events.iter().any(|e| e.is_update()), "{t}: {events:?}");
+        c.take(events);
+        assert_eq!(json(&c.turns), json(&s.whole()), "{t}");
+    }
+    assert!(w.poll().unwrap().is_empty(), "idle");
 }
 
 #[test]
@@ -947,7 +1201,8 @@ fn ddl_table(name: &str) -> String {
 
 /// opencode upgraded while a session is watched: it copies the session
 /// into the current schema and writes there from then on. The watcher
-/// follows it there.
+/// keeps what the older tables gave, as a whole read does, and follows
+/// what opencode writes after the copy.
 #[test]
 fn a_session_copied_into_the_current_schema_mid_watch_is_followed_there() {
     let (store, mut w, mut c) = two_messages();
@@ -962,8 +1217,8 @@ fn a_session_copied_into_the_current_schema_mid_watch_is_followed_there() {
             params![DIR],
         )
         .unwrap();
-    // The copy: msg_a only (msg_b reverted on the way), then a new message.
-    for (id, seq, text) in [("msg_a", 1, "one"), ("msg_c", 2, "three")] {
+    // The copy (its text differs, to show it is not what is read).
+    for (id, seq, text) in [("msg_a", 0, "one (copy)"), ("msg_b", 1, "two (copy)")] {
         store
             .conn
             .execute(
@@ -974,14 +1229,28 @@ fn a_session_copied_into_the_current_schema_mid_watch_is_followed_there() {
             .unwrap();
     }
     let events = w.poll().unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter_map(|e| e.removed())
-            .collect::<Vec<_>>(),
-        ["msg_b"]
+    assert!(events.is_empty(), "the copy is no news: {events:?}");
+    // Written after the copy.
+    store
+        .conn
+        .execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES ('msg_c', 'ses_1', 'user', 2, 3100, 3100, ?1)",
+            params![v2_user("three", 3100).to_string()],
+        )
+        .unwrap();
+    let events = w.poll().unwrap();
+    assert!(
+        matches!(events.as_slice(), [WatcherEvent::Turn(t)] if t.id == "msg_c" && t.parent_id.as_deref() == Some("msg_b")),
+        "{events:?}"
     );
     c.take(events);
-    assert_eq!(json(&c.turns), json(&store.whole()));
+    let whole = store.whole();
+    assert_eq!(json(&c.turns), json(&whole));
+    assert_eq!(
+        whole.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+        ["one", "two", "three"]
+    );
+    assert_eq!(w.seen_count(), 3);
     assert!(w.poll().unwrap().is_empty());
 }

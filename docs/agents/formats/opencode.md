@@ -30,8 +30,10 @@ addressed by content hash.
 > describes the `session` / `message` / `part` tables opencode wrote
 > through mid-2026. Current releases write `session_v2` /
 > `session_message` / `session_part` instead and copy older sessions
-> into them under the same ids; `toolpath-opencode` reads a session from
-> the current schema when it has it, from the older tables otherwise.
+> into them under the same ids, keeping the older tables;
+> `toolpath-opencode` reads a session from whichever schema has it, and a
+> session both have from the older tables, then from the current schema
+> for what was written after the copy (see [Migrated sessions](#migrated-sessions)).
 
 Date: **2026-04-21**. Revisit when the schema migrations advance past
 `0010` (tracked in `__drizzle_migrations`), the opencode minor
@@ -792,17 +794,22 @@ the **parent** session with a new user message whose one text part is
 </task>
 ```
 
-A background task that is cancelled gets no such message. No other
-tool (shell included) outlives its call.
+A background task that is cancelled gets no such message
+(`notifyBackgroundResult` injects one only for a job whose status is
+`completed` or `error`). No other tool (shell included) outlives its
+call.
 
 `toolpath-opencode` reads a receipt as `ToolInvocation.background`
 (`kind: Delegation`, `id` = the child session id, `label` = the
 description, `started_at` = the call's `time.end`) and a synthetic
 `<task …state="completed|error">` part as the end (`Completed` /
 `Failed`, `at` = the message's `time_created`, `summary` = the
-`<summary>`) of every run of that task still running before it. A
-cancelled task reads as running. `reports_background_work()` is
-`true`.
+`<summary>`) of every run of that task still running before it. Since
+a cancelled task's end is never written, a run with no end has
+`end_recording: Unknown` (`state()` is `Unknown`, not `Running`): it may
+be running or cancelled. `reports_background_work()` is `true`. In the
+current schema every end opencode settles, cancellation included, is
+written, so work there is `Recorded`.
 
 ## The current schema (`session_v2`)
 
@@ -835,10 +842,71 @@ error}}`) are `session_part` rows by `ordinal`; a row written before the
 split keeps them inline in `data.content`. `toolpath-opencode` maps
 `user` to a user turn, `assistant` to an assistant turn, `synthetic` /
 `system` / `skill` to system turns and the rest to events, in `seq`
-order; it reads no snapshot diffs from this schema. On a migrated store a
-session from before the upgrade is read, and derived by path-cli, from
-its current-schema copy, so it loses the snapshot-diff file mutations
-the older tables gave it.
+order, each chained to the item before it.
+
+An assistant message records the snapshots of its step as `snapshot
+{start, end, files}` (`session/message-updater.ts`: `start` when the step
+begins, `end` and `files` when it ends; opencode's own turn diff,
+`session/diff.ts`, compares a range's first `start` with its last `end`).
+They are trees in the same snapshot repository as the older tables'
+(`snapshot/<project-id>/<hash(worktree)>`, `snapshot.ts`).
+`toolpath-opencode` diffs them exactly as it diffs the older tables' step
+snapshots: from the snapshot the previous assistant message ended on
+(`end`, else `start`) — this message's `start` for the first, or when the
+repository does not hold that snapshot (one written in another
+repository) — to this message's last, through the same resolution of the repository from the
+session's `project_id` and `directory`.
+
+In both schemas, each file-writing call (`write`, `edit`, `multiedit`,
+`patch`, `delete`: `ToolCategory::FileWrite`) is matched to the diff's
+change of the file its input names (`filePath`, `file_path` or `path`,
+absolute or relative, taken relative to the turn's working directory as
+the derived document keys files) and that change is attributed to it
+(`tool_id`); a file it names that the diff does not cover (a gitignored
+path, no snapshot repository) gets a change from the call alone
+(`operation` from the tool: `write` → `add`, `edit` → `update`). Reads,
+searches, listings and shell calls make no change of their own; what a
+shell command wrote shows in the diff, unattributed.
+
+### Migrated sessions
+
+opencode's one-time migration (`database/v1-migration.bun.ts`,
+`transformSession`) copies each older session under the same ids,
+`seq` from 0 in `(time_created, id)` order, and keeps the older tables.
+The copy is lossy: an assistant message loses its `parentID`, its step
+parts (per-step snapshots, reasons and tokens; the first `step-start`
+snapshot becomes `snapshot.start`, the last `step-finish` one
+`snapshot.end`, `patch` files `snapshot.files`) and its file, agent and
+retry parts; a user message's synthetic text parts move to a `synthetic`
+message of their own; subtask-only user messages and compaction summaries
+are dropped; and when the history calls a tool that was renamed (`bash`,
+`task`, `apply_patch`) or whose input changed (`read`, `edit`, `write`,
+`skill`) or that was removed (`todowrite`), a `system` notice closes the
+copy. Rows the migration adds are named `syntheticID(<row before>)`: the
+first 16 characters of that id, then 14 base-62 digits of
+`sha256("v1-synthetic:<id>")` (a `:<salt>` is appended on a collision).
+
+So `toolpath-opencode` reads a session both schemas hold from the older
+tables, exactly as it read them before the current schema existed, and
+reads from the current schema only the rows after the copy: the copy is
+every row up to the last one that is either a row whose id the older
+tables hold or a row named `syntheticID` of the row before it (all rows
+are scanned, so the copy still ends at the migration's own rows if the
+older tables have since lost their last copied message). The rows after
+it continue from the copy's last row the older tables hold: they chain
+to that message's turn (or the last turn before it), and their snapshot
+diffs start from the snapshot the last older assistant turn up to there
+ended on. A derived document of a migrated session is the one derived
+before the upgrade, followed by what was written after it. Any write the
+current schema makes to a copied row after the upgrade is not seen (the
+older tables keep the row as it was); a revert that removes copied rows
+leaves their turns in place, and the rows written after it continue from
+the last copied row that survives, so the reverted turns end up as dead
+ends. Without the older tables, the copy alone gives the
+same file changes as long as each assistant message is one step, as
+opencode wrote them (its `start` and `end` are then the snapshots the
+older tables' diff was taken between); its conversation steps differ
+(no `parentID`, the added rows).
 
 Background work in this schema: a subagent always runs in the
 background (its call's result says `The subagent is working in the
@@ -876,31 +944,48 @@ busy timeout against opencode's writes). Each row carries
 upsert, so a part rewritten in place from `running` to `completed` gets
 a new stamp). A poll:
 
-- asks for the stamps of the session's message and part rows written
-  at or after the newest stamp it has read, less 5 s for a write
-  committed after a later-stamped one, selecting no `data`; rows at the
-  newest stamp are read again every poll, since a second write in the
-  same millisecond keeps the stamp;
-- asks for every message id of the session and its part count (no
-  `data`): a message gone or parts deleted (a revert) show only there,
-  and a message committed late with an old stamp is found there too;
-- reloads only the messages those name and renders them with the same
-  per-message code as a whole read, plus any message whose rendering
-  depends on them (a launch a later message ended, a snapshot diff
-  starting from a changed snapshot, the item a turn chains to).
+- asks for every message row of the session (`id`, its place, its
+  `time_updated`) and every part row (`message_id`, its key in the message
+  — `id` in `part`, `ordinal` in `session_part` — and its `time_updated`),
+  selecting no `data`, and compares them row by row with the rows the
+  poll before read: a row added or deleted, or with another stamp than it
+  had, is found whatever the stamp is (stamps are compared only for
+  equality, so a row rewritten with an old stamp, or after the clock
+  stepped back, is found, and no two writes can cancel out); a message
+  gone or parts deleted (a revert) show there too;
+- reloads the messages that are new or whose rows or place changed, and
+  once more on the next poll each message that changed (a
+  second write in the same millisecond keeps a row's stamp), and renders
+  them with the same per-message code as a whole read, plus any message
+  whose rendering depends on them (a launch a later message ended, a
+  snapshot diff starting from a changed snapshot, the item a turn chains
+  to).
 
 New turns arrive as `Turn`, changed ones as `TurnUpdated`, turns whose
 message is gone as `TurnRemoved`, non-turn items as `Progress`. A poll
 that fails keeps nothing it read.
 
-Cost: there is no index on `time_updated`, so SQLite walks the
-session's rows through the `session_id` indexes and filters on the
-stamp, and counts each message's parts through the part table's message
-index: page walks over the session per poll, decoding no JSON. Between
-polls the watcher keeps a small record per message, not the turns.
-Limit: a row rewritten in place with a stamp more than 5 s older than
-the newest one read is missed (opencode stamps with the clock, so it
-does not write one).
+Cost: two queries per schema per poll, walking the session's message
+and part rows through their `session_id` indexes and reading each row's
+key and `time_updated` (they precede `data`, so no `data` page is read):
+page walks over the session, decoding no JSON, as the stamp filter they
+replace did. A message whose rows match is compared in place, without
+copying a row; the rows opencode copied from the older tables, which a
+migrated session reads from those, are skipped the same way. On 2,000 messages of 25 parts (`tests/watcher_bench.rs`,
+release, minimum of 50 polls) an idle, streaming or appending poll
+takes 8.5–13 ms in the older schema and 15–20 ms in the current one on a
+busy laptop: the same, within its noise, as the fingerprint of per-message
+counts and sums it replaces (10–14 and 14–19 ms). An idle poll reloads no
+message. Between polls the watcher keeps a small record per message, not
+the turns; for each part row, two integers (`ordinal`, stamp) in the
+current schema, its `id` and a stamp in the older one.
+
+Limit: a write that leaves a row with the key and stamp it had (a second
+write to the row in the same millisecond: an update, or a delete and an
+insert under the same key) is not seen by the comparison. Reading each
+changed message once more on the next poll catches it, unless the second
+write commits after that next poll began; then the turn stays as it was
+until the message's next write.
 
 ## What a `toolpath-opencode` provider needs
 

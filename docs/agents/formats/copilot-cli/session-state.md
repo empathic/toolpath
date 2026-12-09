@@ -95,17 +95,33 @@ identifier across these.
 ## Watching a session
 
 `events.jsonl` is only appended to, so `toolpath_copilot::ConversationWatcher`
-follows a session by reading it from where its last poll stopped: a `stat`
-and the bytes appended since, nothing more. It reads whole lines only (a
-partial last line waits for the next poll), and reads the file again from
-its start when it is shorter than what was read or, on Unix, a different
-file, sending `TurnRemoved` for each turn read before that the new file
-no longer has. The lines go through the same fold as a whole read, so a consumer
+follows a session by reading it from where its last poll stopped: a `stat`,
+the file's first line, and the bytes appended since. It reads whole lines
+only (a partial last line waits for the next poll), and reads the file
+again from its start when it is shorter than what was read, a different
+file (by device and inode on Unix, by creation time elsewhere), or a file
+whose first line is not byte for byte the one read (the `session.start`,
+which carries the session's `sessionId` and `startTime`; an append never
+changes it). The last covers what file identity misses: Windows
+file-system tunneling gives a file renamed over another the old one's
+creation time, and a file truncated and written again keeps its inode.
+The one replacement not seen is one no shorter than what was read whose
+first line is byte-identical (pinned by a test). Read again, a turn the consumer already has
+comes as `TurnUpdated` only when it changed (`Turn` is only ever a
+turn's first sending), and each turn read before that the new file no
+longer has as `TurnRemoved`. The lines go through the same fold as a whole read, so a consumer
 that replaces each turn by id converges on the whole read's turns. The
 watcher holds only the turns a later line can still change (the open
 assistant turn, a turn with a call that has no result yet or a sub-agent
 not finished, and the last assistant turn, where a `session.shutdown`
 settles the session's unreported token counts), sends a changed one again
-as `TurnUpdated`, and lets go of a turn once nothing on it can change.
+as `TurnUpdated`, and lets go of a turn once nothing on it can change. A
+`subagent.completed` repeated after its turn was let go of is not kept.
+A whole read gives every turn that names no model the model of the
+session's first `session.start`, up front; the watcher gives it to the
+turns read after that line. Copilot writes `session.start` first, so they
+agree. A file whose turns come before its first `session.start` has not
+been seen; there the watcher's earlier turns lack the default model a
+whole read gives them (a known gap, pinned by a test).
 Non-turn events arrive as `Progress` with the event's `type` as the kind.
 

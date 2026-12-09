@@ -35,7 +35,10 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `KillShell`; from a monitor's expiry; and from a resume, which ends
   every earlier run of that agent as `Ended` until a notification naming
   its call says how (final once a later run of the agent has finished,
-  when the watcher lets the turn go). An end written before its receipt is kept for it. A
+  when the watcher lets the turn go). An end written before its receipt
+  is kept for it, only while a call awaiting its result when the end was
+  read still awaits it: in 1598 sampled transcripts no early end met a
+  receipt, and none arrived while a call awaited one. A
   result written twice is read once. An entry with an `origin` other
   than `task-notification` is never read as a notification; one with no
   `origin` is, only when its text is nothing but notification blocks.
@@ -57,7 +60,7 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   removed and sent; a removal can be transient (a source caught half
   rewritten). **Breaking** — `BackgroundWork` gains `end_recording:
   EndRecording` (`Recorded`, the default and left out of the JSON;
-  `NotRecorded`; `Unknown`): whether the transcript will record the
+  `Unknown`): whether the transcript will record the
   work's end at all. `is_running()` is now true only for work with no end
   whose end is `Recorded` (so `running_background_work()` lists only
   that); the new `may_be_running()` is any work with no end recorded,
@@ -79,9 +82,18 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `inter_agent_communication` line, or v1 `wait_agent`/`close_agent`);
   `reports_background_work()` is `true`. A cell's or process's end, and a
   v1 agent's, is written only if the model asks again, so their
-  `end_recording` is `Unknown`; a v2 agent's is `Recorded`. A command's or
-  patch's end written after its round is over reaches a whole read but
-  not a turn the watcher let go of (pinned by a test). The watcher holds
+  `end_recording` is `Unknown`; a v2 agent's is `Recorded`. A turn the
+  watcher let go of forgets its calls, so a command's or patch's end
+  written after its round is over (Codex writes it within the round; no
+  sampled rollout has one later) reaches a whole read only, a known gap
+  pinned by a test. While the
+  rollout does not exist yet, the watcher walks the session tree on its
+  first poll and after that lists only the date buckets of today and the
+  id's time (`PathResolver::find_recent_rollout_file`), where a new
+  rollout lands (for a partial id, today's buckets, matched when exactly
+  one stem contains it); `find_rollout_file` looks for a bare
+  UUIDv7 in its own day's buckets before walking (and walks, to report
+  the id ambiguous, when they hold more than one file with it). The watcher holds
   the turn of `Unknown` work until its end comes. A rollout that shrank
   is read again from its start, with `TurnRemoved` for the turns it no
   longer has. A tool output written as a list
@@ -93,11 +105,14 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `run_shell_command` (`is_background`, or moved to the background) is
   read as `Task` background work, ended by the `[Background command
   completed …]` note the CLI writes under the `inject`/`notify` settings.
-  Under the default, `silent`, no end is written: `end_recording` is read
-  from the settings files (system, workspace, user, system defaults —
-  `NotRecorded` for `silent` or unset, `Recorded` for `inject`/`notify`,
-  `Unknown` for a file that does not parse), and `Recorded` for a chat
-  that holds a completion note. Delegation is synchronous;
+  Under the default, `silent`, no end is written, and the chat does not
+  name the setting: `end_recording` is `Recorded` for a chat that holds a
+  completion note in a turn that is not the model's (a quoted note
+  counts for nothing) and `Unknown` otherwise. A note shows the process
+  that wrote it had ends on; a resumed chat can span processes, so
+  consumers should scope by `started_at`. The settings files are not
+  read (they say how the CLI is set now, not when the session ran).
+  Delegation is synchronous;
   `reports_background_work()` is `true`. **Breaking** (watcher
   consumers) — the watcher now reads the session as a whole read does (it
   found only the older per-session directory layout before, not
@@ -106,8 +121,8 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   the delegating turn's delegation, no longer as turns of their own; a
   call's status change that changes no turn sends nothing; a turn carries
   the whole read's parent, group and environment. A poll first stats the
-  chat files, the sub-agent folder and the settings files and reads
-  nothing when none changed size or modification time.
+  chat files and the sub-agent folder and reads nothing when none
+  changed size or modification time.
 - **`toolpath-opencode`**: reads opencode's current schema
   (`session_v2` / `session_message` / `session_part`, which current
   releases write and copy older sessions into) for load, list and the
@@ -118,19 +133,58 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `OpencodeConvo::load_view` / `ConvoIO::load_view_with`,
   `derive::derive_session` and `ConvoIO::list_session_heads` read either,
   and path-cli's opencode import, share and cache sync now derive and
-  stamp through them, so a current-schema session it lists also derives.
-  On a migrated store a pre-upgrade session now derives from its
-  current-schema copy, without the snapshot-diff file mutations the older
-  tables gave it (the current schema's snapshots are not read).
-  Content items are read part rows first, then inline content, as
+  stamp through them, so a current-schema session it lists also derives;
+  so does `path show opencode` (the share and import pickers' preview),
+  and `p import opencode` with no session and no picker takes the newest
+  session of either schema, within `--project` when one is given (it
+  ignored `--project` before). `ConvoIO::list_session_metadata` lists both
+  schemas' sessions newest first, and counts a migrated session's
+  messages as a whole read reads them (the older tables', then the rows
+  after the copy); `ConvoIO::list_sessions`,
+  `OpencodeConvo::most_recent_session` and `read_all_sessions` (the older
+  tables, typed) give none for a store with only the current schema
+  instead of failing.
+  An assistant message's `snapshot.start` / `end` are diffed in the same
+  snapshot repository, by the same code, as the older tables' step
+  snapshots. A session both schemas hold (opencode copies it, lossily,
+  and keeps the older tables) is read from the older tables, then from
+  the current schema for the rows after the copy (told apart by id: the
+  older tables' ids, and the ids opencode's migration gives the rows it
+  adds, scanning every row), which continue from the copy's last row the
+  older tables hold (its turn, and the last older snapshot up to it): such
+  a session derives the document it derived before the upgrade (tested
+  against the document toolpath 05aae5c7 derived, and equal to it but for
+  the attribution fix below), followed by what came after. Any write to a
+  copied row after the upgrade is not seen; after a revert into copied
+  rows, the reverted turns stay as dead ends and what follows chains to
+  the last surviving copied row. **Behaviour** (both schemas) — a turn's file changes
+  are attributed by tool category and path: only a file-writing call
+  (`ToolCategory::FileWrite`) is matched to the file its input names, its
+  path taken relative to the turn's working directory before it is
+  compared with the snapshot diff, and the diff's change of that file is
+  attributed to it (`tool_id`). Before, every call naming a file was:
+  each `read` (and any other call with a `filePath`) made a `file.write`
+  change with `operation: "touch"`, and an `edit`/`write` naming its file
+  by absolute path (as opencode does) never matched the diff's relative
+  path, so its tool-only change replaced the snapshot diff in the
+  derived document. `ConversationView.files_changed` and the document's
+  `meta.files_changed` now name each file once, relative. A migrated
+  session's document is therefore 05aae5c7's with exactly those changes
+  (`tests/migrated_store.rs` pins the difference). A turn whose previous
+  snapshot the repository does not hold is diffed from its own first
+  snapshot rather than not at all. Content items are read part rows first, then inline content, as
   opencode's `withParts` does. A watcher on a session in the older tables
   follows it into the current schema when opencode copies it there. `ConversationWatcher`
   for one session: each poll, in one read transaction with a 2 s busy
-  timeout, lists the rows stamped (`time_updated`) since the last (5 s
-  look-back; rows at the newest stamp read again, since a write in the
-  same millisecond keeps it) and the session's message ids and part
-  counts (no `data` decoded), and re-renders only the messages those
-  name; a message reverted away is sent as `TurnRemoved`, and a poll that
+  timeout, reads the session's message and part rows' keys and
+  `time_updated` (no `data`), compares them row by row with the last
+  poll's, and re-renders only the messages that are new, changed or gone,
+  and once more on the next poll a message that changed (a second write
+  in the same millisecond keeps a stamp); stamps are compared only for
+  equality, so a row added, deleted, or rewritten with any other stamp,
+  an old one or one after the clock stepped back, is found (missed only:
+  a second write in the same millisecond that commits after the next
+  poll began, until the message's next write); a message reverted away is sent as `TurnRemoved`, and a poll that
   fails keeps nothing it read. Background work: `task` runs in the
   background (older schema); subagents, background shell commands and
   jobs — Code Mode scripts started in or moved to the background, image
@@ -139,11 +193,16 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   with, named by its `metadata` (opencode writes commands and
   descriptions into the tag unescaped, so a value can hold a quote); opencode writes none when the
   session is torn down, and may not with a revert staged; `reports_background_work()` is
-  `true`. `load_conversation` opens the snapshot repo through the
+  `true`. A background `task` of the older schema has `end_recording:
+  Unknown`: opencode writes its end only when it completes or fails, never
+  when it is cancelled; the current schema's work is `Recorded`. `load_conversation` opens the snapshot repo through the
   provider's resolver.
 - **`toolpath-pi`**: `ConversationWatcher` reads only the complete lines
-  past its offset (re-reading a file Pi rewrote, and sending `TurnRemoved`
-  for a turn it no longer has) through the same fold as
+  past its offset (re-reading a file Pi rewrote, told by a shrink or by
+  the session header's `id`, `version` or `timestamp` changing, as a
+  migration changes `version`; a rewrite under the same header and no
+  shorter is not seen, pinned by a test; and sending `TurnRemoved` for a
+  turn it no longer has) through the same fold as
   `session_to_view`, holding a turn with calls until its results are in
   and the next user turn has come (a second result before then updates
   it, as a whole read takes it). **Behaviour** — a line that is not JSON
@@ -155,20 +214,45 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   the call, but an extension's tool may not, and the session does not say.
 - **`toolpath-cursor`**: `ConversationWatcher` follows one composer in
   `state.vscdb`: a poll reads the composer header, its head, and each
-  bubble row's key and size, then only bubbles that are new, resized, or
-  still streaming or running, and rebuilds turns with the whole read's
-  code, keeping each bubble once and only the blobs the composer still
-  names. A deleted bubble's turn is sent as `TurnRemoved`; a poll that
-  fails keeps no row it read. A settled bubble rewritten at exactly its
-  old size is missed (pinned by a test).
+  bubble row's key, size and rowid, then only bubbles that are new,
+  rewritten (an `INSERT` into the `ON CONFLICT REPLACE` table takes a new
+  rowid, so a rewrite at the same size shows too; that Cursor writes with
+  `INSERT`, as VS Code writes `ItemTable`, is assumed, not verified, and
+  if wrong only the old same-size gap comes back), or still streaming or
+  running.
+  A whole read and the watcher share the code that renders each bubble on
+  its own and places the results (fanned-out calls, system text,
+  parents); the watcher renders again only the bubbles it read again and
+  puts together and sends only the turns whose fingerprint (their
+  bubbles' hashes and parent) changed, so a changed poll no longer
+  rebuilds and hashes the whole view (on 6000 bubbles, a streaming poll
+  26 → 7.4 ms; `tests/watcher_bench.rs`, ignored by default). It keeps each bubble once and only the blobs the
+  composer still names. A deleted bubble's turn is sent as
+  `TurnRemoved`; a poll that fails keeps no row it read. A settled
+  bubble updated in place by a writer that keeps the rowid (`UPDATE`;
+  assumed not Cursor's way) at exactly its old size is missed (pinned by
+  a test).
   `reports_background_work()` is `false`: background terminals and
   subagents have not been seen stored.
 - **`toolpath-copilot`**: `ConversationWatcher` reads only the lines
   appended to `events.jsonl` through the same fold as `to_view`, holding
   the open turn, turns awaiting results or a sub-agent's end, and the
-  last assistant turn; a replaced file is read again, with `TurnRemoved`
-  for the turns it no longer has. `reports_background_work()` is `false`: only
-  `sync` `task` calls have been seen.
+  last assistant turn; a replaced file (a shorter one, another file at
+  the path by device and inode on Unix or creation time elsewhere, or one
+  whose first line, the `session.start`, is not byte for byte the one
+  read) is read again; one no shorter with a byte-identical first line is
+  not seen (pinned by a test). A
+  turn the consumer has comes as `TurnUpdated` only when it changed,
+  `Turn` is only a turn's first sending, and `TurnRemoved` goes for the
+  turns it no longer has. A
+  `subagent.completed` repeated after its turn was let go of is not kept.
+  The default model is the first `session.start`'s; the watcher gives it
+  to the turns after that line. Turns written before the first
+  `session.start` (never seen: Copilot writes it first) lack it in the
+  watcher, where a whole read gives it to them: a known gap, pinned by a
+  test.
+  `reports_background_work()` is `false`: only `sync` `task` calls have
+  been seen.
 
 ## path-cli 0.32.0 — 2026-10-07
 

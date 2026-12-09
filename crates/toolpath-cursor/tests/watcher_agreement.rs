@@ -25,6 +25,8 @@ struct Store {
     /// The model history's blob hashes.
     history: Vec<[u8; 32]>,
     updated: i64,
+    /// The composer's default model.
+    model: String,
 }
 
 impl Store {
@@ -49,6 +51,7 @@ impl Store {
             listed: Vec::new(),
             history: Vec::new(),
             updated: 1000,
+            model: "default".into(),
         };
         if table {
             store
@@ -110,7 +113,7 @@ impl Store {
             "_v": 16, "composerId": COMPOSER, "name": "T", "createdAt": 1000,
             "lastUpdatedAt": self.updated, "isAgentic": true, "unifiedMode": "agent",
             "agentBackend": "cursor-agent",
-            "modelConfig": {"modelName": "default", "maxMode": false, "selectedModels": [{"modelId": "default", "parameters": []}]},
+            "modelConfig": {"modelName": self.model, "maxMode": false, "selectedModels": [{"modelId": self.model, "parameters": []}]},
             "fullConversationHeadersOnly": headers,
             "conversationState": format!("~{}", base64(&proto)),
         });
@@ -436,11 +439,11 @@ fn reset_sends_every_turn_again() {
     assert_eq!(again.turns, s.whole());
 }
 
-/// A pinned gap: an old, settled bubble rewritten at exactly its old size
-/// is not seen (no row records a write), until its size changes or the
-/// watcher is reset.
+/// An old, settled bubble rewritten at exactly its old size with `INSERT`
+/// (as Cursor is assumed to write) is seen: the write replaces its row,
+/// which takes a new rowid, and the poll reads the rowid with the size. Only the rewritten bubble's body is read.
 #[test]
-fn a_settled_bubble_rewritten_at_the_same_size_is_not_seen() {
+fn a_settled_bubble_rewritten_at_the_same_size_is_seen() {
     let mut s = Store::new(false);
     for step in 0..=8 {
         script(&mut s, step);
@@ -450,7 +453,39 @@ fn a_settled_bubble_rewritten_at_the_same_size_is_not_seen() {
     c.apply(w.poll().unwrap());
     // `u1` is neither the last bubble nor an unfinished call.
     s.bubble("u1", user("u1", "2026-06-01T00:00:00.000Z", "HELLO"));
-    assert!(w.poll().unwrap().is_empty(), "the documented gap");
+    let (new, updated) = c.apply(w.poll().unwrap());
+    assert_eq!((new, updated), (0, 1));
+    assert_eq!(c.turns, s.whole());
+    // Written again unchanged: a new rowid, the same text, nothing sent.
+    s.bubble("u1", user("u1", "2026-06-01T00:00:00.000Z", "HELLO"));
+    assert!(w.poll().unwrap().is_empty());
+}
+
+/// A pinned limit: a writer that updates a settled row in place (`UPDATE`,
+/// which keeps the rowid) at exactly its old size is not seen until the
+/// row changes size or is written again. We assume Cursor writes rows with
+/// `INSERT` into its table declared `ON CONFLICT REPLACE`, as VS Code
+/// writes `ItemTable`; that is not verified, and if Cursor wrote this way
+/// this pinned case would be the same gap a size-only watcher had.
+#[test]
+fn a_settled_bubble_updated_in_place_at_the_same_size_is_not_seen() {
+    let mut s = Store::new(false);
+    for step in 0..=8 {
+        script(&mut s, step);
+    }
+    let mut w = ConversationWatcher::new(s.convo(), COMPOSER);
+    let mut c = Consumer::default();
+    c.apply(w.poll().unwrap());
+    s.conn
+        .execute(
+            "UPDATE cursorDiskKV SET value = ?1 WHERE key = ?2",
+            params![
+                user("u1", "2026-06-01T00:00:00.000Z", "HELLO").to_string(),
+                format!("bubbleId:{COMPOSER}:u1")
+            ],
+        )
+        .unwrap();
+    assert!(w.poll().unwrap().is_empty(), "the pinned limit");
     assert_ne!(c.turns, s.whole());
     w.reset();
     let mut again = Consumer::default();
@@ -480,4 +515,161 @@ fn a_poll_that_fails_leaves_the_next_to_catch_up() {
     let (new, updated) = c.apply(w.poll().unwrap());
     assert_eq!((new, updated), (0, 1));
     assert_eq!(c.turns, s.whole());
+}
+
+/// A small deterministic generator (no dependency): xorshift.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// Random writes of every kind the watcher tells apart (appends, rewrites
+/// at the same size and at a new one, rows written again unchanged,
+/// deletes, rows the header does not list, fanned-out calls, blobs
+/// written late, the default model and the workspace changed, system text
+/// added to the model history), with a whole read compared after each.
+/// Turns are compared by id: a turn system text places before turns
+/// already sent arrives after them (a documented limit), and each turn's
+/// `parent_id` still carries the order.
+#[test]
+fn a_watcher_agrees_with_a_whole_read_under_random_writes() {
+    for seed in 1..=8u64 {
+        let table = seed % 2 == 0;
+        let mut s = Store::new(table);
+        s.header();
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut w = ConversationWatcher::new(s.convo(), COMPOSER);
+        let mut c = Consumer::default();
+        let mut late: Option<(ConversationWatcher, Consumer)> = None;
+        // Every bubble written, with its body.
+        let mut bodies: Vec<(String, Value)> = Vec::new();
+        let mut blobs = 0;
+        let mut pending_blobs: Vec<String> = Vec::new();
+        for step in 0..120 {
+            let at = format!("2026-06-01T01:{:02}:{:02}.000Z", step / 60, step % 60);
+            match rng.below(12) {
+                0..=2 => {
+                    let id = format!("b{step}");
+                    let body = match rng.below(4) {
+                        0 => user(&id, &at, &format!("ask {step}")),
+                        1 => assistant(&id, &at, &format!("say {step}")),
+                        2 => shell(&id, &at, &format!("call{step}"), rng.below(2) == 0),
+                        _ => {
+                            blobs += 1;
+                            let name = format!("blob{blobs}");
+                            pending_blobs.push(name.clone());
+                            edit(&id, &at, &format!("call{step}"), &name)
+                        }
+                    };
+                    s.bubble(&id, body.clone());
+                    // One in five is a row the header never lists.
+                    if rng.below(5) != 0 {
+                        s.list(&id, body["type"].as_u64().unwrap() as u32);
+                    }
+                    bodies.push((id, body));
+                }
+                3 if !bodies.is_empty() => {
+                    // A rewrite at the same size: one character changed.
+                    let i = rng.below(bodies.len());
+                    let (id, body) = &mut bodies[i];
+                    if let Some(text) = body["text"].as_str().filter(|t| !t.is_empty()) {
+                        let mut t: Vec<char> = text.chars().collect();
+                        let k = rng.below(t.len());
+                        t[k] = if t[k] == 'Z' { 'Y' } else { 'Z' };
+                        body["text"] = json!(t.into_iter().collect::<String>());
+                        s.bubble(id, body.clone());
+                    }
+                }
+                4 if !bodies.is_empty() => {
+                    // A rewrite that grows, or a call finishing.
+                    let i = rng.below(bodies.len());
+                    let (id, body) = &mut bodies[i];
+                    if body["toolFormerData"]["status"] == "running" {
+                        *body = shell(
+                            id,
+                            body["createdAt"].as_str().unwrap(),
+                            body["toolFormerData"]["toolCallId"].as_str().unwrap(),
+                            true,
+                        );
+                    } else {
+                        let text = format!("{} more", body["text"].as_str().unwrap_or(""));
+                        body["text"] = json!(text);
+                    }
+                    s.bubble(id, body.clone());
+                }
+                5 if !bodies.is_empty() => {
+                    // Written again unchanged.
+                    let (id, body) = &bodies[rng.below(bodies.len())];
+                    s.bubble(id, body.clone());
+                }
+                6 if bodies.len() > 2 => {
+                    let i = rng.below(bodies.len());
+                    let (id, _) = bodies.remove(i);
+                    s.delete(&id);
+                }
+                7 if !pending_blobs.is_empty() => {
+                    let name = pending_blobs.remove(rng.below(pending_blobs.len()));
+                    s.kv(
+                        &format!("composer.content.{name}"),
+                        &format!("fn {name}() {{}}"),
+                    );
+                }
+                8 => {
+                    s.model = format!("model-{}", rng.below(3));
+                    s.header();
+                }
+                9 => {
+                    s.head(&format!("/w{}", rng.below(3)), table);
+                    s.header();
+                }
+                10 => {
+                    s.history(json!({"role": "system", "content": format!("rule {step}")}));
+                    s.history(json!({"role": "user", "content": [{"type": "text", "text": "x"}]}));
+                    s.header();
+                }
+                11 if !bodies.is_empty() => {
+                    // A fanned-out call of the last bubble.
+                    let head = bodies.last().unwrap().0.clone();
+                    let id = format!("{head}-tool-{step}");
+                    let body = shell(&id, &at, &format!("fan{step}"), true);
+                    s.bubble(&id, body.clone());
+                    s.list(&id, 2);
+                    bodies.push((id, body));
+                }
+                _ => continue,
+            }
+            let by_id = |turns: &[Value]| {
+                let mut t = turns.to_vec();
+                t.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                t
+            };
+            let want = s.whole();
+            c.apply(w.poll().unwrap());
+            assert_eq!(
+                by_id(&c.turns),
+                by_id(&want),
+                "seed {seed}, after step {step}"
+            );
+            if let Some((lw, lc)) = late.as_mut() {
+                lc.apply(lw.poll().unwrap());
+                assert_eq!(
+                    by_id(&lc.turns),
+                    by_id(&want),
+                    "seed {seed}, skipping, after step {step}"
+                );
+            }
+            if step == 60 {
+                let mut lw = ConversationWatcher::new(s.convo(), COMPOSER);
+                lw.skip_existing().unwrap();
+                late = Some((lw, Consumer { turns: want }));
+            }
+        }
+        assert!(w.poll().unwrap().is_empty(), "seed {seed}: idle");
+    }
 }

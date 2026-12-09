@@ -180,3 +180,45 @@ fn late_results_and_a_shutdown_agree_with_a_whole_read_after_every_poll() {
     .join("\n");
     replay_text("synthetic", &text);
 }
+
+/// A known gap: a `session.start` written after lines that made turns
+/// (never seen; Copilot writes it first). A whole read gives its model to
+/// every turn that names none, those before it too; the watcher reads each
+/// line once and gives it only to the turns after it.
+#[test]
+fn a_late_session_start_s_model_reaches_only_the_turns_after_it() {
+    let lines = [
+        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:01.000Z","data":{"content":"go"}}"#,
+        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:02.000Z","data":{}}"#,
+        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:03.000Z","data":{"content":"one"}}"#,
+        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:04.000Z","data":{}}"#,
+        r#"{"type":"session.start","timestamp":"2026-07-02T10:00:10.000Z","data":{"model":"m","context":{"cwd":"/p"}}}"#,
+        r#"{"type":"user.message","timestamp":"2026-07-02T10:00:11.000Z","data":{"content":"more"}}"#,
+        r#"{"type":"assistant.turn_start","timestamp":"2026-07-02T10:00:12.000Z","data":{}}"#,
+        r#"{"type":"assistant.message","timestamp":"2026-07-02T10:00:13.000Z","data":{"content":"two"}}"#,
+        r#"{"type":"assistant.turn_end","timestamp":"2026-07-02T10:00:14.000Z","data":{}}"#,
+    ];
+    let temp = TempDir::new().unwrap();
+    let copilot = temp.path().join(".copilot");
+    let dir = copilot.join("session-state").join("late");
+    fs::create_dir_all(&dir).unwrap();
+    let mut file = fs::File::create(dir.join("events.jsonl")).unwrap();
+    let mut w = ConversationWatcher::new(
+        CopilotConvo::with_resolver(PathResolver::new().with_copilot_dir(&copilot)),
+        "late".into(),
+    );
+    let mut consumer = Consumer::default();
+    for line in lines {
+        writeln!(file, "{line}").unwrap();
+        file.flush().unwrap();
+        consumer.take(w.poll().unwrap());
+    }
+    let model = |turns: &[(String, Value)], id: &str| {
+        turns.iter().find(|(i, _)| i == id).unwrap().1["model"].clone()
+    };
+    let whole = whole_read(&dir);
+    let held = consumer.held();
+    assert_eq!(model(&whole, "t1"), "m");
+    assert_eq!(model(&held, "t1"), Value::Null, "the gap");
+    assert_eq!(model(&held, "t3"), model(&whole, "t3"));
+}

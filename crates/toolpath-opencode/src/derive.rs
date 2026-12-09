@@ -54,12 +54,10 @@ pub fn derive_path_with_resolver(
 }
 
 /// Derive a [`Path`] for the session `session_id` of `convo`'s store, from
-/// whichever schema holds it (the current one first; see
-/// [`crate::ConvoIO::load_view`]). Equal to [`derive_path_with_resolver`]
-/// for a session only the older tables hold. A session copied into the
-/// current schema (a migrated store) derives from that copy, with no
-/// snapshot-diff file mutations: the current schema's snapshots are not
-/// read.
+/// whichever schema holds it (see [`crate::ConvoIO::load_view`]). Equal to
+/// [`derive_path_with_resolver`] for a session only the older tables hold,
+/// and for one opencode copied into the current schema (a migrated store)
+/// and has not written to since; what it wrote after the copy follows.
 pub fn derive_session(
     convo: &crate::OpencodeConvo,
     session_id: &str,

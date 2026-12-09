@@ -16,11 +16,11 @@
 //! or a call on it has no output yet or background work still running. A
 //! held turn whose rendering changes is sent again as a
 //! [`WatcherEvent::TurnUpdated`]; one that can no longer change is let go
-//! of, keeping only what later turns are folded with. A consumer that
+//! of, and only what later turns are folded with is kept. A consumer that
 //! replaces its copies by id has the turns a whole read of the same lines
-//! gives. The one exception: a command's or patch's end written after the
-//! round of its call is over (Codex writes it before the round's end)
-//! reaches a whole read but not a turn the watcher has let go of.
+//! gives, but for a command's or patch's end written after the round of
+//! its call is over, which reaches a whole read only. Codex writes those
+//! ends within the round; no sampled rollout has one later.
 //!
 //! Non-turn records (`turn_context`, `token_count`, `item_completed`, …)
 //! come as [`WatcherEvent::Progress`] with the event's type as `kind` and
@@ -35,7 +35,7 @@ use toolpath_convo::{ConversationEvent, Turn, WatcherEvent};
 
 use crate::CodexConvo;
 use crate::error::{ConvoError, Result};
-use crate::provider::{Builder, Fresh};
+use crate::provider::{Builder, Pushed};
 use crate::types::RolloutLine;
 
 /// Watches one Codex session's rollout for new and changed turns.
@@ -74,24 +74,33 @@ pub struct ConversationWatcher {
     /// After the file shrank: the turns read before, of which those the
     /// file no longer has are removed.
     before_shrink: Option<std::collections::HashSet<String>>,
+    /// Whether a poll has looked for the rollout through the whole
+    /// session tree: the first one does, and later ones only where a new
+    /// rollout lands ([`crate::PathResolver::find_recent_rollout_file`]).
+    walked: bool,
 }
 
 impl ConversationWatcher {
     /// A watcher for the session `session_id` (an id, a filename stem, or
     /// an unambiguous part of either, as [`CodexConvo::read_session`]
     /// takes). The rollout is looked for on the first poll, and on every
-    /// poll until it exists.
+    /// poll until it exists: through the whole session tree on the first,
+    /// and after that, for a full id or stem, only in the date buckets of
+    /// today and of the id's own time, where a rollout Codex starts from
+    /// now on lands; a partial id, in today's buckets, found when exactly
+    /// one stem there contains it.
     pub fn new(convo: CodexConvo, session_id: String) -> Self {
         Self {
             convo,
             session_id,
             path: None,
             offset: 0,
-            builder: Builder::watching(),
+            builder: Builder::default(),
             held: BTreeMap::new(),
             seen: 0,
             ids: Default::default(),
             before_shrink: None,
+            walked: false,
         }
     }
 
@@ -107,7 +116,7 @@ impl ConversationWatcher {
     /// Forget everything read: the next poll sends the whole session again.
     pub fn reset(&mut self) {
         self.offset = 0;
-        self.builder = Builder::watching();
+        self.builder = Builder::default();
         self.held.clear();
         self.seen = 0;
         self.ids.clear();
@@ -135,14 +144,30 @@ impl ConversationWatcher {
     fn read(&mut self, mut events: Option<&mut Vec<WatcherEvent>>) -> Result<()> {
         let path = match &self.path {
             Some(path) => path.clone(),
-            None => match self.convo.resolver().find_rollout_file(&self.session_id) {
-                Ok(path) => {
-                    self.path = Some(path.clone());
-                    path
-                }
-                Err(ConvoError::SessionNotFound(_)) => return Ok(()),
-                Err(e) => return Err(e),
-            },
+            None => {
+                let resolver = self.convo.resolver();
+                let found = if self.walked {
+                    // An id the buckets hold more than once is ambiguous:
+                    // not found, as on the walk, until it is not.
+                    match resolver.find_recent_rollout_file(&self.session_id) {
+                        Ok(path) => path,
+                        Err(ConvoError::SessionNotFound(_)) => None,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    self.walked = true;
+                    match resolver.find_rollout_file(&self.session_id) {
+                        Ok(path) => Some(path),
+                        Err(ConvoError::SessionNotFound(_)) => None,
+                        Err(e) => return Err(e),
+                    }
+                };
+                let Some(path) = found else {
+                    return Ok(());
+                };
+                self.path = Some(path.clone());
+                path
+            }
         };
         let len = match std::fs::metadata(&path) {
             Ok(meta) => meta.len(),
@@ -154,6 +179,7 @@ impl ConversationWatcher {
             self.reset();
             self.before_shrink = Some(before);
         }
+        let mut pushed = Vec::new();
         if len > self.offset {
             let mut file = File::open(&path)?;
             file.seek(SeekFrom::Start(self.offset))?;
@@ -170,7 +196,7 @@ impl ConversationWatcher {
                 // A line that does not parse is skipped, as a whole read
                 // skips it.
                 if let Ok(line) = serde_json::from_str::<RolloutLine>(raw) {
-                    self.builder.line(&line);
+                    pushed.extend(self.builder.line(&line));
                 }
             }
             self.offset += complete as u64;
@@ -178,9 +204,9 @@ impl ConversationWatcher {
 
         // What this read pushed, rendered as it stands at the read's end.
         let earlier: Vec<usize> = self.held.keys().copied().collect();
-        for fresh in self.builder.take_fresh() {
-            match fresh {
-                Fresh::Turn(idx) => {
+        for item in pushed {
+            match item {
+                Pushed::Turn(idx) => {
                     self.seen += 1;
                     let turn = self.builder.render(idx);
                     self.ids.insert(turn.id.clone());
@@ -189,7 +215,7 @@ impl ConversationWatcher {
                     }
                     self.held.insert(idx, turn);
                 }
-                Fresh::Event(event) => {
+                Pushed::Event { event, .. } => {
                     if let Some(events) = events.as_deref_mut() {
                         events.push(progress(event));
                     }
@@ -327,6 +353,87 @@ mod tests {
         );
         assert_eq!(w.seen_count(), 1);
         assert!(w.poll().unwrap().is_empty());
+    }
+
+    /// The first poll walks the tree, so a rollout anywhere is found.
+    #[test]
+    fn the_first_poll_finds_a_rollout_outside_the_recent_buckets() {
+        let (temp, convo, _) = setup();
+        // Neither today's bucket nor the id's (2026-04-20).
+        let day = temp.path().join(".codex/sessions/2025/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        append(
+            &day.join(format!("rollout-2025-01-01T00-00-00-{ID}.jsonl")),
+            &lines(&[META, ROUND, ASK]),
+        );
+        let mut w = ConversationWatcher::new(convo, ID.into());
+        let events = w.poll().unwrap();
+        assert_eq!(events.iter().filter(|e| e.as_turn().is_some()).count(), 1);
+    }
+
+    /// After the first poll, only the buckets a new rollout lands in are
+    /// listed: one written later outside them is not found.
+    #[test]
+    fn a_rollout_written_later_outside_the_recent_buckets_is_not_found() {
+        let (temp, convo, _) = setup();
+        let mut w = ConversationWatcher::new(convo, ID.into());
+        assert!(w.poll().unwrap().is_empty(), "the first poll walks");
+        let day = temp.path().join(".codex/sessions/2025/01/01");
+        std::fs::create_dir_all(&day).unwrap();
+        append(
+            &day.join(format!("rollout-2025-01-01T00-00-00-{ID}.jsonl")),
+            &lines(&[META, ROUND, ASK]),
+        );
+        for _ in 0..3 {
+            assert!(w.poll().unwrap().is_empty(), "only the buckets are listed");
+        }
+    }
+
+    /// A partial id's rollout written after the first poll is found in
+    /// today's buckets.
+    #[test]
+    fn a_partial_id_s_rollout_written_later_today_is_found() {
+        let (temp, convo, _) = setup();
+        let mut w = ConversationWatcher::new(convo, ID[..8].into());
+        assert!(w.poll().unwrap().is_empty(), "the first poll walks");
+        let today = chrono::Utc::now().date_naive();
+        let day = temp
+            .path()
+            .join(".codex/sessions")
+            .join(today.format("%Y/%m/%d").to_string());
+        std::fs::create_dir_all(&day).unwrap();
+        append(
+            &day.join(format!(
+                "rollout-{}T00-00-00-{ID}.jsonl",
+                today.format("%Y-%m-%d")
+            )),
+            &lines(&[META, ROUND, ASK]),
+        );
+        let events = w.poll().unwrap();
+        assert_eq!(events.iter().filter(|e| e.as_turn().is_some()).count(), 1);
+    }
+
+    /// Two files with the id in adjacent buckets are ambiguous: polls find
+    /// nothing, and do not fail.
+    #[test]
+    fn an_ambiguous_id_polls_empty_without_failing() {
+        let (temp, convo, _) = setup();
+        let mut w = ConversationWatcher::new(convo, ID.into());
+        assert!(w.poll().unwrap().is_empty(), "the first poll walks");
+        for (dir, stem) in [
+            ("2026/04/20", "rollout-2026-04-20T16-43-30"),
+            ("2026/04/21", "rollout-2026-04-21T00-43-30"),
+        ] {
+            let day = temp.path().join(".codex/sessions").join(dir);
+            std::fs::create_dir_all(&day).unwrap();
+            append(
+                &day.join(format!("{stem}-{ID}.jsonl")),
+                &lines(&[META, ROUND, ASK]),
+            );
+        }
+        for _ in 0..3 {
+            assert!(w.poll().unwrap().is_empty());
+        }
     }
 
     #[test]

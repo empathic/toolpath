@@ -159,7 +159,8 @@ pub fn to_view(session: &Session) -> ConversationView {
 pub(crate) struct Fold {
     /// The model `session.start` names, for turns that name none. A whole
     /// read takes it from the session's first `session.start` up front; a
-    /// watcher when it reads that line.
+    /// watcher when it reads that line, so turns made before it (never
+    /// seen: Copilot writes `session.start` first) do not get it.
     default_model: Option<String>,
     saw_start: bool,
     /// Flushed turns still kept, by their position among every turn
@@ -393,7 +394,14 @@ impl Fold {
                 None
             }
             CopilotEvent::SubagentCompleted(s) => {
-                if let Some(id) = s.id.as_deref() {
+                // Closed only while a turn holds the delegation: a
+                // completion repeated after a watcher let its turn go would
+                // otherwise stay in `closed` for good.
+                if let Some(id) = s.id.as_deref()
+                    && self
+                        .open_turns()
+                        .any(|t| t.delegations.iter().any(|d| d.agent_id == id))
+                {
                     self.closed.insert(id.to_string());
                 }
                 backfill_delegation_result(self.open_turns(), s.id.as_deref(), s.result);
@@ -447,6 +455,18 @@ impl Fold {
         {
             self.push(t);
         }
+    }
+
+    /// The positions of the flushed turns still kept.
+    #[cfg(test)]
+    pub(crate) fn kept_positions(&self) -> Vec<usize> {
+        self.turns.keys().copied().collect()
+    }
+
+    /// How many delegations are marked closed.
+    #[cfg(test)]
+    pub(crate) fn closed_count(&self) -> usize {
+        self.closed.len()
     }
 
     /// How many turns a whole read of the lines so far shows.
@@ -659,7 +679,7 @@ impl Fold {
 }
 
 /// A turn's id: its position among the turns a whole read shows.
-fn turn_id(position: usize) -> String {
+pub(crate) fn turn_id(position: usize) -> String {
     format!("t{position}")
 }
 

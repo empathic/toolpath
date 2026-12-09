@@ -173,10 +173,13 @@ pub fn native_name(category: ToolCategory, args: &Value) -> Option<&'static str>
 /// [`ConversationView`] shape.
 pub fn to_view(session: &Session) -> ConversationView {
     let mut builder = Builder::default();
+    let mut events = Vec::new();
     for line in &session.lines {
-        builder.line(line);
+        if let Some(Pushed::Event { after, event }) = builder.line(line) {
+            events.push((after, event));
+        }
     }
-    builder.finish(session)
+    builder.finish(session, events)
 }
 
 /// Convert one rollout line to a "best-effort" `Turn`, if it carries
@@ -190,10 +193,11 @@ pub fn to_turn(line_payload: &ResponseItem) -> Option<Turn> {
     }
 }
 
-/// The fold from rollout lines to a view, one line at a time: a whole read
-/// feeds it every line and [`finish`](Self::finish)es it; the watcher
-/// feeds it the lines each poll reads and [`render`](Self::render)s the
-/// turns that changed, which come to what `finish` would give for them.
+/// The fold from rollout lines to a view, one line at a time. Each line
+/// returns what it pushed ([`Pushed`]): a whole read keeps the events and
+/// [`finish`](Self::finish)es the builder with them; the watcher sends what
+/// each poll's lines pushed and [`render`](Self::render)s the turns that
+/// changed, which come to what `finish` would give for them.
 /// Everything a turn's place decides (its id, its parent, an event's id)
 /// is fixed when it is pushed.
 #[derive(Debug, Default)]
@@ -202,10 +206,6 @@ pub(crate) struct Builder {
     /// Whether each turn of `turns` reaches the view, decided when it is
     /// pushed (see `push_turn`).
     kept: Vec<bool>,
-    /// Events paired with a turn watermark: the number of turns already
-    /// pushed when the event arrived. Assembly merges the two streams on
-    /// that watermark so `items` preserves the rollout's interleaving.
-    events: Vec<(usize, ConversationEvent)>,
     /// Plaintext reasoning summaries (rare — only in configurations where
     /// OpenAI exposes public reasoning). These land on `Turn.thinking`.
     pending_reasoning_plaintext: Vec<String>,
@@ -242,103 +242,99 @@ pub(crate) struct Builder {
     assistants: Vec<usize>,
     /// Events pushed so far.
     event_count: usize,
-    /// What was pushed since the last [`Self::take_fresh`], when asked to
-    /// keep it. A builder that keeps it is a watcher's and keeps no events
-    /// of its own: it is never finished.
-    fresh: Option<Vec<Fresh>>,
 }
 
-/// An item a watcher's read pushed.
+/// The item a rollout line pushed, when it pushed one: at most one per
+/// line.
 #[derive(Debug)]
-pub(crate) enum Fresh {
+pub(crate) enum Pushed {
     /// The kept turn at this index.
     Turn(usize),
-    Event(ConversationEvent),
+    /// An event, after the first `after` turns pushed (kept or not): where
+    /// [`Builder::finish`] merges it back among the turns, so the view
+    /// keeps the rollout's interleaving.
+    Event {
+        after: usize,
+        event: ConversationEvent,
+    },
 }
 
 impl Builder {
-    /// A builder that keeps what each line pushes, for
-    /// [`Self::take_fresh`].
-    pub(crate) fn watching() -> Self {
-        Self {
-            fresh: Some(Vec::new()),
-            ..Self::default()
-        }
-    }
-
-    /// Record an event at the current position in the turn stream. The
-    /// watermark (turns pushed so far) is where the event sits relative to
-    /// the turns when `finish` merges the two streams back together.
+    /// Give an event its id and parent, as the next item.
     ///
     /// `<event_type>-<timestamp>` collides when codex emits two events of
     /// the same type at the same timestamp (rare but real): a repeat is
     /// suffixed with its position among the events.
-    fn push_event(&mut self, mut event: ConversationEvent) {
+    fn push_event(&mut self, mut event: ConversationEvent) -> Pushed {
         if !self.item_ids.insert(event.id.clone()) {
             event.id = format!("{}-{:04}", event.id, self.event_count);
             self.item_ids.insert(event.id.clone());
         }
         self.event_count += 1;
         event.parent_id = self.last_item_id.replace(event.id.clone());
-        match self.fresh.as_mut() {
-            Some(fresh) => fresh.push(Fresh::Event(event)),
-            None => self.events.push((self.turns.len(), event)),
+        Pushed::Event {
+            after: self.turns.len(),
+            event,
         }
     }
 
-    /// Read one rollout line.
-    pub(crate) fn line(&mut self, line: &crate::types::RolloutLine) {
-        {
-            match line.item() {
-                RolloutItem::SessionMeta(m) => {
-                    self.working_dir = Some(m.cwd.to_string_lossy().to_string());
-                    self.push_event(event_from_raw(
-                        &line.timestamp,
-                        "session_meta",
-                        &line.payload,
-                    ));
-                }
-                RolloutItem::TurnContext(tc) => {
-                    self.start_round(&tc.turn_id);
-                    if let Some(m) = &tc.model {
-                        self.current_model = Some(m.clone());
-                    }
-                    let wd = tc.cwd.to_string_lossy().to_string();
-                    if !wd.is_empty() {
-                        self.working_dir = Some(wd);
-                    }
-                    self.push_event(event_from_raw(
-                        &line.timestamp,
-                        "turn_context",
-                        &line.payload,
-                    ));
-                }
-                RolloutItem::ResponseItem(ri) => self.handle_response_item(&line.timestamp, ri),
-                RolloutItem::EventMsg(ev) => {
-                    self.handle_event_msg(&line.timestamp, ev, &line.payload)
-                }
-                RolloutItem::SessionState(payload) => {
-                    self.push_event(event_from_raw(&line.timestamp, "session_state", &payload));
-                }
-                RolloutItem::Compacted(payload) => {
-                    // Context-compaction markers ride as generic events for
-                    // now; typed boundary support builds on this in the
-                    // compaction-provenance work.
-                    self.push_event(event_from_raw(&line.timestamp, "compacted", &payload));
-                }
-                RolloutItem::Unknown { kind, payload } => {
-                    if kind == "inter_agent_communication" {
-                        let effects = self.tracker.communication(&payload, &line.timestamp);
-                        self.apply(effects);
-                    }
-                    self.push_event(event_from_raw(&line.timestamp, &kind, &payload));
-                }
+    /// Read one rollout line; what it pushed, if anything.
+    pub(crate) fn line(&mut self, line: &crate::types::RolloutLine) -> Option<Pushed> {
+        let pushed = match line.item() {
+            RolloutItem::SessionMeta(m) => {
+                self.working_dir = Some(m.cwd.to_string_lossy().to_string());
+                self.push_event(event_from_raw(
+                    &line.timestamp,
+                    "session_meta",
+                    &line.payload,
+                ))
             }
-        }
+            RolloutItem::TurnContext(tc) => {
+                self.start_round(&tc.turn_id);
+                if let Some(m) = &tc.model {
+                    self.current_model = Some(m.clone());
+                }
+                let wd = tc.cwd.to_string_lossy().to_string();
+                if !wd.is_empty() {
+                    self.working_dir = Some(wd);
+                }
+                self.push_event(event_from_raw(
+                    &line.timestamp,
+                    "turn_context",
+                    &line.payload,
+                ))
+            }
+            RolloutItem::ResponseItem(ri) => {
+                return self.handle_response_item(&line.timestamp, ri);
+            }
+            RolloutItem::EventMsg(ev) => self.handle_event_msg(&line.timestamp, ev, &line.payload),
+            RolloutItem::SessionState(payload) => {
+                self.push_event(event_from_raw(&line.timestamp, "session_state", &payload))
+            }
+            RolloutItem::Compacted(payload) => {
+                // Context-compaction markers ride as generic events for
+                // now; typed boundary support builds on this in the
+                // compaction-provenance work.
+                self.push_event(event_from_raw(&line.timestamp, "compacted", &payload))
+            }
+            RolloutItem::Unknown { kind, payload } => {
+                if kind == "inter_agent_communication" {
+                    let effects = self.tracker.communication(&payload, &line.timestamp);
+                    self.apply(effects);
+                }
+                self.push_event(event_from_raw(&line.timestamp, &kind, &payload))
+            }
+        };
+        Some(pushed)
     }
 
     /// The view of every line read.
-    pub(crate) fn finish(mut self, session: &Session) -> ConversationView {
+    /// `events` are the events [`Self::line`] pushed, with their `after`.
+    pub(crate) fn finish(
+        mut self,
+        session: &Session,
+        events: Vec<(usize, ConversationEvent)>,
+    ) -> ConversationView {
         // Compute message-group totals from per-step attributions.
         self.finalize_usage();
 
@@ -397,8 +393,8 @@ impl Builder {
         // turn `w`, so it flushes ahead of turn `w`; events past the last
         // turn drain at the end. Watermarks are nondecreasing (both vecs
         // are append-only), so a single forward pass suffices.
-        let mut items: Vec<Item> = Vec::with_capacity(self.turns.len() + self.events.len());
-        let mut events = self.events.into_iter().peekable();
+        let mut items: Vec<Item> = Vec::with_capacity(self.turns.len() + events.len());
+        let mut events = events.into_iter().peekable();
         for (idx, turn) in self.turns.into_iter().enumerate() {
             while events.peek().is_some_and(|(w, _)| *w <= idx) {
                 items.push(Item::Event(events.next().unwrap().1));
@@ -428,7 +424,7 @@ impl Builder {
         }
     }
 
-    fn handle_response_item(&mut self, timestamp: &str, ri: ResponseItem) {
+    fn handle_response_item(&mut self, timestamp: &str, ri: ResponseItem) -> Option<Pushed> {
         match ri {
             ResponseItem::Message(msg) => {
                 let turn = message_to_turn(
@@ -437,7 +433,7 @@ impl Builder {
                     self.working_dir.as_deref(),
                     self.current_model.as_deref(),
                 );
-                self.push_turn(turn);
+                self.push_turn(turn)
             }
             ResponseItem::Reasoning(r) => {
                 // Plaintext content (rare) → Turn.thinking.
@@ -454,6 +450,7 @@ impl Builder {
                         self.pending_reasoning_plaintext.push(s.to_string());
                     }
                 }
+                None
             }
             ResponseItem::FunctionCall(fc) => {
                 let name = fc.name.clone();
@@ -463,7 +460,7 @@ impl Builder {
                 } else {
                     input
                 };
-                self.attach_tool_call(timestamp, fc.call_id, name, input);
+                self.attach_tool_call(timestamp, fc.call_id, name, input)
             }
             ResponseItem::FunctionCallOutput(out) => {
                 let is_error = out
@@ -472,10 +469,11 @@ impl Builder {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 self.attach_tool_output(timestamp, &out.call_id, &out.output, is_error);
+                None
             }
             ResponseItem::CustomToolCall(ct) => {
                 let input = Value::String(ct.input.clone());
-                self.attach_tool_call(timestamp, ct.call_id, ct.name, input);
+                self.attach_tool_call(timestamp, ct.call_id, ct.name, input)
             }
             ResponseItem::CustomToolCallOutput(out) => {
                 let is_error = out
@@ -484,20 +482,19 @@ impl Builder {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 self.attach_tool_output(timestamp, &out.call_id, &out.output, is_error);
+                None
             }
-            ResponseItem::Other { kind, payload } => {
-                self.push_event(ConversationEvent {
-                    id: synthetic_event_id(timestamp, &kind),
-                    timestamp: timestamp.to_string(),
-                    parent_id: None,
-                    event_type: format!("response_item.{}", kind),
-                    data: data_from_value(&payload),
-                });
-            }
+            ResponseItem::Other { kind, payload } => Some(self.push_event(ConversationEvent {
+                id: synthetic_event_id(timestamp, &kind),
+                timestamp: timestamp.to_string(),
+                parent_id: None,
+                event_type: format!("response_item.{}", kind),
+                data: data_from_value(&payload),
+            })),
         }
     }
 
-    fn handle_event_msg(&mut self, timestamp: &str, ev: EventMsg, raw_payload: &Value) {
+    fn handle_event_msg(&mut self, timestamp: &str, ev: EventMsg, raw_payload: &Value) -> Pushed {
         match ev {
             EventMsg::TokenCount(tc) => {
                 if let Some(info) = tc.info.as_ref() {
@@ -519,21 +516,21 @@ impl Builder {
                         self.attribute_delta(delta);
                     }
                 }
-                self.push_event(event_from_raw(timestamp, "token_count", raw_payload));
+                self.push_event(event_from_raw(timestamp, "token_count", raw_payload))
             }
             EventMsg::ExecCommandEnd(exec) => {
                 self.apply_exec_command_end(&exec);
-                self.push_event(event_from_raw(timestamp, "exec_command_end", raw_payload));
+                self.push_event(event_from_raw(timestamp, "exec_command_end", raw_payload))
             }
             EventMsg::PatchApplyEnd(patch) => {
                 self.apply_patch_apply_end(&patch);
-                self.push_event(event_from_raw(timestamp, "patch_apply_end", raw_payload));
+                self.push_event(event_from_raw(timestamp, "patch_apply_end", raw_payload))
             }
             EventMsg::TaskStarted(payload) => {
                 if let Some(tid) = payload.get("turn_id").and_then(|v| v.as_str()) {
                     self.start_round(tid);
                 }
-                self.push_event(event_from_raw(timestamp, "task_started", raw_payload));
+                self.push_event(event_from_raw(timestamp, "task_started", raw_payload))
             }
             EventMsg::TaskComplete(_) => {
                 // Round over: anything after the boundary is outside the
@@ -541,10 +538,10 @@ impl Builder {
                 // once in `finalize_usage`.
                 self.current_round_id = None;
                 self.epoch += 1;
-                self.push_event(event_from_raw(timestamp, "task_complete", raw_payload));
+                self.push_event(event_from_raw(timestamp, "task_complete", raw_payload))
             }
             EventMsg::AgentMessage(_) | EventMsg::UserMessage(_) => {
-                self.push_event(event_from_raw(timestamp, ev.kind(), raw_payload));
+                self.push_event(event_from_raw(timestamp, ev.kind(), raw_payload))
             }
             EventMsg::Other { kind, payload } => {
                 if kind == "item_completed"
@@ -553,7 +550,7 @@ impl Builder {
                     let effects = self.tracker.item_completed(item, timestamp);
                     self.apply(effects);
                 }
-                self.push_event(event_from_raw(timestamp, &kind, &payload));
+                self.push_event(event_from_raw(timestamp, &kind, &payload))
             }
         }
     }
@@ -591,7 +588,15 @@ impl Builder {
         }
     }
 
-    fn attach_tool_call(&mut self, timestamp: &str, call_id: String, name: String, input: Value) {
+    /// Attach a call to the latest assistant turn, or to a turn of its own,
+    /// which it returns as pushed.
+    fn attach_tool_call(
+        &mut self,
+        timestamp: &str,
+        call_id: String,
+        name: String,
+        input: Value,
+    ) -> Option<Pushed> {
         let category = tool_category(&name);
         let invocation = ToolInvocation {
             id: call_id.clone(),
@@ -602,10 +607,10 @@ impl Builder {
             background: None,
         };
 
-        let (turn_idx, tool_idx) = match self.last_assistant_turn_index() {
+        let (turn_idx, tool_idx, pushed) = match self.last_assistant_turn_index() {
             Some(idx) if self.kept[idx] => {
                 self.turns[idx].tool_uses.push(invocation);
-                (idx, self.turns[idx].tool_uses.len() - 1)
+                (idx, self.turns[idx].tool_uses.len() - 1, None)
             }
             // No turn yet, or the latest one was dropped as empty when it was
             // pushed: the call opens a synthetic assistant turn of its own.
@@ -616,11 +621,12 @@ impl Builder {
                     self.current_model.as_deref(),
                 );
                 t.tool_uses.push(invocation);
-                self.push_turn(t);
-                (self.turns.len() - 1, 0)
+                let pushed = self.push_turn(t);
+                (self.turns.len() - 1, 0, pushed)
             }
         };
         self.call_index.insert(call_id, (turn_idx, tool_idx));
+        pushed
     }
 
     fn attach_tool_output(&mut self, timestamp: &str, call_id: &str, output: &str, is_error: bool) {
@@ -721,8 +727,8 @@ impl Builder {
     /// the view: a turn with no text, thinking or tool calls is dropped.
     /// Nothing read later revives a dropped turn (a tool call opens its own
     /// turn instead), so deriving a growing rollout yields a prefix of the
-    /// later derive.
-    fn push_turn(&mut self, mut turn: Turn) {
+    /// later derive. Returns it as pushed when it is kept.
+    fn push_turn(&mut self, mut turn: Turn) -> Option<Pushed> {
         self.drain_pending_onto(&mut turn);
         if turn.role == Role::Assistant && turn.group_id.is_none() {
             turn.group_id = self.current_round_id.clone();
@@ -737,21 +743,15 @@ impl Builder {
             }
             self.item_ids.insert(turn.id.clone());
             turn.parent_id = self.last_item_id.replace(turn.id.clone());
-            if let Some(fresh) = self.fresh.as_mut() {
-                fresh.push(Fresh::Turn(self.turns.len()));
-            }
         }
+        let idx = self.turns.len();
         if turn.role == Role::Assistant {
-            self.assistants.push(self.turns.len());
+            self.assistants.push(idx);
         }
         self.kept.push(kept);
         self.turn_epoch.push(self.epoch);
         self.turns.push(turn);
-    }
-
-    /// What was pushed since the last call, in rollout order.
-    pub(crate) fn take_fresh(&mut self) -> Vec<Fresh> {
-        self.fresh.as_mut().map(std::mem::take).unwrap_or_default()
+        kept.then_some(Pushed::Turn(idx))
     }
 
     /// The turn at `idx` as [`Self::finish`] would give it now.
@@ -826,9 +826,12 @@ impl Builder {
         })
     }
 
-    /// Let go of the turn at `idx`, which can no longer change: keep only
-    /// what the turns after it are folded with (its role, group and spend),
-    /// and forget its calls, so a late record for one is not read.
+    /// Let go of the turn at `idx`, which no line in its round or a later
+    /// one is expected to change: keep only what the turns after it are
+    /// folded with (its role, group and spend), and forget its calls, so a
+    /// record for one written late (a command's or patch's end after its
+    /// round, which Codex writes within it) is not read. A whole read
+    /// releases nothing and takes such a record.
     pub(crate) fn release(&mut self, idx: usize) {
         let turn = &mut self.turns[idx];
         for call in turn.tool_uses.drain(..) {

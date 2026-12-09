@@ -7,23 +7,28 @@
 //!
 //! - Complete lines only. A last line still being written (no newline yet)
 //!   is left for the next poll.
-//! - A file that shrank, or whose bytes just before the offset changed (a
-//!   rewrite), is read again from its start: the watcher forgets what it
+//! - A file that shrank, or whose session header changed (its `id`,
+//!   `version` or `timestamp`: a migration rewrites the file at a new
+//!   `version`), is read again from its start: the watcher forgets what it
 //!   held and emits every turn again as a [`WatcherEvent::Turn`], which a
 //!   consumer replacing its copies by id takes as an update, and a
 //!   [`WatcherEvent::TurnRemoved`] for each turn it read before that the
 //!   rewritten file no longer has. Pi rewrites a file whole (it truncates
 //!   and writes, `_rewriteFile`), so a poll that lands mid-rewrite may
-//!   remove turns the next poll sends again: a transient removal.
+//!   remove turns the next poll sends again: a transient removal. A
+//!   rewrite that keeps the header and is no shorter is not told from an
+//!   append (Pi is not known to write one): the watcher reads on from its
+//!   offset.
 //! - A line that is not JSON (one torn by a crash, which Pi ends with a
 //!   newline when it reopens the session) is skipped with a warning, as a
 //!   whole read and Pi itself skip it.
-//! - A session whose file does not exist yet (Pi creates it on the first
-//!   assistant message) polls as empty.
+//! - A session whose file does not exist yet (Pi creates it once the
+//!   session holds its first user or assistant message) polls as empty.
 //!
 //! A poll costs a directory scan until the file is found (once), then one
-//! `stat`, a 64-byte read to check the file was not rewritten, and the
-//! parse of the new lines; nothing already read is read again.
+//! `stat`, a read of the header line to check the file was not rewritten,
+//! and the parse of the new lines; nothing else already read is read
+//! again.
 //!
 //! The entries run through the same fold as a whole read
 //! ([`crate::provider::session_to_view`]), so the turns a consumer holds,
@@ -38,7 +43,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read as _, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read as _, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use toolpath_convo::{Turn, WatcherEvent};
@@ -47,11 +52,7 @@ use crate::PiConvo;
 use crate::error::{PiError, Result};
 use crate::provider::{Fold, Read, apply_result};
 use crate::reader::{find_session_file, parse_entry_line};
-use crate::types::Entry;
-
-/// Bytes kept from just before the read offset, to tell an append from a
-/// rewrite.
-const TAIL: usize = 64;
+use crate::types::{Entry, SessionHeader};
 
 /// Watches one Pi session for new turns and late tool results.
 ///
@@ -86,8 +87,8 @@ pub struct ConversationWatcher {
     offset: u64,
     /// Non-empty lines read so far, for error messages.
     line_no: usize,
-    /// The last bytes before `offset`.
-    tail: Vec<u8>,
+    /// The header read, to tell a rewritten file from an append.
+    header: Option<HeaderIdentity>,
     /// The fold over the entries, once the header is read.
     fold: Option<Fold>,
     /// Turns read so far.
@@ -114,7 +115,7 @@ impl ConversationWatcher {
             path: None,
             offset: 0,
             line_no: 0,
-            tail: Vec::new(),
+            header: None,
             fold: None,
             seen: 0,
             held: HashMap::new(),
@@ -203,7 +204,7 @@ impl ConversationWatcher {
             Err(e) => return Err(e.into()),
         };
         let len = file.metadata()?.len();
-        if len < self.offset || !self.tail_matches(&mut file)? {
+        if len < self.offset || !self.header_matches(&mut file)? {
             self.restart();
         }
         if len == self.offset {
@@ -231,7 +232,10 @@ impl ConversationWatcher {
             line_no += 1;
             if self.fold.is_none() && fold.is_none() {
                 match serde_json::from_str::<Entry>(trimmed) {
-                    Ok(Entry::Session(header)) => fold = Some(Fold::new(&header)),
+                    Ok(Entry::Session(header)) => {
+                        fold = Some(Fold::new(&header));
+                        self.header = Some(HeaderIdentity::of(&header));
+                    }
                     Ok(_) => {
                         return Err(PiError::malformed_header(format!(
                             "{}: expected session header on first non-empty line (line {line_no}), found different entry type",
@@ -256,36 +260,38 @@ impl ConversationWatcher {
         }
         self.line_no = line_no;
         self.offset += end as u64;
-        let keep = bytes.len().min(TAIL);
-        if keep == TAIL || self.tail.is_empty() {
-            self.tail = bytes[bytes.len() - keep..].to_vec();
-        } else {
-            self.tail.extend_from_slice(&bytes[bytes.len() - keep..]);
-            let extra = self.tail.len().saturating_sub(TAIL);
-            self.tail.drain(..extra);
-        }
         Ok(entries)
     }
 
-    /// Whether the bytes just before the offset are still the ones read.
-    fn tail_matches(&self, file: &mut File) -> Result<bool> {
-        if self.tail.is_empty() {
+    /// Whether the file still opens with the header read.
+    fn header_matches(&self, file: &mut File) -> Result<bool> {
+        let Some(read) = &self.header else {
             return Ok(true);
+        };
+        file.seek(SeekFrom::Start(0))?;
+        // The header is the first non-empty line.
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || !line.ends_with('\n') {
+                return Ok(false);
+            }
+            if !line.trim().is_empty() {
+                break;
+            }
         }
-        let start = self.offset - self.tail.len() as u64;
-        file.seek(SeekFrom::Start(start))?;
-        let mut now = vec![0; self.tail.len()];
-        if file.read_exact(&mut now).is_err() {
-            return Ok(false);
-        }
-        Ok(now == self.tail)
+        Ok(match serde_json::from_str::<Entry>(line.trim()) {
+            Ok(Entry::Session(header)) => HeaderIdentity::of(&header) == *read,
+            _ => false,
+        })
     }
 
     /// The file was rewritten: read it again from its start.
     fn restart(&mut self) {
         self.offset = 0;
         self.line_no = 0;
-        self.tail.clear();
+        self.header = None;
         self.fold = None;
         self.seen = 0;
         self.held.clear();
@@ -373,6 +379,26 @@ impl ConversationWatcher {
     #[cfg(test)]
     fn held_count(&self) -> usize {
         self.held.len()
+    }
+}
+
+/// What names a session file's header: the session's `id`, the format
+/// `version` (a migration rewrites the file at a new one) and the start
+/// `timestamp`.
+#[derive(Debug, PartialEq, Eq)]
+struct HeaderIdentity {
+    id: String,
+    version: u32,
+    timestamp: String,
+}
+
+impl HeaderIdentity {
+    fn of(header: &SessionHeader) -> Self {
+        Self {
+            id: header.id.clone(),
+            version: header.version,
+            timestamp: header.timestamp.clone(),
+        }
     }
 }
 
@@ -572,13 +598,14 @@ mod tests {
     }
 
     #[test]
-    fn a_rewritten_file_is_read_again() {
+    fn a_migration_rewrite_is_read_again() {
         let fx = Fixture::new();
-        fx.append(&format!("{HEADER}\n{USER}\n{CALL}\n"));
+        let v2 = HEADER.replace("\"version\":3", "\"version\":2");
+        fx.append(&format!("{v2}\n{USER}\n{CALL}\n"));
         let mut w = fx.watcher();
         w.poll().unwrap();
-        // Pi rewrites the whole file when it migrates a session; here the
-        // rewrite is longer than what was read.
+        // Pi migrates the session: the whole file again at version 3,
+        // longer than what was read.
         let rewritten = USER.replace("\"go\"", "\"go now, please\"");
         fs::write(&fx.file, format!("{HEADER}\n{rewritten}\n{CALL}\n")).unwrap();
         let events = w.poll().unwrap();
@@ -587,15 +614,40 @@ mod tests {
             [("turn", "m1".to_string()), ("turn", "m2".to_string())]
         );
         assert_eq!(events[0].as_turn().unwrap().text, "go now, please");
+    }
 
-        // A file that shrank is read again too, and the turn it lost is
-        // removed.
+    #[test]
+    fn a_rewrite_that_shrank_is_read_again() {
+        let fx = Fixture::new();
+        fx.append(&format!("{HEADER}\n{USER}\n{CALL}\n"));
+        let mut w = fx.watcher();
+        w.poll().unwrap();
         fs::write(&fx.file, format!("{HEADER}\n{USER}\n")).unwrap();
         assert_eq!(
             turn_ids(&w.poll().unwrap()),
             [("turn", "m1".to_string()), ("removed", "m2".to_string())]
         );
         assert_eq!(w.held_count(), 0);
+    }
+
+    /// A known gap: a rewrite under the same header, no shorter, is not
+    /// told from an append (Pi rewrites a file only to migrate it, which
+    /// changes the header's `version`). The watcher reads on from its
+    /// offset and keeps what it had.
+    #[test]
+    fn a_rewrite_under_the_same_header_is_not_seen() {
+        let fx = Fixture::new();
+        fx.append(&format!("{HEADER}\n{USER}\n{CALL}\n"));
+        let mut w = fx.watcher();
+        w.poll().unwrap();
+        let rewritten = USER.replace("\"go\"", "\"go now, please\"");
+        fs::write(&fx.file, format!("{HEADER}\n{rewritten}\n{CALL}\n")).unwrap();
+        let events = w.poll().unwrap();
+        assert!(
+            events.iter().all(|e| e.as_turn().is_none()),
+            "the gap: {:?}",
+            turn_ids(&events)
+        );
     }
 
     #[test]

@@ -282,177 +282,299 @@ fn category_by_name(name: &str) -> Option<ToolCategory> {
 /// Convert a Cursor [`CursorSession`] into the provider-agnostic
 /// [`ConversationView`].
 pub fn session_to_view(session: &CursorSession) -> ConversationView {
-    Builder::new(session).build()
-}
+    let render = Render { session };
+    let pieces: Vec<Turn> = session
+        .bubbles
+        .iter()
+        .filter_map(|b| render.bubble_turn(b))
+        .collect();
+    let history = history_outline(session);
+    let placed = layout(&pieces.iter().collect::<Vec<_>>(), &history);
 
-struct Builder<'a> {
-    session: &'a CursorSession,
-    turns: Vec<Turn>,
-    files_changed_order: Vec<String>,
-    files_changed_seen: std::collections::HashSet<String>,
-    total_usage: TokenUsage,
-    total_usage_set: bool,
-}
-
-impl<'a> Builder<'a> {
-    fn new(session: &'a CursorSession) -> Self {
-        Self {
-            session,
-            turns: Vec::new(),
-            files_changed_order: Vec::new(),
-            files_changed_seen: std::collections::HashSet::new(),
-            total_usage: TokenUsage::default(),
-            total_usage_set: false,
-        }
-    }
-
-    fn build(mut self) -> ConversationView {
-        let mut prev_turn_id: Option<String> = None;
-        for bubble in &self.session.bubbles {
-            let turn = match bubble.kind {
-                BUBBLE_TYPE_USER => self.user_turn(bubble, prev_turn_id.as_deref()),
-                BUBBLE_TYPE_ASSISTANT => self.assistant_turn(bubble, prev_turn_id.as_deref()),
-                // Unknown bubble kind — skip silently. A new Anysphere
-                // bubble kind would land here; we'd rather emit a
-                // shorter conversation than break the parse.
-                _ => continue,
-            };
-            // The writer gives a turn's 2nd..nth tool calls bubbles of their own, ids
-            // `<turn id>-tool-<k>` (a Cursor bubble holds one call); read them back as the
-            // one turn they came from, so a re-read has the shape of the first.
-            if let Some(prev) = self.turns.last_mut()
-                && bubble.kind == BUBBLE_TYPE_ASSISTANT
-                && turn.id.starts_with(&format!("{}-tool-", prev.id))
-            {
-                prev.tool_uses.extend(turn.tool_uses);
-                prev.file_mutations.extend(turn.file_mutations);
-                continue;
+    // A view's file list and total come from every bubble, a fanned-out
+    // call's too, in bubble order.
+    let mut files_changed_order = Vec::new();
+    let mut files_changed_seen = std::collections::HashSet::new();
+    let mut total_usage = TokenUsage::default();
+    let mut total_usage_set = false;
+    for piece in &pieces {
+        for fm in &piece.file_mutations {
+            if files_changed_seen.insert(fm.path.clone()) {
+                files_changed_order.push(fm.path.clone());
             }
-            prev_turn_id = Some(turn.id.clone());
-            self.turns.push(turn);
         }
-        self.insert_system_turns();
-
-        let started_at = self.session.started_at().or_else(|| {
-            self.session
-                .bubbles
-                .first()
-                .and_then(|b| b.created_at_utc())
-        });
-        let last_activity = self
-            .session
-            .last_activity()
-            .or_else(|| self.session.bubbles.last().and_then(|b| b.created_at_utc()));
-
-        ConversationView {
-            id: self.session.id().to_string(),
-            started_at,
-            last_activity,
-            items: self.turns.into_iter().map(Item::Turn).collect(),
-            total_usage: if self.total_usage_set {
-                Some(self.total_usage)
-            } else {
-                None
-            },
-            provider_id: Some(PROVIDER_ID.to_string()),
-            files_changed: self.files_changed_order,
-            session_ids: vec![self.session.id().to_string()],
-            base: Some(SessionBase {
-                working_dir: self
-                    .session
-                    .workspace_path()
-                    .map(|p| p.to_string_lossy().into_owned()),
-                vcs_revision: None,
-                vcs_branch: None,
-                vcs_remote: None,
-            }),
-            producer: Some(ProducerInfo {
-                name: PROVIDER_ID.into(),
-                version: self.session.data.agent_backend.clone(),
-            }),
+        if let Some(u) = &piece.token_usage {
+            accumulate(&mut total_usage, u);
+            total_usage_set = true;
         }
     }
 
-    /// The model history's system messages as System turns (bubbles draw no system turn; the
-    /// writer keeps that text only in the history). Each goes before the turn the next user or
-    /// assistant message names (the k-th user turn with text, or the assistant turn with that
-    /// id), or at the end when none follows; parents are then re-chained in order.
-    fn insert_system_turns(&mut self) {
-        let history = self.session.model_messages();
-        if !history.iter().any(|m| m["role"] == "system") {
-            return;
+    let mut pieces: Vec<Option<Turn>> = pieces.into_iter().map(Some).collect();
+    let mut turns: Vec<Turn> = Vec::with_capacity(placed.len());
+    for slot in &placed {
+        let parent = turns.last().map(|t: &Turn| t.id.clone());
+        let mut turn = slot.take(&mut pieces);
+        turn.parent_id = parent;
+        turns.push(turn);
+    }
+
+    let started_at = session
+        .started_at()
+        .or_else(|| session.bubbles.first().and_then(|b| b.created_at_utc()));
+    let last_activity = session
+        .last_activity()
+        .or_else(|| session.bubbles.last().and_then(|b| b.created_at_utc()));
+
+    ConversationView {
+        id: session.id().to_string(),
+        started_at,
+        last_activity,
+        items: turns.into_iter().map(Item::Turn).collect(),
+        total_usage: total_usage_set.then_some(total_usage),
+        provider_id: Some(PROVIDER_ID.to_string()),
+        files_changed: files_changed_order,
+        session_ids: vec![session.id().to_string()],
+        base: Some(SessionBase {
+            working_dir: session
+                .workspace_path()
+                .map(|p| p.to_string_lossy().into_owned()),
+            vcs_revision: None,
+            vcs_branch: None,
+            vcs_remote: None,
+        }),
+        producer: Some(ProducerInfo {
+            name: PROVIDER_ID.into(),
+            version: session.data.agent_backend.clone(),
+        }),
+    }
+}
+
+/// What a bubble renders to before it is placed among the others: its
+/// turn, with no parent. It depends on the bubble, the composer's
+/// workspace and default model, and the content blobs the bubble names;
+/// nothing else. `None` for a bubble of a kind not read (a new Anysphere
+/// bubble kind is skipped rather than break the parse).
+pub(crate) fn bubble_turn(session: &CursorSession, bubble: &Bubble) -> Option<Turn> {
+    Render { session }.bubble_turn(bubble)
+}
+
+/// One entry of the model history, as far as placing system text goes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Outline {
+    /// A system message, with its text (empty text places nothing).
+    System(String),
+    User,
+    /// An assistant message, with the id it names.
+    Assistant(Option<String>),
+    Other,
+}
+
+/// The model history's outline: what [`layout`] needs of it. A hash
+/// with no blob, or a blob that is not JSON, is skipped, as
+/// [`CursorSession::model_messages`] skips it.
+pub(crate) fn history_outline(session: &CursorSession) -> Vec<Outline> {
+    session
+        .data
+        .model_history_hashes()
+        .iter()
+        .filter_map(|h| session.agent_blobs.get(h))
+        .filter_map(|body| outline_of(body))
+        .collect()
+}
+
+/// One model-history blob's outline entry; `None` when it is not JSON.
+pub(crate) fn outline_of(body: &str) -> Option<Outline> {
+    let msg: Value = serde_json::from_str(body).ok()?;
+    Some(match msg["role"].as_str() {
+        Some("system") => Outline::System(crate::agent_store::system_text(&msg)),
+        Some("user") => Outline::User,
+        Some("assistant") => Outline::Assistant(msg["id"].as_str().map(str::to_string)),
+        _ => Outline::Other,
+    })
+}
+
+/// A turn of the view, as [`layout`] places it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Placed {
+    /// The bubble turns at these indices of the pieces, merged: the first
+    /// is the turn, the rest its fanned-out calls (`<id>-tool-<k>`).
+    Bubbles(Vec<usize>),
+    /// The model history's system message at `index`, as a System turn.
+    System {
+        index: usize,
+        text: String,
+        timestamp: String,
+    },
+}
+
+impl Placed {
+    /// The turn's id.
+    pub(crate) fn id<'a>(&'a self, pieces: &'a [&Turn]) -> std::borrow::Cow<'a, str> {
+        match self {
+            Placed::Bubbles(ix) => pieces[ix[0]].id.as_str().into(),
+            Placed::System { index, .. } => format!("system-{index}").into(),
         }
-        let user_turns: Vec<usize> = (0..self.turns.len())
-            .filter(|&i| self.turns[i].role == Role::User && !self.turns[i].text.is_empty())
+    }
+
+    /// The turn, with no parent, taking its bubbles' pieces out of
+    /// `pieces`.
+    fn take(&self, pieces: &mut [Option<Turn>]) -> Turn {
+        match self {
+            Placed::Bubbles(ix) => {
+                let mut turn = pieces[ix[0]].take().expect("a piece is placed once");
+                for &i in &ix[1..] {
+                    let call = pieces[i].take().expect("a piece is placed once");
+                    turn.tool_uses.extend(call.tool_uses);
+                    turn.file_mutations.extend(call.file_mutations);
+                }
+                turn
+            }
+            Placed::System { .. } => self.render(&[]),
+        }
+    }
+
+    /// The turn, with no parent, from `pieces` (cloned).
+    pub(crate) fn render(&self, pieces: &[&Turn]) -> Turn {
+        match self {
+            Placed::Bubbles(ix) => {
+                let mut turn = Turn::clone(pieces[ix[0]]);
+                for &i in &ix[1..] {
+                    turn.tool_uses.extend(pieces[i].tool_uses.iter().cloned());
+                    turn.file_mutations
+                        .extend(pieces[i].file_mutations.iter().cloned());
+                }
+                turn
+            }
+            Placed::System {
+                index,
+                text,
+                timestamp,
+            } => Turn {
+                provider: None,
+                id: format!("system-{index}"),
+                parent_id: None,
+                group_id: None,
+                role: Role::System,
+                timestamp: timestamp.clone(),
+                text: text.clone(),
+                thinking: None,
+                thinking_signature: None,
+                tool_uses: Vec::new(),
+                model: None,
+                stop_reason: None,
+                token_usage: None,
+                attributed_token_usage: None,
+                environment: None,
+                delegations: Vec::new(),
+                file_mutations: Vec::new(),
+            },
+        }
+    }
+}
+
+/// Place the bubble turns `pieces` (in bubble order) and the model
+/// history's system text as the view's turns, in order; each turn's parent
+/// is the one before it.
+///
+/// The writer gives a turn's 2nd..nth tool calls bubbles of their own, ids
+/// `<turn id>-tool-<k>` (a Cursor bubble holds one call); they are read back
+/// as the one turn they came from, so a re-read has the shape of the first.
+/// Bubbles draw no system turn (the writer keeps that text only in the
+/// history): each system message goes before the turn the next user or
+/// assistant message names (the k-th user turn with text, or the assistant
+/// turn with that id), or at the end when none follows.
+pub(crate) fn layout(pieces: &[&Turn], history: &[Outline]) -> Vec<Placed> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        if piece.role == Role::Assistant
+            && let Some(head) = groups.last()
+            && piece
+                .id
+                .strip_prefix(pieces[head[0]].id.as_str())
+                .is_some_and(|rest| rest.starts_with("-tool-"))
+        {
+            groups.last_mut().expect("checked").push(i);
+            continue;
+        }
+        groups.push(vec![i]);
+    }
+
+    let head = |g: &Vec<usize>| &pieces[g[0]];
+    let mut placed_at: Vec<(usize, usize, String)> = Vec::new();
+    if history.iter().any(|m| matches!(m, Outline::System(_))) {
+        let user_turns: Vec<usize> = (0..groups.len())
+            .filter(|&g| head(&groups[g]).role == Role::User && !head(&groups[g]).text.is_empty())
             .collect();
         let mut users_seen = 0;
         let mut pending: Vec<(usize, String)> = Vec::new();
-        let mut placed: Vec<(usize, usize, String)> = Vec::new();
         for (i, msg) in history.iter().enumerate() {
-            let anchor = match msg["role"].as_str() {
-                Some("system") => {
-                    let text = crate::agent_store::system_text(msg);
+            let anchor = match msg {
+                Outline::System(text) => {
                     if !text.is_empty() {
-                        pending.push((i, text));
+                        pending.push((i, text.clone()));
                     }
                     continue;
                 }
-                Some("user") => {
+                Outline::User => {
                     users_seen += 1;
                     user_turns.get(users_seen - 1).copied()
                 }
-                Some("assistant") => msg["id"]
-                    .as_str()
-                    .and_then(|id| self.turns.iter().position(|t| t.id == id)),
-                _ => None,
+                Outline::Assistant(id) => id
+                    .as_deref()
+                    .and_then(|id| groups.iter().position(|g| head(g).id == id)),
+                Outline::Other => None,
             };
             if let Some(anchor) = anchor {
-                placed.extend(pending.drain(..).map(|(i, text)| (anchor, i, text)));
+                placed_at.extend(pending.drain(..).map(|(i, text)| (anchor, i, text)));
             }
         }
-        let end = self.turns.len();
-        placed.extend(pending.into_iter().map(|(i, text)| (end, i, text)));
+        let end = groups.len();
+        placed_at.extend(pending.into_iter().map(|(i, text)| (end, i, text)));
+    }
 
-        let bubble_turns = std::mem::take(&mut self.turns);
-        let last_timestamp = bubble_turns
-            .last()
-            .map(|t| t.timestamp.clone())
-            .unwrap_or_default();
-        let mut placed = placed.into_iter().peekable();
-        for (j, turn) in bubble_turns
-            .into_iter()
-            .map(Some)
-            .chain(std::iter::once(None))
-            .enumerate()
-        {
-            let timestamp = turn
-                .as_ref()
-                .map_or_else(|| last_timestamp.clone(), |t| t.timestamp.clone());
-            while let Some((_, i, text)) = placed.next_if(|(anchor, _, _)| *anchor == j) {
-                self.turns.push(Turn {
-                    provider: None,
-                    id: format!("system-{i}"),
-                    parent_id: None,
-                    group_id: None,
-                    role: Role::System,
-                    timestamp: timestamp.clone(),
-                    text,
-                    thinking: None,
-                    thinking_signature: None,
-                    tool_uses: Vec::new(),
-                    model: None,
-                    stop_reason: None,
-                    token_usage: None,
-                    attributed_token_usage: None,
-                    environment: None,
-                    delegations: Vec::new(),
-                    file_mutations: Vec::new(),
-                });
-            }
-            self.turns.extend(turn);
+    let last_timestamp = groups
+        .last()
+        .map(|g| head(g).timestamp.clone())
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(groups.len() + placed_at.len());
+    let mut placed_at = placed_at.into_iter().peekable();
+    let count = groups.len();
+    for (j, group) in groups
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+        .enumerate()
+    {
+        while let Some((_, index, text)) = placed_at.next_if(|(anchor, _, _)| *anchor == j) {
+            let timestamp = if j < count {
+                pieces[group.as_ref().expect("j < count")[0]]
+                    .timestamp
+                    .clone()
+            } else {
+                last_timestamp.clone()
+            };
+            out.push(Placed::System {
+                index,
+                text,
+                timestamp,
+            });
         }
-        for k in 0..self.turns.len() {
-            self.turns[k].parent_id = k.checked_sub(1).map(|p| self.turns[p].id.clone());
+        out.extend(group.map(Placed::Bubbles));
+    }
+    out
+}
+
+/// Renders one bubble against its session.
+struct Render<'a> {
+    session: &'a CursorSession,
+}
+
+impl Render<'_> {
+    fn bubble_turn(&self, bubble: &Bubble) -> Option<Turn> {
+        match bubble.kind {
+            BUBBLE_TYPE_USER => Some(self.user_turn(bubble, None)),
+            BUBBLE_TYPE_ASSISTANT => Some(self.assistant_turn(bubble, None)),
+            _ => None,
         }
     }
 
@@ -479,7 +601,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn assistant_turn(&mut self, bubble: &Bubble, parent: Option<&str>) -> Turn {
+    fn assistant_turn(&self, bubble: &Bubble, parent: Option<&str>) -> Turn {
         let environment = self.environment();
 
         // Thinking: join `allThinkingBlocks[*].text`. Empty when Cursor
@@ -514,9 +636,6 @@ impl<'a> Builder<'a> {
             if invocation.category == Some(ToolCategory::FileWrite)
                 && let Some(fm) = self.file_mutation_for_edit(tf, &invocation.id)
             {
-                if self.files_changed_seen.insert(fm.path.clone()) {
-                    self.files_changed_order.push(fm.path.clone());
-                }
                 file_mutations.push(fm);
             }
             tool_uses.push(invocation);
@@ -547,10 +666,6 @@ impl<'a> Builder<'a> {
                 Some(u)
             }
         });
-        if let Some(u) = &token_usage {
-            accumulate(&mut self.total_usage, u);
-            self.total_usage_set = true;
-        }
 
         // Model: per-bubble modelInfo wins, then composer default.
         let model = bubble

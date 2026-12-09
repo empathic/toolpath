@@ -406,9 +406,8 @@ pub struct BackgroundWork {
 ///
 /// A consumer reads [`BackgroundWork::state`]: work with no end is
 /// running only when its end is [`Recorded`](Self::Recorded); work whose
-/// end is [`NotRecorded`](Self::NotRecorded) or
-/// [`Unknown`](Self::Unknown) and has none is launched, outcome unknown
-/// ([`BackgroundState::Unknown`]): show it as such, scoped by
+/// end is [`Unknown`](Self::Unknown) and has none is launched, outcome
+/// unknown ([`BackgroundState::Unknown`]): show it as such, scoped by
 /// [`BackgroundWork::started_at`], or not at all. Never read
 /// `is_running() == false` as "ended".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -418,9 +417,6 @@ pub enum EndRecording {
     /// harness process that died first; see [`BackgroundWork`]).
     #[default]
     Recorded,
-    /// The transcript does not record the end: whatever is read as the
-    /// end (if anything) came from a source that need not appear.
-    NotRecorded,
     /// The provider cannot tell whether the end will be recorded: it is
     /// written only under a setting the transcript does not show, or only
     /// if the model asks after the work.
@@ -1507,18 +1503,15 @@ mod tests {
     }
 
     #[test]
-    fn work_whose_end_is_not_recorded_is_never_running_only_maybe() {
+    fn work_whose_end_may_not_be_recorded_is_never_running_only_maybe() {
         let mut work = BackgroundWork {
             id: "b1".into(),
             kind: BackgroundKind::Task,
             label: None,
             started_at: None,
             finished: None,
-            end_recording: EndRecording::NotRecorded,
+            end_recording: EndRecording::Unknown,
         };
-        assert!(!work.is_running() && work.may_be_running());
-        assert_eq!(work.state(), BackgroundState::Unknown);
-        work.end_recording = EndRecording::Unknown;
         assert!(!work.is_running() && work.may_be_running() && !work.has_ended());
         assert_eq!(work.state(), BackgroundState::Unknown);
         work.end_recording = EndRecording::Recorded;
@@ -1540,7 +1533,7 @@ mod tests {
         let back: BackgroundWork = serde_json::from_value(json).unwrap();
         assert_eq!(back.end_recording, EndRecording::Recorded);
         let mut view = sample_view();
-        work.end_recording = EndRecording::NotRecorded;
+        work.end_recording = EndRecording::Unknown;
         if let Item::Turn(turn) = &mut view.items[1] {
             turn.tool_uses.push(background_call("c1", Some(work)));
         }

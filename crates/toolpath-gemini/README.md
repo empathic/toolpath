@@ -135,7 +135,11 @@ Delegation is synchronous, so a `task` call is never left running. A
 background `run_shell_command` is: its launch is
 `ToolInvocation.background` (id = the PID), ended by the CLI's
 `[Background command completed …]` note when the user's settings make it
-write one (`reports_background_work()` is `true`).
+write one (`reports_background_work()` is `true`). Its `end_recording` is
+`Recorded` when the chat holds a completion note outside an assistant
+turn and `Unknown` otherwise: the settings are not read. A note shows the
+process that wrote it had ends on; a resumed chat can span processes, so
+scope by `started_at`.
 
 ### Environment context
 

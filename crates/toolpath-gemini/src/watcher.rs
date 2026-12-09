@@ -18,7 +18,7 @@
 //!
 //! A consumer that keeps the turns it is sent holds what a whole read
 //! gives. A poll first stats the files a read could take in (the project's
-//! chat files, the session's sub-agent folder, the settings files); when
+//! chat files, the session's sub-agent folder); when
 //! no size or modification time changed it reads nothing. Otherwise it
 //! costs a whole read of the session's files, which Gemini leaves no
 //! cheaper way to follow (it rewrites the chat JSON whole); the watcher
@@ -135,7 +135,7 @@ impl ConversationWatcher {
 
     /// The size and modification time of every file a read of the session
     /// could take in: the project's chat files, the session's folders
-    /// (sub-agents), and the settings files. Stats only.
+    /// (sub-agents). Stats only.
     fn files_stamp(&self) -> Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> {
         let mut files: Vec<std::path::PathBuf> = Vec::new();
         if let Ok(chats) = self.manager.resolver().chats_dir(&self.project) {
@@ -148,12 +148,6 @@ impl ConversationWatcher {
                     files.extend(entries.flatten().map(|e| e.path()));
                 }
             }
-        }
-        if let Ok(dir) = self.manager.resolver().gemini_dir() {
-            files.extend(crate::background::settings_files(
-                Some(&dir),
-                Some(&self.project),
-            ));
         }
         files.sort();
         files
@@ -224,11 +218,7 @@ impl ConversationWatcher {
                 });
             }
         }
-        let recording = crate::provider::shell_end_recording(
-            &self.manager,
-            convo.project_path.as_deref().or(Some(&self.project)),
-        );
-        let view = crate::provider::conversation_to_view(&convo, recording);
+        let view = crate::provider::conversation_to_view(&convo);
         let mut present: HashSet<(String, usize)> = HashSet::new();
         let mut repeats: HashMap<&str, usize> = HashMap::new();
         for turn in view.turns() {

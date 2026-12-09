@@ -3,30 +3,40 @@
 //! opencode keeps a session in SQLite. Current releases write
 //! `session_v2` / `session_message` / `session_part` (see the crate's
 //! `v2` module); older ones wrote `session` / `message` / `part`. A
-//! session is watched in whichever schema a whole read takes it from (the
-//! current one when it has it). In both, every message and part row carries
-//! a `time_updated` stamp (milliseconds, set on insert and on every update)
-//! and parts are updated in place while a message streams: a tool part
-//! goes `pending` → `running` → `completed` in one row.
+//! session is watched as a whole read takes it: from the schema that holds
+//! it, or, for a session both hold (a migrated store), from the older
+//! tables and then from the current schema's rows after opencode's copy
+//! (a watcher that saw the session before the copy keeps what it sent).
+//! In both, every message and part row carries a `time_updated` stamp
+//! (milliseconds, set on insert and on every update) and parts are updated
+//! in place while a message streams: a tool part goes `pending` →
+//! `running` → `completed` in one row.
 //!
 //! Each [`ConversationWatcher::poll`], in one read transaction:
 //!
-//! 1. Asks for the stamps of the session's message and part rows written
-//!    at or after the newest stamp seen, less a [`LOOKBACK_MS`] margin for
-//!    a write committed after a later-stamped one. These queries select no
-//!    `data`. A row read before at the same stamp is skipped, except at the
-//!    newest stamp seen, which is read again every poll: a second write in
-//!    the same millisecond keeps the stamp.
-//! 2. Asks for every message id of the session and how many part rows each
-//!    has (no `data` either): a message gone, or one whose parts were
-//!    deleted (a revert), shows there and nowhere else.
-//! 3. Reloads each message a changed row belongs to and renders it through
-//!    the same per-message code a whole read runs.
-//! 4. Renders again any message whose rendering depends on what changed: a
+//! 1. Asks for every message row of the session (its id, place and
+//!    `time_updated`) and every part row (its message, its key in the
+//!    message, an `id` or an `ordinal`, and its `time_updated`), selecting
+//!    no `data`, and compares them row by row with the rows the poll
+//!    before read: a message is read again when it is new or gone, when
+//!    its place or stamp changed, when one of its part rows was added,
+//!    deleted, or has another stamp than it had, or when it changed in the
+//!    poll before. Stamps are compared only for equality, so a row
+//!    rewritten with an older stamp than others, or after the clock stepped
+//!    back, is found, and no two writes can cancel out. The one write the
+//!    comparison cannot see is one that leaves a row with the key and the
+//!    stamp it had (a second write to it in the same millisecond: an
+//!    update, or a delete and an insert under the same key). Reading a
+//!    changed message once more on the next poll catches that unless the
+//!    second write commits after that next poll began; then the turn stays
+//!    as it was until the message's next write.
+//! 2. Reloads each changed message and renders it through the same
+//!    per-message code a whole read runs.
+//! 3. Renders again any message whose rendering depends on what changed: a
 //!    background launch whose end has now been written, an assistant turn
-//!    whose snapshot diff starts from a snapshot an earlier message changed
-//!    (older schema), the item a turn chains to (current schema).
-//! 5. Emits [`WatcherEvent::Turn`] for a turn seen for the first time,
+//!    whose snapshot diff starts from a snapshot an earlier message changed,
+//!    the item a turn chains to (current schema).
+//! 4. Emits [`WatcherEvent::Turn`] for a turn seen for the first time,
 //!    [`WatcherEvent::TurnUpdated`] for one whose rendering changed,
 //!    [`WatcherEvent::TurnRemoved`] for one whose message is gone, and
 //!    [`WatcherEvent::Progress`] for each non-turn item (`kind` is its
@@ -38,14 +48,19 @@
 //!
 //! # Cost
 //!
-//! No column indexes `time_updated`, so SQLite answers step 1 by walking
-//! the session's rows through the `session_id` indexes, filtering on the
-//! stamp; step 2 walks the session's messages, counting parts through the
-//! part table's message index. Neither decodes JSON. Step 3 parses only
-//! the messages that changed. Between polls the watcher keeps a small
-//! record per message (its order, part count, background launches and
-//! ends, what it was rendered with, and a hash of what it last emitted),
-//! not the turns: the database holds them.
+//! Step 1 is two queries per schema: the session's messages through the
+//! message table's `session_id` index, and its parts through the part
+//! table's. Each reads every row's key and `time_updated` (which precede
+//! `data` in both tables, so no `data` page is touched) and decodes no
+//! JSON; a message whose rows match is compared in place, without copying
+//! a row, and the rows of a message not followed here (those opencode
+//! copied from the older tables, an orphaned part) are skipped. Step 2 parses only the messages that changed. An idle poll reads
+//! no message. Between polls the watcher keeps a small record per message
+//! (its order, its stamp, its part rows' keys and stamps, background
+//! launches and ends, what it was rendered with, and a hash of what it
+//! last emitted), not the turns: the database holds them. A part row costs
+//! two integers in the current schema (ordinal, stamp) and its `id` and a
+//! stamp in the older one.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -58,14 +73,9 @@ use crate::provider::{
     OpencodeConvo, background_ends, background_launch, last_snapshot, open_snapshot_repo,
     render_message,
 };
-use crate::reader::DbReader;
+use crate::reader::{DbReader, Stamps};
 use crate::types::{Message, MessageData, PartData, Session};
 use crate::v2;
-
-/// How far before the newest stamp seen each poll looks again, in
-/// milliseconds: a write stamped earlier but committed after a later one
-/// is still found.
-pub const LOOKBACK_MS: i64 = 5_000;
 
 /// Where a message sits in an older-schema session: opencode's own order,
 /// `(time_created, id)`.
@@ -76,8 +86,10 @@ type Key = (i64, String);
 struct Known {
     /// Whether it is an assistant message (only those chain snapshots).
     assistant: bool,
-    /// How many part rows it had when last read.
-    parts: i64,
+    /// Its row's `time_updated` when last read.
+    stamp: i64,
+    /// Its part rows' ids and `time_updated` when last read.
+    parts: Stamps<Box<str>>,
     /// The last snapshot its parts name.
     last_snapshot: Option<String>,
     /// The task ids its background launches run, in call order.
@@ -104,50 +116,13 @@ struct Context {
     finishes: Vec<Option<BackgroundFinish>>,
 }
 
-/// The read position shared by both schemas: what a failed poll restores.
-#[derive(Debug, Default, Clone)]
-struct Cursor {
-    /// The newest `time_updated` read.
-    watermark: Option<i64>,
-    /// Rows read within the look-back window: row key → stamp.
-    recent: HashMap<String, i64>,
-}
-
-impl Cursor {
-    /// The rows of `stamps` (`(row, message, stamp)`) not read yet: new,
-    /// written again, or at the newest stamp seen (a write in the same
-    /// millisecond as the last keeps its stamp).
-    fn unread(&self, stamps: Vec<(String, String, i64)>) -> Vec<(String, String, i64)> {
-        stamps
-            .into_iter()
-            .filter(|(row, _, at)| {
-                self.watermark.is_none_or(|w| *at >= w) || self.recent.get(row) != Some(at)
-            })
-            .collect()
-    }
-
-    /// Note `stamps` read.
-    fn read(&mut self, stamps: &[(String, String, i64)]) {
-        for (row, _, at) in stamps {
-            self.watermark = Some(self.watermark.map_or(*at, |w| w.max(*at)));
-            self.recent.insert(row.clone(), *at);
-        }
-        if let Some(w) = self.watermark {
-            self.recent.retain(|_, t| *t >= w - LOOKBACK_MS);
-        }
-    }
-
-    fn since(&self) -> i64 {
-        self.watermark.map_or(i64::MIN, |w| w - LOOKBACK_MS)
-    }
-}
-
 /// An older-schema session being watched.
 #[derive(Clone)]
 struct Live {
     session: Session,
     repo_path: Option<std::path::PathBuf>,
-    cursor: Cursor,
+    /// The messages that changed in the last poll, read again in the next.
+    settle: HashSet<String>,
     messages: BTreeMap<Key, Known>,
     events: HashSet<String>,
 }
@@ -156,7 +131,13 @@ struct Live {
 #[derive(Clone)]
 struct LiveV2 {
     session: v2::SessionV2,
-    cursor: Cursor,
+    repo_path: Option<std::path::PathBuf>,
+    /// The older tables' record of a migrated session, read as a whole
+    /// read takes it; the rows opencode copied from it are not rendered
+    /// here.
+    legacy: Option<Box<Live>>,
+    /// The messages that changed in the last poll, read again in the next.
+    settle: HashSet<String>,
     /// By message id.
     messages: HashMap<String, KnownV2>,
     events: HashSet<String>,
@@ -166,17 +147,34 @@ struct LiveV2 {
 #[derive(Debug, Default, Clone)]
 struct KnownV2 {
     seq: i64,
-    parts: i64,
+    /// Its row's `time_updated` when last read.
+    stamp: i64,
+    /// Its part rows' ordinals and `time_updated` when last read.
+    parts: Stamps<i64>,
     /// `(call, work)` of its background launches.
     launches: Vec<(String, String)>,
     ends: Vec<(String, BackgroundFinish)>,
-    /// What it was last rendered with: the item it chains to, and the
-    /// finishes of its launches.
-    context: Option<(Option<String>, Vec<Option<BackgroundFinish>>)>,
+    /// The snapshots it names.
+    snapshots: Vec<String>,
+    /// What it was last rendered with.
+    context: Option<ContextV2>,
     /// Hash of the turn last emitted; `None` for an event (or not yet).
     rendered: Option<u64>,
     is_turn: bool,
     emitted: bool,
+}
+
+/// What a current-schema message's rendering takes from the rest of the
+/// session.
+#[derive(Debug, Clone, PartialEq)]
+struct ContextV2 {
+    /// The item it chains to.
+    parent: Option<String>,
+    /// The finishes of its launches.
+    finishes: Vec<Option<BackgroundFinish>>,
+    /// The snapshot the assistant message before it ended on; only read
+    /// when it has snapshots of its own and a snapshot repo exists.
+    prev_snapshot: Option<String>,
 }
 
 enum Backend {
@@ -231,11 +229,13 @@ impl ConversationWatcher {
                 .values()
                 .filter(|k| k.emitted && k.rendered.is_some())
                 .count(),
-            Some(Backend::V2(l)) => l
-                .messages
-                .values()
-                .filter(|k| k.emitted && k.is_turn)
-                .count(),
+            Some(Backend::V2(l)) => {
+                l.messages
+                    .values()
+                    .filter(|k| k.emitted && k.is_turn)
+                    .count()
+                    + l.legacy.as_ref().map_or(0, |old| old.seen_count())
+            }
         }
     }
 
@@ -272,27 +272,21 @@ impl ConversationWatcher {
         let live = &mut self.live;
         db.snapshot(|db| {
             if live.is_none() {
-                *live = if let Some(session) = v2::get_session(db.conn(), id)? {
-                    Some(Backend::V2(Box::new(LiveV2 {
-                        session,
-                        cursor: Cursor::default(),
-                        messages: HashMap::new(),
-                        events: HashSet::new(),
-                    })))
-                } else if v2::has_table(db.conn(), "session")?
+                let legacy = if v2::has_table(db.conn(), "session")?
                     && let Some(session) = db.get_session(id)?
                 {
-                    let repo_path = open_snapshot_repo(&session, manager.resolver())
-                        .and_then(|r| r.path().to_path_buf().into());
-                    Some(Backend::V1(Box::new(Live {
-                        session,
-                        repo_path,
-                        cursor: Cursor::default(),
-                        messages: BTreeMap::new(),
-                        events: HashSet::new(),
-                    })))
+                    Some(Live::new(session, manager))
                 } else {
                     None
+                };
+                *live = match (v2::get_session(db.conn(), id)?, legacy) {
+                    (Some(session), legacy) => Some(Backend::V2(Box::new(LiveV2::new(
+                        session,
+                        legacy.map(Box::new),
+                        manager,
+                    )))),
+                    (None, Some(old)) => Some(Backend::V1(Box::new(old))),
+                    (None, None) => None,
                 };
             }
             // Read into a copy, kept only when the whole poll succeeds.
@@ -304,35 +298,13 @@ impl ConversationWatcher {
                     next.read(db, id, Some(&mut out))?;
                     // Nothing new in the older tables: opencode may have been
                     // upgraded and copied the session into the current
-                    // schema, where it now writes.
+                    // schema, where it now writes. What the older tables
+                    // gave stays; what it writes after the copy follows.
                     if out.is_empty()
                         && let Some(session) = v2::get_session(db.conn(), id)?
                     {
-                        let before: Vec<String> = next
-                            .messages
-                            .values()
-                            .filter(|k| k.emitted)
-                            .filter_map(|k| k.turn_id.clone())
-                            .collect();
-                        let mut now = LiveV2 {
-                            session,
-                            cursor: Cursor::default(),
-                            messages: HashMap::new(),
-                            events: next.events.clone(),
-                        };
-                        now.read(db, id, Some(&mut out))?;
-                        let kept: HashSet<&str> = now
-                            .messages
-                            .iter()
-                            .filter(|(_, k)| k.is_turn)
-                            .map(|(id, _)| id.as_str())
-                            .collect();
-                        let gone: Vec<WatcherEvent> = before
-                            .into_iter()
-                            .filter(|t| !kept.contains(t.as_str()))
-                            .map(WatcherEvent::TurnRemoved)
-                            .collect();
-                        out.extend(gone);
+                        let mut now = LiveV2::new(session, Some(Box::new(next)), manager);
+                        now.read(db, id, events.is_some().then_some(&mut out))?;
                         *live = Some(Backend::V2(Box::new(now)));
                     } else {
                         **l = next;
@@ -358,6 +330,45 @@ impl ConversationWatcher {
 }
 
 impl Live {
+    fn new(session: Session, manager: &OpencodeConvo) -> Self {
+        let repo_path = open_snapshot_repo(&session, manager.resolver())
+            .and_then(|r| r.path().to_path_buf().into());
+        Self {
+            session,
+            repo_path,
+            settle: HashSet::new(),
+            messages: BTreeMap::new(),
+            events: HashSet::new(),
+        }
+    }
+
+    fn seen_count(&self) -> usize {
+        self.messages
+            .values()
+            .filter(|k| k.emitted && k.rendered.is_some())
+            .count()
+    }
+
+    /// The ids of the messages read.
+    fn ids(&self) -> HashSet<String> {
+        self.messages.keys().map(|(_, id)| id.clone()).collect()
+    }
+
+    /// What rows written after the copy start from, as a whole read takes
+    /// it: the last turn, and the last snapshot an assistant turn ended
+    /// on, up to the message `boundary` (none: nothing).
+    fn start(&self, boundary: Option<&str>) -> v2::Start {
+        let Some(upto) = boundary.and_then(|b| self.messages.keys().position(|(_, id)| id == b))
+        else {
+            return v2::Start::default();
+        };
+        let before: Vec<&Known> = self.messages.values().take(upto + 1).collect();
+        v2::Start {
+            parent: before.iter().rev().find_map(|k| k.turn_id.clone()),
+            prev_snapshot: before.iter().rev().find_map(|k| k.last_snapshot.clone()),
+        }
+    }
+
     fn read(
         &mut self,
         db: &DbReader,
@@ -368,39 +379,19 @@ impl Live {
             .repo_path
             .as_ref()
             .and_then(|p| git2::Repository::open(p).ok());
-        let since = self.cursor.since();
-        let mut stamps: Vec<(String, String, i64)> = Vec::new();
-        for (id, _, updated) in db.message_stamps_since(session_id, since)? {
-            stamps.push((format!("m:{id}"), id, updated));
-        }
-        for (id, message, updated) in db.part_stamps_since(session_id, since)? {
-            stamps.push((format!("p:{id}"), message, updated));
-        }
-        let stamps = self.cursor.unread(stamps);
-        let mut changed: HashSet<String> = stamps.iter().map(|(_, m, _)| m.clone()).collect();
-
-        // Deletions: a message gone, or parts gone from one.
-        let shape: HashMap<String, i64> = db.message_shape(session_id)?.into_iter().collect();
+        // Every message and part row with its stamp: what is new, changed,
+        // or gone.
+        let shape = db.message_stamps(session_id)?;
+        let present: HashMap<&str, (i64, i64)> = shape
+            .iter()
+            .map(|(id, created, stamp)| (id.as_str(), (*created, *stamp)))
+            .collect();
         let gone: Vec<Key> = self
             .messages
             .keys()
-            .filter(|(_, id)| !shape.contains_key(id))
+            .filter(|(_, id)| !present.contains_key(id.as_str()))
             .cloned()
             .collect();
-        for (key, known) in &self.messages {
-            if shape.get(&key.1).is_some_and(|&n| n != known.parts) {
-                changed.insert(key.1.clone());
-            }
-        }
-        // A message not read yet, whatever its stamp (one committed late
-        // with a stamp before the look-back).
-        let known_ids: HashSet<&str> = self.messages.keys().map(|(_, id)| id.as_str()).collect();
-        let unknown: Vec<String> = shape
-            .keys()
-            .filter(|id| !known_ids.contains(id.as_str()))
-            .cloned()
-            .collect();
-        changed.extend(unknown);
         for key in gone {
             let known = self.messages.remove(&key).expect("listed");
             if known.emitted
@@ -409,15 +400,42 @@ impl Live {
                 events.push(WatcherEvent::TurnRemoved(id));
             }
         }
+        let kept: HashMap<&str, &[(Box<str>, i64)]> = self
+            .messages
+            .iter()
+            .map(|((_, id), k)| (id.as_str(), k.parts.as_slice()))
+            .collect();
+        let listed: HashSet<&str> = present.keys().copied().collect();
+        let mut parts = db.part_stamps(session_id, &kept, &listed)?;
+        let known_at: HashMap<&str, (i64, i64)> = self
+            .messages
+            .iter()
+            .map(|((created, id), k)| (id.as_str(), (*created, k.stamp)))
+            .collect();
+        let moved: HashSet<String> = shape
+            .iter()
+            .filter(|(id, created, stamp)| {
+                known_at.get(id.as_str()) != Some(&(*created, *stamp))
+                    || parts.contains_key(id.as_str())
+            })
+            .map(|(id, _, _)| id.clone())
+            .collect();
+        let changed: HashSet<String> = moved
+            .iter()
+            .cloned()
+            .chain(
+                self.settle
+                    .iter()
+                    .filter(|id| present.contains_key(id.as_str()))
+                    .cloned(),
+            )
+            .collect();
+        self.settle = moved;
 
         // Read what changed into the record of each message.
         let mut loaded: HashMap<String, Message> = HashMap::new();
-        let mut unseen: HashSet<String> = HashSet::new();
         for id in &changed {
             let Some(mut msg) = db.get_message(id)? else {
-                // A part whose message row is not visible yet: read it
-                // again next poll.
-                unseen.insert(id.clone());
                 continue;
             };
             msg.parts = db.list_parts_for_message(id)?;
@@ -430,7 +448,10 @@ impl Live {
             let key = (msg.time_created, msg.id.clone());
             let known = self.messages.entry(key).or_insert(record);
             known.assistant = matches!(msg.data, MessageData::Assistant(_));
-            known.parts = msg.parts.len() as i64;
+            known.stamp = present[id.as_str()].1;
+            if let Some(rows) = parts.remove(id.as_str()) {
+                known.parts = rows;
+            }
             known.last_snapshot = if known.assistant {
                 last_snapshot(&msg.parts)
             } else {
@@ -447,11 +468,6 @@ impl Live {
             known.ends = background_ends(&msg);
             loaded.insert(msg.id.clone(), msg);
         }
-        let read: Vec<(String, String, i64)> = stamps
-            .into_iter()
-            .filter(|(_, m, _)| !unseen.contains(m))
-            .collect();
-        self.cursor.read(&read);
 
         // Render, in session order, what changed and what depends on it:
         // a message whose context (an earlier snapshot, a later end) is
@@ -554,21 +570,52 @@ impl Live {
 }
 
 impl LiveV2 {
+    fn new(session: v2::SessionV2, legacy: Option<Box<Live>>, manager: &OpencodeConvo) -> Self {
+        let repo_path = v2::open_snapshot_repo(&session, manager.resolver())
+            .and_then(|r| r.path().to_path_buf().into());
+        Self {
+            session,
+            repo_path,
+            events: legacy
+                .as_ref()
+                .map(|old| old.events.clone())
+                .unwrap_or_default(),
+            legacy,
+            settle: HashSet::new(),
+            messages: HashMap::new(),
+        }
+    }
+
     fn read(
         &mut self,
         db: &DbReader,
         session_id: &str,
         mut events: Option<&mut Vec<WatcherEvent>>,
     ) -> Result<()> {
+        // A migrated session: the older tables first, as a whole read
+        // takes them.
+        let (start, legacy_ids) = match self.legacy.as_mut() {
+            Some(old) => {
+                old.read(db, session_id, events.as_deref_mut())?;
+                (Some(&**old), old.ids())
+            }
+            None => (None, HashSet::new()),
+        };
+        let repo = self
+            .repo_path
+            .as_ref()
+            .and_then(|p| git2::Repository::open(p).ok());
         let conn = db.conn();
-        let stamps = self
-            .cursor
-            .unread(v2::stamps_since(conn, session_id, self.cursor.since())?);
-        let mut changed: HashSet<String> = stamps.iter().map(|(_, m, _)| m.clone()).collect();
-
-        // Every message, in order, with its part count: a deletion shows
-        // here.
-        let shape = v2::shape(conn, session_id)?;
+        // Every message, in order, and every part row, with their stamps:
+        // what is new, changed, or gone.
+        let mut shape = v2::shape(conn, session_id)?;
+        // The rows opencode copied from the older tables are theirs.
+        let copy = v2::copy_of(shape.iter().map(|(id, _, _)| id.as_str()), &legacy_ids);
+        shape.retain(|(id, _, _)| !copy.rows.contains(id));
+        // They continue from the copy's last row the older tables hold.
+        let start = start.map_or_else(v2::Start::default, |old| {
+            old.start(copy.boundary.as_deref())
+        });
         let present: HashSet<&str> = shape.iter().map(|(id, _, _)| id.as_str()).collect();
         let mut gone: Vec<String> = self
             .messages
@@ -586,14 +633,39 @@ impl LiveV2 {
                 events.push(WatcherEvent::TurnRemoved(id));
             }
         }
-        for (id, seq, parts) in &shape {
-            match self.messages.get(id) {
-                Some(k) if k.parts == *parts && k.seq == *seq => {}
-                _ => {
-                    changed.insert(id.clone());
-                }
-            }
-        }
+        let kept: HashMap<&str, &[(i64, i64)]> = self
+            .messages
+            .iter()
+            .map(|(id, k)| (id.as_str(), k.parts.as_slice()))
+            .collect();
+        // Only the rows of the messages followed here: not the copy's.
+        let mut parts = v2::part_stamps(conn, session_id, &kept, &present)?;
+        let moved: HashSet<String> = shape
+            .iter()
+            .filter(|(id, seq, stamp)| {
+                parts.contains_key(id)
+                    || self
+                        .messages
+                        .get(id)
+                        .is_none_or(|k| k.seq != *seq || k.stamp != *stamp)
+            })
+            .map(|(id, _, _)| id.clone())
+            .collect();
+        let changed: HashSet<String> = moved
+            .iter()
+            .cloned()
+            .chain(
+                self.settle
+                    .iter()
+                    .filter(|id| present.contains(id.as_str()))
+                    .cloned(),
+            )
+            .collect();
+        self.settle = moved;
+        let stamps: HashMap<&str, i64> = shape
+            .iter()
+            .map(|(id, _, stamp)| (id.as_str(), *stamp))
+            .collect();
 
         let mut loaded: HashMap<String, v2::Row> = HashMap::new();
         for id in &changed {
@@ -602,12 +674,15 @@ impl LiveV2 {
             };
             let known = self.messages.entry(id.clone()).or_default();
             known.seq = row.seq;
-            known.parts = row.parts.len() as i64;
+            known.stamp = stamps[id.as_str()];
+            if let Some(rows) = parts.remove(id) {
+                known.parts = rows;
+            }
             known.launches = v2::launches(&row);
             known.ends = v2::ends(&row);
+            known.snapshots = v2::snapshots(&row);
             loaded.insert(id.clone(), row);
         }
-        self.cursor.read(&stamps);
 
         let order: Vec<&String> = shape
             .iter()
@@ -618,18 +693,29 @@ impl LiveV2 {
             let k = &self.messages[*id];
             (k.launches.as_slice(), k.ends.as_slice())
         }));
-        let mut parent: Option<String> = None;
+        let v2::Start {
+            mut parent,
+            mut prev_snapshot,
+        } = start;
         for id in order {
             let known = &self.messages[id];
-            let context = (
-                parent.clone(),
-                known
+            let context = ContextV2 {
+                parent: parent.clone(),
+                finishes: known
                     .launches
                     .iter()
                     .map(|(call, _)| finishes.get(call).cloned())
                     .collect::<Vec<_>>(),
-            );
+                prev_snapshot: if repo.is_some() && !known.snapshots.is_empty() {
+                    prev_snapshot.clone()
+                } else {
+                    None
+                },
+            };
             parent = Some(id.clone());
+            if let Some(last) = known.snapshots.last() {
+                prev_snapshot = Some(last.clone());
+            }
             if !loaded.contains_key(id) && known.context.as_ref() == Some(&context) {
                 continue;
             }
@@ -640,7 +726,14 @@ impl LiveV2 {
                     None => continue,
                 },
             };
-            let rendered = v2::render(&self.session, &row, context.0.clone(), &finishes);
+            let rendered = v2::render(
+                &self.session,
+                &row,
+                context.parent.clone(),
+                &finishes,
+                repo.as_ref(),
+                context.prev_snapshot.clone(),
+            );
             let known = self.messages.get_mut(id).expect("known");
             known.context = Some(context);
             let first = !known.emitted;
