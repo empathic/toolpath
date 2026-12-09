@@ -86,10 +86,20 @@ pub(crate) struct Tracker {
     /// Calls whose work is running, by the work's id, in launch order.
     running: HashMap<String, Vec<String>>,
     /// Ends read before the launch they end, oldest first. A launch is a
-    /// call's result, so only a call already read whose result is still to
-    /// come can be one: an end is held only while such a call, awaiting
-    /// when the end was read, still awaits its result.
+    /// call's result, so, the file being written in the order things
+    /// happened, only a call read before the end whose result is still to
+    /// come can be its launch: an end is held only while such a call still
+    /// awaits its result. (The rule this replaces held every early end, up
+    /// to 256, for any later launch its time allowed; of 1258 early ends in
+    /// 1598 sampled transcripts, none ever met one.)
     early: Vec<Early>,
+    /// The calls awaiting their results when a held early end was read,
+    /// each with the number ([`Early::since`]) of the first such end: a
+    /// call is read before the end numbered `k` exactly when it is here
+    /// with a number at most `k`. Emptied with `early`.
+    awaited: HashMap<String, usize>,
+    /// Early ends held so far, to number the next.
+    held: usize,
     /// Runs a resume ended ([`BackgroundStatus::Ended`]) whose own end
     /// may still come and say how, by the work's id. Once a later run of
     /// the same work has finished, an earlier run's queued end would have
@@ -97,12 +107,13 @@ pub(crate) struct Tracker {
     refinable: HashMap<String, Vec<String>>,
 }
 
-/// An end read before any run it could end, and the calls whose results,
-/// still to come, could be the launch it ends.
+/// An end read before any run it could end, numbered in the order such
+/// ends were held: the calls in [`Tracker::awaited`] numbered at most
+/// `since` are the ones that could still be the launch it ends.
 #[derive(Debug)]
 struct Early {
     end: End,
-    awaiting: Vec<String>,
+    since: usize,
 }
 
 /// An end the transcript recorded.
@@ -148,12 +159,16 @@ impl Tracker {
         single: bool,
     ) -> Vec<String> {
         let made_final = self.read_result(calls, call_id, entry, single);
-        // That call is answered: an end that only it could still have
-        // launched has no launch to come.
-        self.early.retain_mut(|early| {
-            early.awaiting.retain(|c| c != call_id);
-            !early.awaiting.is_empty()
-        });
+        // That call is answered: an end that only calls answered now could
+        // have been launched by has no launch to come.
+        if self.awaited.remove(call_id).is_some() {
+            let oldest = self.awaited.values().min().copied();
+            self.early
+                .retain(|early| oldest.is_some_and(|k| k <= early.since));
+        }
+        if self.early.is_empty() {
+            self.awaited.clear();
+        }
         made_final
     }
 
@@ -320,7 +335,12 @@ impl Tracker {
             // call awaits its result: no launch is to come.
             let awaiting = calls.awaiting();
             if !awaiting.is_empty() {
-                self.early.push(Early { end, awaiting });
+                let since = self.held;
+                self.held += 1;
+                for call in awaiting {
+                    self.awaited.entry(call).or_insert(since);
+                }
+                self.early.push(Early { end, since });
             }
             return Vec::new();
         };
@@ -978,6 +998,32 @@ mod tests {
         receive(&mut tracker, &mut turn, "2026-01-01T00:00:12Z");
         assert!(tracker.early.is_empty());
         assert!(turn.calls[0].background.as_ref().unwrap().has_ended());
+
+        // A call read after an end is not its launch: the end is let go of
+        // when the calls read before it are answered, while a later end,
+        // read when the later call awaited, is held. Each call is noted
+        // once, however many ends are held.
+        let mut turn = agent_call("2026-01-01T00:00:10Z");
+        let mut tracker = Tracker::default();
+        tracker.entry(&mut turn, &notification("2026-01-01T00:00:11Z", "zz"));
+        let mut later = call("Read", serde_json::json!({}), "");
+        later.id = "c2".into();
+        later.result = None;
+        turn.calls.push(later);
+        tracker.entry(&mut turn, &notification("2026-01-01T00:00:12Z", "zy"));
+        tracker.entry(&mut turn, &notification("2026-01-01T00:00:13Z", "zx"));
+        assert_eq!(tracker.early.len(), 3);
+        assert_eq!(tracker.awaited.len(), 2);
+        receive(&mut tracker, &mut turn, "2026-01-01T00:00:14Z");
+        let held: Vec<usize> = tracker.early.iter().map(|e| e.since).collect();
+        assert_eq!(held, [1, 2], "the first end, read before c2, is let go of");
+        turn.calls[1].result = Some(ToolResult {
+            content: "text".into(),
+            is_error: false,
+        });
+        tracker.result(&mut turn, "c2", &receipt("2026-01-01T00:00:15Z"), false);
+        assert!(tracker.early.is_empty());
+        assert!(tracker.awaited.is_empty());
     }
 
     #[test]

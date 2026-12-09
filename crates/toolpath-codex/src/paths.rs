@@ -109,7 +109,9 @@ impl PathResolver {
             return Ok(direct);
         }
         if let Some(day) = uuid_v7_day(session_id)
-            && let [found] = self.rollout_files_in_days(session_id, &[day])?.as_slice()
+            && let [found] = self
+                .rollout_files_in_days(&[day], ends_with_id(session_id))?
+                .as_slice()
         {
             return Ok(found.clone());
         }
@@ -143,23 +145,33 @@ impl PathResolver {
         }
     }
 
-    /// Look for the rollout of `session_id` (a full filename stem or a full
-    /// session UUID) only where a rollout written from now on lands: the
-    /// date bucket of today and of the id's own time (a UUIDv7 carries the
-    /// time it was made), each with the day either side, since Codex names
-    /// buckets by local date. Lists at most six directories and walks
-    /// nothing; `None` when it is not there. A watcher waiting for a
-    /// session's file asks this between full lookups.
+    /// Look for the rollout of `session_id` only where a rollout written
+    /// from now on lands: the date bucket of today and, for a full session
+    /// UUID, of the id's own time (a UUIDv7 carries the time it was made),
+    /// each with the day either side, since Codex names buckets by local
+    /// date. A full filename stem is looked up at its own path; a partial
+    /// id matches the stems in today's buckets that contain it, and is
+    /// found only when exactly one does. Lists at most six directories and
+    /// walks nothing; `None` when it is not there. A watcher waiting for a
+    /// session's file asks this after its first poll's walk.
     pub fn find_recent_rollout_file(&self, session_id: &str) -> Result<Option<PathBuf>> {
         if let Some(direct) = self.rollout_file_for_stem(session_id)? {
             return Ok(Some(direct));
         }
+        let today = chrono::Utc::now().date_naive();
         if !is_uuid_shape(session_id) {
-            return Ok(None);
+            let found = self.rollout_files_in_days(&[today], |stem| stem.contains(session_id))?;
+            return Ok(match found.as_slice() {
+                [found] => Some(found.clone()),
+                _ => None,
+            });
         }
-        let mut days = vec![chrono::Utc::now().date_naive()];
+        let mut days = vec![today];
         days.extend(uuid_v7_day(session_id));
-        match self.rollout_files_in_days(session_id, &days)?.as_slice() {
+        match self
+            .rollout_files_in_days(&days, ends_with_id(session_id))?
+            .as_slice()
+        {
             [] => Ok(None),
             [found] => Ok(Some(found.clone())),
             // More than one file with the id (`p export codex --project` can
@@ -168,11 +180,14 @@ impl PathResolver {
         }
     }
 
-    /// The rollouts whose stems end with the full session UUID `id`, in the
-    /// date buckets of `days` and the day either side of each.
-    fn rollout_files_in_days(&self, id: &str, days: &[chrono::NaiveDate]) -> Result<Vec<PathBuf>> {
+    /// The rollouts whose stems `matches`, in the date buckets of `days`
+    /// and the day either side of each.
+    fn rollout_files_in_days(
+        &self,
+        days: &[chrono::NaiveDate],
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<Vec<PathBuf>> {
         let root = self.sessions_root()?;
-        let suffix = format!("-{id}.jsonl");
         let mut seen = std::collections::BTreeSet::new();
         let mut found = Vec::new();
         for day in days {
@@ -189,9 +204,9 @@ impl PathResolver {
                 };
                 for entry in entries.flatten() {
                     let name = entry.file_name();
-                    if let Some(name) = name.to_str()
-                        && name.starts_with("rollout-")
-                        && name.ends_with(&suffix)
+                    if let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".jsonl"))
+                        && stem.starts_with("rollout-")
+                        && matches(stem)
                     {
                         found.push(entry.path());
                     }
@@ -280,6 +295,14 @@ fn is_uuid_shape(s: &str) -> bool {
 
 /// The UTC day a UUIDv7 was made on: its first 48 bits are Unix
 /// milliseconds. `None` for any other id.
+/// Whether a rollout stem ends with the full session UUID `id`.
+fn ends_with_id(id: &str) -> impl Fn(&str) -> bool + '_ {
+    move |stem| {
+        stem.strip_suffix(id)
+            .is_some_and(|rest| rest.ends_with('-'))
+    }
+}
+
 fn uuid_v7_day(id: &str) -> Option<chrono::NaiveDate> {
     if !is_uuid_shape(id) || id.as_bytes()[14] != b'7' {
         return None;
@@ -477,7 +500,7 @@ mod tests {
         fs::write(&file, "").unwrap();
         assert_eq!(r.find_recent_rollout_file(id).unwrap(), Some(file.clone()));
         assert_eq!(r.find_rollout_file(id).unwrap(), file);
-        // A partial id is never looked for in the buckets.
+        // A partial id is looked for in today's buckets only.
         assert_eq!(r.find_recent_rollout_file("019dabc6").unwrap(), None);
     }
 

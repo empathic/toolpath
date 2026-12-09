@@ -295,8 +295,11 @@ status `Ended` (ended, how unknown) until a notification naming its call
 says how; once a later run of the same agent has finished, any such
 notification would have been written, and `Ended` is final. An end read
 before any run it could end is held only while a call that was
-awaiting its result when the end was read still awaits it (the receipt
-is that result, so no other launch can be its); none is held otherwise. An entry
+awaiting its result when the end was read still awaits it: the receipt
+is that result, and, the file being written in the order things
+happened, no call read later can be its launch. None is held otherwise.
+(The rule before held every early end, up to 256, for any later launch
+its time allowed; of the 1258 measured, none ever met one.) An entry
 whose `origin.kind` is anything but `"task-notification"` (a person, a
 peer, a coordinator) is never taken for a notification. One with no
 `origin` is, only when its text is nothing but notification blocks: a

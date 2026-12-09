@@ -926,9 +926,10 @@ that, for a full stem or session UUID, only in the date buckets of today
 and of the id's own time (a UUIDv7's first 48 bits are Unix
 milliseconds), each with the day either side, since buckets are named by
 local date. A rollout Codex starts lands there (every sampled rollout's
-bucket is its filename's date and its id's UTC day). One written later
-anywhere else, or for a partial id (which names no date), is not
-found. A bare
+bucket is its filename's date and its id's UTC day). A partial id names
+no date: it is looked for in today's buckets, and found when exactly one
+stem there contains it. One written later anywhere else is not found,
+and an id the buckets hold more than once polls as not found. A bare
 UUIDv7 resolves the same way (its day's buckets) before any tree walk
 in `find_rollout_file` too. When those buckets hold more than one file
 with the id (`p export codex --project` can write one beside Codex's

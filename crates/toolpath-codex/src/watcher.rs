@@ -87,8 +87,8 @@ impl ConversationWatcher {
     /// poll until it exists: through the whole session tree on the first,
     /// and after that, for a full id or stem, only in the date buckets of
     /// today and of the id's own time, where a rollout Codex starts from
-    /// now on lands. A partial id names no date: a rollout for one that
-    /// the first poll does not find is not looked for again.
+    /// now on lands; a partial id, in today's buckets, found when exactly
+    /// one stem there contains it.
     pub fn new(convo: CodexConvo, session_id: String) -> Self {
         Self {
             convo,
@@ -147,7 +147,13 @@ impl ConversationWatcher {
             None => {
                 let resolver = self.convo.resolver();
                 let found = if self.walked {
-                    resolver.find_recent_rollout_file(&self.session_id)?
+                    // An id the buckets hold more than once is ambiguous:
+                    // not found, as on the walk, until it is not.
+                    match resolver.find_recent_rollout_file(&self.session_id) {
+                        Ok(path) => path,
+                        Err(ConvoError::SessionNotFound(_)) => None,
+                        Err(e) => return Err(e),
+                    }
                 } else {
                     self.walked = true;
                     match resolver.find_rollout_file(&self.session_id) {
@@ -380,6 +386,53 @@ mod tests {
         );
         for _ in 0..3 {
             assert!(w.poll().unwrap().is_empty(), "only the buckets are listed");
+        }
+    }
+
+    /// A partial id's rollout written after the first poll is found in
+    /// today's buckets.
+    #[test]
+    fn a_partial_id_s_rollout_written_later_today_is_found() {
+        let (temp, convo, _) = setup();
+        let mut w = ConversationWatcher::new(convo, ID[..8].into());
+        assert!(w.poll().unwrap().is_empty(), "the first poll walks");
+        let today = chrono::Utc::now().date_naive();
+        let day = temp
+            .path()
+            .join(".codex/sessions")
+            .join(today.format("%Y/%m/%d").to_string());
+        std::fs::create_dir_all(&day).unwrap();
+        append(
+            &day.join(format!(
+                "rollout-{}T00-00-00-{ID}.jsonl",
+                today.format("%Y-%m-%d")
+            )),
+            &lines(&[META, ROUND, ASK]),
+        );
+        let events = w.poll().unwrap();
+        assert_eq!(events.iter().filter(|e| e.as_turn().is_some()).count(), 1);
+    }
+
+    /// Two files with the id in adjacent buckets are ambiguous: polls find
+    /// nothing, and do not fail.
+    #[test]
+    fn an_ambiguous_id_polls_empty_without_failing() {
+        let (temp, convo, _) = setup();
+        let mut w = ConversationWatcher::new(convo, ID.into());
+        assert!(w.poll().unwrap().is_empty(), "the first poll walks");
+        for (dir, stem) in [
+            ("2026/04/20", "rollout-2026-04-20T16-43-30"),
+            ("2026/04/21", "rollout-2026-04-21T00-43-30"),
+        ] {
+            let day = temp.path().join(".codex/sessions").join(dir);
+            std::fs::create_dir_all(&day).unwrap();
+            append(
+                &day.join(format!("{stem}-{ID}.jsonl")),
+                &lines(&[META, ROUND, ASK]),
+            );
+        }
+        for _ in 0..3 {
+            assert!(w.poll().unwrap().is_empty());
         }
     }
 
