@@ -921,11 +921,14 @@ has such a late end. Non-turn lines come as `Progress` with the event
 type as `kind`.
 
 While the rollout does not exist yet, the watcher looks for it on every
-poll: through the whole `sessions/` tree on the first poll and every
-sixteenth, and otherwise, for a full stem or session UUID, only in the
-date buckets of today and of the id's own time (a UUIDv7's first 48 bits
-are Unix milliseconds), each with the day either side, since buckets
-are named by local date. A rollout Codex starts lands there. A bare
+poll: through the whole `sessions/` tree on the first poll, and after
+that, for a full stem or session UUID, only in the date buckets of today
+and of the id's own time (a UUIDv7's first 48 bits are Unix
+milliseconds), each with the day either side, since buckets are named by
+local date. A rollout Codex starts lands there (every sampled rollout's
+bucket is its filename's date and its id's UTC day). One written later
+anywhere else, or for a partial id (which names no date), is not
+found. A bare
 UUIDv7 resolves the same way (its day's buckets) before any tree walk
 in `find_rollout_file` too. When those buckets hold more than one file
 with the id (`p export codex --project` can write one beside Codex's

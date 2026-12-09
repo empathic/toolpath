@@ -85,9 +85,9 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   sampled rollout has one later) reaches a whole read only, a known gap
   pinned by a test. While the
   rollout does not exist yet, the watcher walks the session tree on its
-  first poll and every sixteenth and otherwise lists only the date
-  buckets of today and the id's time (`PathResolver::
-  find_recent_rollout_file`); `find_rollout_file` looks for a bare
+  first poll and after that lists only the date buckets of today and the
+  id's time (`PathResolver::find_recent_rollout_file`), where a new
+  rollout lands; `find_rollout_file` looks for a bare
   UUIDv7 in its own day's buckets before walking (and walks, to report
   the id ambiguous, when they hold more than one file with it). The watcher holds
   the turn of `Unknown` work until its end comes. A rollout that shrank
