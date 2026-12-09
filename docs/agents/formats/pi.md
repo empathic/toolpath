@@ -248,11 +248,12 @@ three and is no shorter is not told from an append (Pi is not known to
 write one; pinned by a test). A line that is not JSON (one
 a crash tore, which Pi ends with a newline when it reopens the session)
 is skipped with a warning, by the watcher and a whole read alike, as Pi
-skips it. A poll costs one `stat`,
-a read of the header line and the parse of the new lines; the directory is scanned
-for the file only until it is found, by file name first and only then by
-each file's header (Pi creates it on the first assistant message, so a
-session not written yet polls as empty).
+skips it. A poll costs one `stat`, a read of the header line and the
+parse of the new lines; the directory is scanned for the file only until
+it is found, by file name first and only then by each file's header (Pi
+creates the file once the session holds its first user or assistant
+message, `_hasConversation`, so a session not written yet polls as
+empty).
 
 The watcher runs the same per-entry fold as a whole read
 (`provider::Fold`), so a consumer that replaces its turns by id ends up

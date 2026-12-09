@@ -18,11 +18,13 @@
 //! (`ShellExecutionService.formatShellBackgroundCompletion`).
 //!
 //! So whether a command's end is recorded is the setting's, which the
-//! chat does not name. A chat that holds a completion note was written
-//! with ends on: its commands are [`EndRecording::Recorded`]. Otherwise
-//! the chat does not say, and they are [`EndRecording::Unknown`]. The
-//! settings files are not read: they say how the CLI is set now, not when
-//! the session ran.
+//! chat does not name. Only a note the CLI wrote counts, one in a turn
+//! that is not the model's (an assistant turn may quote a note). A note
+//! shows the process that wrote it had ends on, so a chat holding one
+//! marks its commands [`EndRecording::Recorded`]; a resumed chat can span
+//! processes, so consumers should scope by `started_at`. A chat holding
+//! none does not say: [`EndRecording::Unknown`]. The settings files are
+//! not read: they say how the CLI is set now, not when the session ran.
 //!
 //! Checked against the Gemini CLI source only: no chat on the machine this
 //! was written on ran a background command.
@@ -32,7 +34,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 
 use toolpath_convo::{
-    BackgroundFinish, BackgroundKind, BackgroundStatus, BackgroundWork, EndRecording, Turn,
+    BackgroundFinish, BackgroundKind, BackgroundStatus, BackgroundWork, EndRecording, Role, Turn,
 };
 
 /// The most of a label taken from a call's input.
@@ -41,11 +43,12 @@ const LABEL_CHARS: usize = 120;
 /// Fill in the background work of a chat's turns, in chat order: each
 /// background command's launch from its call's result, and its end from
 /// the first later message that reports it. A completion for a PID with
-/// nothing running ends nothing. A chat holding any completion note
+/// nothing running ends nothing, and a note in an assistant turn (the
+/// model quoting one) is not a note. A chat holding any completion note
 /// records ends ([`EndRecording::Recorded`]); in one holding none, whether
 /// they are written is not known ([`EndRecording::Unknown`]).
 pub(crate) fn fill(turns: &mut [Turn]) {
-    let recording = if turns.iter().any(|t| !ends(&t.text, None).is_empty()) {
+    let recording = if turns.iter().any(|t| !notes(t, None).is_empty()) {
         EndRecording::Recorded
     } else {
         EndRecording::Unknown
@@ -53,7 +56,7 @@ pub(crate) fn fill(turns: &mut [Turn]) {
     // (turn, call) of each command running, by PID.
     let mut running: HashMap<String, (usize, usize)> = HashMap::new();
     for t in 0..turns.len() {
-        for (pid, finish) in ends(&turns[t].text, time(&turns[t].timestamp)) {
+        for (pid, finish) in notes(&turns[t], time(&turns[t].timestamp)) {
             if let Some((rt, rc)) = running.remove(&pid)
                 && let Some(work) = turns[rt].tool_uses[rc].background.as_mut()
             {
@@ -89,6 +92,15 @@ pub(crate) fn fill(turns: &mut [Turn]) {
             running.insert(pid, (t, c));
         }
     }
+}
+
+/// The background command ends the CLI reported in `turn`: none in an
+/// assistant turn, whose text is the model's.
+fn notes(turn: &Turn, at: Option<DateTime<Utc>>) -> Vec<(String, BackgroundFinish)> {
+    if turn.role == Role::Assistant {
+        return Vec::new();
+    }
+    ends(&turn.text, at)
 }
 
 /// The PID a shell call's result says it left running.
@@ -145,7 +157,7 @@ fn time(timestamp: &str) -> Option<DateTime<Utc>> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use toolpath_convo::{Role, ToolInvocation, ToolResult};
+    use toolpath_convo::{ToolInvocation, ToolResult};
 
     fn turn(id: &str, at: &str, text: &str, calls: Vec<ToolInvocation>) -> Turn {
         Turn {
@@ -244,6 +256,32 @@ mod tests {
         let work = turns[0].tool_uses[0].background.clone().unwrap();
         assert_eq!(work.end_recording, EndRecording::Unknown);
         assert!(!work.is_running() && work.may_be_running());
+    }
+
+    #[test]
+    fn a_note_the_model_quotes_is_not_an_end_nor_says_ends_are_recorded() {
+        let mut turns = vec![
+            turn(
+                "m1",
+                "2026-11-01T10:00:00Z",
+                "",
+                vec![shell(
+                    "c1",
+                    "Command is running in background. PID: 5. Initial output:\n",
+                )],
+            ),
+            turn(
+                "m2",
+                "2026-11-01T10:01:00Z",
+                "It will say [Background command completed successfully. Output saved to /tmp/x/background-5.log]",
+                vec![],
+            ),
+        ];
+        turns[1].role = Role::Assistant;
+        fill(&mut turns);
+        let work = turns[0].tool_uses[0].background.as_ref().unwrap();
+        assert!(work.finished.is_none());
+        assert_eq!(work.end_recording, EndRecording::Unknown);
     }
 
     #[test]

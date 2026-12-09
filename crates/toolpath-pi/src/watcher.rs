@@ -22,8 +22,8 @@
 //! - A line that is not JSON (one torn by a crash, which Pi ends with a
 //!   newline when it reopens the session) is skipped with a warning, as a
 //!   whole read and Pi itself skip it.
-//! - A session whose file does not exist yet (Pi creates it on the first
-//!   assistant message) polls as empty.
+//! - A session whose file does not exist yet (Pi creates it once the
+//!   session holds its first user or assistant message) polls as empty.
 //!
 //! A poll costs a directory scan until the file is found (once), then one
 //! `stat`, a read of the header line to check the file was not rewritten,

@@ -130,8 +130,8 @@ whose call started the work.
 
 Some harnesses write a launch but not always its end (only under a
 setting, or only if the model asks after the work).
-`BackgroundWork::end_recording` says which: `Recorded` (the default),
-`NotRecorded` or `Unknown`. Read `state()`: `Running` (no end, and ends
+`BackgroundWork::end_recording` says which: `Recorded` (the default) or
+`Unknown`. Read `state()`: `Running` (no end, and ends
 are recorded), `Ended(finish)`, or `Unknown` (no end, and the transcript
 may never show one). Show `Unknown` work as "launched, outcome unknown",
 scoped by `started_at`, or not at all; never read `is_running() == false`

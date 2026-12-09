@@ -453,11 +453,14 @@ later message then carries `[Background command completed successfully.
 Output saved to <dir>/background-<pid>.log]` (or `… completed with
 error: <message>. …`). The default, `silent`, writes nothing, so a
 background command's end is usually not in the chat at all.
-`toolpath-gemini` reads the transcript, not the settings files: a chat
-that holds a completion note was written with ends on, so each launch in
-it is `end_recording: Recorded`; in a chat holding none, the chat does not
-say whether an end would be written, so each launch is `Unknown`. (The
-settings say how the CLI is set now, not when the session ran.)
+`toolpath-gemini` reads the transcript, not the settings files (they say
+how the CLI is set now, not when the session ran). Only a note in a turn
+that is not the model's counts (an assistant turn may quote one). A note
+shows the process that wrote it had ends on, so each launch in a chat
+holding one is `end_recording: Recorded`; a resumed chat can span
+processes, so consumers should scope by `started_at`. In a chat holding
+none, the chat does not say whether an end would be written: each launch
+is `Unknown`.
 
 `toolpath-gemini` reads the launch into `ToolInvocation.background`
 (`Task`, id = the PID, label = the call's `description` or `command`)

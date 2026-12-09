@@ -2,14 +2,14 @@
 //!
 //! `events.jsonl` is append-only, so a [`ConversationWatcher`] reads it from
 //! where the last poll stopped: each poll costs one `stat`, a read of the
-//! file's first line (its `session.start`, to tell a replaced file), and a
-//! read of only the bytes appended since. A line is read once it is whole;
-//! a partial last line (the CLI mid-write) waits for the next poll. A file
-//! that is shorter than what was read, a different file at the same path
-//! (by device and inode on Unix, by creation time elsewhere), or one whose
-//! first line is another `session.start` (its `StartIdentity`: the session
-//! id, start time, event id and timestamp it carries) is read again from
-//! its start: a turn the consumer was sent before comes again as a
+//! file's first line (its `session.start`, which names the session and
+//! when it started; an append never changes it), and a read of only the
+//! bytes appended since. A line is read once it is whole; a partial last
+//! line (the CLI mid-write) waits for the next poll. A file that is
+//! shorter than what was read, a different file at the same path (by
+//! device and inode on Unix, by creation time elsewhere), or one whose
+//! first line is not byte for byte the one read is read again from its
+//! start: a turn the consumer was sent before comes again as a
 //! [`WatcherEvent::TurnUpdated`] only when it changed (a `Turn` is only ever a
 //! turn's first sending), a new one as a [`WatcherEvent::Turn`], and a turn
 //! read before that the new file no longer has as a
@@ -40,7 +40,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use crate::error::Result;
@@ -81,11 +81,10 @@ pub struct ConversationWatcher {
     /// replaced file, so a turn the new file holds unchanged is not sent
     /// again.
     sent: HashMap<usize, u64>,
-    /// The `session.start` the file opened with, once its first line was
-    /// read: a file that opens with another was replaced, whatever its
-    /// identity and size say. `None` for a file whose first line is not a
-    /// `session.start` (never seen), which only identity and size tell.
-    start: Option<StartIdentity>,
+    /// The file's first line, newline included, once it was read whole: a
+    /// file that no longer opens with these bytes was replaced, whatever
+    /// its identity and size say.
+    first_line: Option<Vec<u8>>,
     /// The ids of the turns read since the file was last read from its
     /// start.
     ids: HashSet<String>,
@@ -107,7 +106,7 @@ impl ConversationWatcher {
             identity: None,
             fold: Fold::live(),
             sent: HashMap::new(),
-            start: None,
+            first_line: None,
             ids: HashSet::new(),
             before_rewrite: None,
         }
@@ -129,7 +128,7 @@ impl ConversationWatcher {
         self.identity = None;
         self.fold = Fold::live();
         self.sent.clear();
-        self.start = None;
+        self.first_line = None;
         self.ids.clear();
         self.before_rewrite = None;
     }
@@ -163,15 +162,13 @@ impl ConversationWatcher {
         };
         let meta = file.metadata()?;
         let identity = FileIdentity::of(&meta);
-        let new_start = match &self.start {
-            Some(start) if meta.len() >= self.offset => {
-                first_start(&mut file)?.as_ref() != Some(start)
-            }
+        let new_first_line = match &self.first_line {
+            Some(first) if meta.len() >= self.offset => !opens_with(&mut file, first)?,
             _ => false,
         };
         if meta.len() < self.offset
             || (self.identity.is_some() && self.identity != identity)
-            || new_start
+            || new_first_line
         {
             // What the consumer holds stays known: a turn of the new file
             // it already has comes as an update, and only when it differs.
@@ -190,10 +187,9 @@ impl ConversationWatcher {
             return Ok(());
         };
         if self.offset == 0 {
-            self.start = bytes
-                .split(|&b| b == b'\n')
-                .next()
-                .and_then(StartIdentity::of);
+            // `end` is a newline, so the first is at or before it.
+            let n = bytes.iter().position(|&b| b == b'\n').unwrap_or(end) + 1;
+            self.first_line = Some(bytes[..n].to_vec());
         }
         self.offset += end as u64 + 1;
         for raw in bytes[..end].split(|&b| b == b'\n') {
@@ -266,47 +262,12 @@ impl ConversationWatcher {
     }
 }
 
-/// What names the `session.start` a file opens with: the session's id
-/// and start time, and the line's own event id and timestamp. Copilot
-/// writes a new `session.start` for each session, so a file that opens
-/// with another one is another file. A file rewritten with the very same
-/// first line and no shorter is not told from an append.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StartIdentity {
-    session_id: Option<String>,
-    start_time: Option<String>,
-    event_id: Option<String>,
-    timestamp: Option<String>,
-}
-
-impl StartIdentity {
-    /// The identity of `raw` when it is a `session.start` line.
-    fn of(raw: &[u8]) -> Option<Self> {
-        let line = parse_line(raw)?;
-        if line.kind != "session.start" {
-            return None;
-        }
-        let data = line.payload();
-        let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(String::from);
-        Some(Self {
-            session_id: text(data.get("sessionId")),
-            start_time: text(data.get("startTime")),
-            event_id: text(line.extra.get("id")),
-            timestamp: line.timestamp,
-        })
-    }
-}
-
-/// The identity of the `session.start` `file` opens with, if its first
-/// line is whole and is one.
-fn first_start(file: &mut std::fs::File) -> std::io::Result<Option<StartIdentity>> {
+/// Whether `file` starts with `first`, the first line read from it.
+fn opens_with(file: &mut std::fs::File, first: &[u8]) -> std::io::Result<bool> {
     file.seek(SeekFrom::Start(0))?;
-    let mut line = Vec::new();
-    BufReader::new(&mut *file).read_until(b'\n', &mut line)?;
-    if line.last() != Some(&b'\n') {
-        return Ok(None);
-    }
-    Ok(StartIdentity::of(&line[..line.len() - 1]))
+    let mut now = Vec::with_capacity(first.len());
+    file.take(first.len() as u64).read_to_end(&mut now)?;
+    Ok(now == first)
 }
 
 /// One line of `events.jsonl`, or `None` for a blank or malformed one,
@@ -341,9 +302,9 @@ fn progress(event: ConversationEvent) -> WatcherEvent {
 /// written in another's place gets anew. Neither is enough alone: Windows
 /// file-system tunneling gives a file renamed over another the old one's
 /// creation time, a platform may record none, and a file truncated and
-/// written again keeps its inode. The file's opening `session.start`
-/// ([`StartIdentity`]) covers those: a replacement that opens with the
-/// very same line and is no shorter is the one case left.
+/// written again keeps its inode. The file's first line (its
+/// `session.start`) covers those: a replacement that opens with a
+/// byte-identical first line and is no shorter is the one case left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     #[cfg(unix)]
@@ -613,7 +574,7 @@ mod tests {
         assert!(w.poll().unwrap().is_empty());
     }
 
-    /// The one replacement not told: the very same first line, no
+    /// The one replacement not told: a byte-identical first line, no
     /// shorter. The watcher reads on from its offset.
     #[test]
     fn a_replacement_opening_with_the_same_session_start_is_not_seen() {

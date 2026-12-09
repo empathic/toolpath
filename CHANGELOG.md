@@ -60,7 +60,7 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   removed and sent; a removal can be transient (a source caught half
   rewritten). **Breaking** — `BackgroundWork` gains `end_recording:
   EndRecording` (`Recorded`, the default and left out of the JSON;
-  `NotRecorded`; `Unknown`): whether the transcript will record the
+  `Unknown`): whether the transcript will record the
   work's end at all. `is_running()` is now true only for work with no end
   whose end is `Recorded` (so `running_background_work()` lists only
   that); the new `may_be_running()` is any work with no end recorded,
@@ -107,7 +107,10 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   completed …]` note the CLI writes under the `inject`/`notify` settings.
   Under the default, `silent`, no end is written, and the chat does not
   name the setting: `end_recording` is `Recorded` for a chat that holds a
-  completion note and `Unknown` otherwise. The settings files are not
+  completion note in a turn that is not the model's (a quoted note
+  counts for nothing) and `Unknown` otherwise. A note shows the process
+  that wrote it had ends on; a resumed chat can span processes, so
+  consumers should scope by `started_at`. The settings files are not
   read (they say how the CLI is set now, not when the session ran).
   Delegation is synchronous;
   `reports_background_work()` is `true`. **Breaking** (watcher
@@ -237,9 +240,9 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   the open turn, turns awaiting results or a sub-agent's end, and the
   last assistant turn; a replaced file (a shorter one, another file at
   the path by device and inode on Unix or creation time elsewhere, or one
-  that opens with another `session.start`: another `sessionId`,
-  `startTime`, event `id` or `timestamp`) is read again; one opening with
-  the very same line and no shorter is not seen (pinned by a test). A
+  whose first line, the `session.start`, is not byte for byte the one
+  read) is read again; one no shorter with a byte-identical first line is
+  not seen (pinned by a test). A
   turn the consumer has comes as `TurnUpdated` only when it changed,
   `Turn` is only a turn's first sending, and `TurnRemoved` goes for the
   turns it no longer has. A
