@@ -176,16 +176,15 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   opencode's `withParts` does. A watcher on a session in the older tables
   follows it into the current schema when opencode copies it there. `ConversationWatcher`
   for one session: each poll, in one read transaction with a 2 s busy
-  timeout, lists the session's messages with a fingerprint of their rows
-  (the message's `time_updated`; its parts' count, newest and summed
-  `time_updated`; no `data` read) and re-renders only the messages that
-  are new, changed or gone, and once more on the next poll a message that
-  changed (a second write in the same millisecond keeps a stamp); stamps
-  are compared only for equality, so a row rewritten with an old stamp,
-  or after the clock stepped back, is found (missed: a same-millisecond
-  rewrite committed a poll late, and two writes to one message's parts
-  whose stamp changes cancel out in the sum, which takes stamps from the
-  same few milliseconds or a clock stepped back); a message reverted away is sent as `TurnRemoved`, and a poll that
+  timeout, reads the session's message and part rows' keys and
+  `time_updated` (no `data`), compares them row by row with the last
+  poll's, and re-renders only the messages that are new, changed or gone,
+  and once more on the next poll a message that changed (a second write
+  in the same millisecond keeps a stamp); stamps are compared only for
+  equality, so a row added, deleted, or rewritten with any other stamp,
+  an old one or one after the clock stepped back, is found (missed only:
+  a second write in the same millisecond that commits after the next
+  poll began, until the message's next write); a message reverted away is sent as `TurnRemoved`, and a poll that
   fails keeps nothing it read. Background work: `task` runs in the
   background (older schema); subagents, background shell commands and
   jobs — Code Mode scripts started in or moved to the background, image

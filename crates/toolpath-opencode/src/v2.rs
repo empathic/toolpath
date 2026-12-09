@@ -71,7 +71,7 @@
 //! revert staged; such work reads as running. A launch's end is the first such message
 //! after it that names its work.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -83,7 +83,7 @@ use toolpath_convo::{
 };
 
 use crate::error::Result;
-use crate::reader::{Print, part_prints};
+use crate::reader::{Stamps, changed_parts};
 
 /// The most of a label taken from a call's input.
 const LABEL_CHARS: usize = 120;
@@ -241,34 +241,35 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
-/// Every message of the session, in `seq` order, with its `seq` and the
-/// fingerprint of its rows. Reads no `data`.
-pub(crate) fn shape(conn: &Connection, session: &str) -> Result<Vec<(String, i64, Print)>> {
-    let parts = part_prints(
-        conn,
-        "SELECT message_id, count(*), max(time_updated), sum(time_updated)
-         FROM session_part WHERE session_id = ?1 GROUP BY message_id",
-        session,
-    )?;
+/// Every message of the session, in `seq` order: its id, `seq` and
+/// `time_updated`. Reads no `data`.
+pub(crate) fn shape(conn: &Connection, session: &str) -> Result<Vec<(String, i64, i64)>> {
     let mut stmt = conn.prepare(
         "SELECT id, seq, time_updated FROM session_message
          WHERE session_id = ?1 ORDER BY seq ASC",
     )?;
     let rows = stmt
-        .query_map(params![session], |r| {
-            Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .map(|row| {
-            row.map(|(id, seq, updated)| {
-                let print = Print {
-                    message: updated,
-                    ..parts.get(&id).copied().unwrap_or_default()
-                };
-                (id, seq, print)
-            })
-        })
+        .query_map(params![session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// The part rows of each message of the session whose rows differ from
+/// `kept` (see [`changed_parts`]), keyed by their `ordinal`. Reads no
+/// `data`.
+pub(crate) fn part_stamps(
+    conn: &Connection,
+    session: &str,
+    kept: &HashMap<&str, &[(i64, i64)]>,
+    listed: &HashSet<&str>,
+) -> Result<HashMap<String, Stamps<i64>>> {
+    changed_parts(
+        conn,
+        "SELECT message_id, ordinal, time_updated FROM session_part WHERE session_id = ?1",
+        session,
+        kept,
+        listed,
+    )
 }
 
 // ── Rendering ────────────────────────────────────────────────────────

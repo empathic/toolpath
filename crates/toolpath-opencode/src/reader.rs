@@ -8,7 +8,9 @@
 
 use crate::error::{ConvoError, Result};
 use crate::types::{Message, MessageData, Part, PartData, Project, Session};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, params};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Thin wrapper around a rusqlite connection opened read-only
@@ -200,33 +202,36 @@ impl DbReader {
         rows.next().transpose().map_err(ConvoError::from)
     }
 
-    /// Every message of a session with its `time_created` and the
-    /// fingerprint of its rows. Reads no `data`.
-    pub(crate) fn message_prints(&self, session_id: &str) -> Result<Vec<(String, i64, Print)>> {
-        let parts = part_prints(
-            &self.conn,
-            "SELECT message_id, count(*), max(time_updated), sum(time_updated)
-             FROM part WHERE session_id = ?1 GROUP BY message_id",
-            session_id,
-        )?;
+    /// Every message of a session: its id, `time_created` and
+    /// `time_updated`. Reads no `data`.
+    pub(crate) fn message_stamps(&self, session_id: &str) -> Result<Vec<(String, i64, i64)>> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, time_created, time_updated FROM message WHERE session_id = ?1")?;
         let rows = stmt
             .query_map(params![session_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
-            .map(|row| {
-                row.map(|(id, created, updated)| {
-                    let print = Print {
-                        message: updated,
-                        ..parts.get(&id).copied().unwrap_or_default()
-                    };
-                    (id, created, print)
-                })
-            })
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// The part rows of each message of a session whose rows differ from
+    /// `kept` (see [`changed_parts`]), keyed by their `id`. Reads no
+    /// `data`.
+    pub(crate) fn part_stamps(
+        &self,
+        session_id: &str,
+        kept: &HashMap<&str, &[(Box<str>, i64)]>,
+        listed: &HashSet<&str>,
+    ) -> Result<HashMap<String, Stamps<Box<str>>>> {
+        changed_parts(
+            &self.conn,
+            "SELECT message_id, id, time_updated FROM part WHERE session_id = ?1",
+            session_id,
+            kept,
+            listed,
+        )
     }
 
     /// List all parts for a message in `(time_created ASC, id ASC)`
@@ -305,6 +310,134 @@ impl DbReader {
         session.messages = messages;
         Ok(session)
     }
+}
+
+/// A message's part rows as a poll read them: each row's key in its
+/// message (its `id` in the older schema, its `ordinal` in the current
+/// one) and its `time_updated`, in the order the session scan gives them.
+pub(crate) type Stamps<K> = Vec<(K, i64)>;
+
+/// The key that tells a message's part rows apart.
+pub(crate) trait PartKey: Clone + PartialEq {
+    /// Whether the column value `v` is this key, read without copying it.
+    fn is(&self, v: ValueRef<'_>) -> bool;
+    fn read(v: ValueRef<'_>) -> rusqlite::Result<Self>;
+}
+
+fn text(v: ValueRef<'_>) -> rusqlite::Result<&str> {
+    v.as_str().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+impl PartKey for Box<str> {
+    fn is(&self, v: ValueRef<'_>) -> bool {
+        matches!(v, ValueRef::Text(t) if t == self.as_bytes())
+    }
+
+    fn read(v: ValueRef<'_>) -> rusqlite::Result<Self> {
+        text(v).map(Into::into)
+    }
+}
+
+impl PartKey for i64 {
+    fn is(&self, v: ValueRef<'_>) -> bool {
+        v == ValueRef::Integer(*self)
+    }
+
+    fn read(v: ValueRef<'_>) -> rusqlite::Result<Self> {
+        v.as_i64().map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Integer,
+                Box::new(e),
+            )
+        })
+    }
+}
+
+/// Run `sql` (rows of `(message_id, key, time_updated)` for the session
+/// `?1`) and compare each message's rows, in the order the query gives
+/// them, with the rows `kept` for it when last read. Rows of a message
+/// neither `kept` nor `listed` (one the caller does not follow: a row
+/// opencode copied from the older tables, an orphaned part) are skipped
+/// without a copy. Returns the rows of every message that has rows `kept`
+/// does not have (a message only `listed` included) or lacks rows it has; a message whose rows are
+/// what was kept, key for key and stamp for stamp, is left out. So a row
+/// added, deleted, or written with any stamp other than the one it had is
+/// found; only a row rewritten with the stamp it had is not. Copies only
+/// the rows of the messages it returns.
+pub(crate) fn changed_parts<K: PartKey>(
+    conn: &Connection,
+    sql: &str,
+    session_id: &str,
+    kept: &HashMap<&str, &[(K, i64)]>,
+    listed: &HashSet<&str>,
+) -> Result<HashMap<String, Stamps<K>>> {
+    struct Cursor<'a, K> {
+        kept: &'a [(K, i64)],
+        /// How many of `kept` the rows read so far match.
+        at: usize,
+        /// The rows read, once one did not match.
+        read: Option<Stamps<K>>,
+    }
+    let mut cursors: HashMap<&str, Cursor<'_, K>> = kept
+        .iter()
+        .map(|(id, kept)| {
+            (
+                *id,
+                Cursor {
+                    kept,
+                    at: 0,
+                    read: None,
+                },
+            )
+        })
+        .collect();
+    let mut changed: HashMap<String, Stamps<K>> = HashMap::new();
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(params![session_id])?;
+    while let Some(r) = rows.next()? {
+        let message = text(r.get_ref(0)?)?;
+        let key = r.get_ref(1)?;
+        let stamp: i64 = r.get(2)?;
+        let Some(c) = cursors.get_mut(message) else {
+            if !listed.contains(message) {
+                continue;
+            }
+            let row = (K::read(key)?, stamp);
+            match changed.get_mut(message) {
+                Some(read) => read.push(row),
+                None => {
+                    changed.insert(message.to_owned(), vec![row]);
+                }
+            }
+            continue;
+        };
+        match &mut c.read {
+            Some(read) => read.push((K::read(key)?, stamp)),
+            None => match c.kept.get(c.at) {
+                Some((k, s)) if *s == stamp && k.is(key) => c.at += 1,
+                _ => {
+                    let mut read = c.kept[..c.at].to_vec();
+                    read.push((K::read(key)?, stamp));
+                    c.read = Some(read);
+                }
+            },
+        }
+    }
+    for (id, c) in cursors {
+        match c.read {
+            Some(read) => {
+                changed.insert(id.to_owned(), read);
+            }
+            None if c.at != c.kept.len() => {
+                changed.insert(id.to_owned(), c.kept[..c.at].to_vec());
+            }
+            None => {}
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -427,43 +560,36 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(matches!(msgs[0].data, MessageData::Other));
     }
-}
 
-/// A fingerprint of one message's rows: its own `time_updated`, and its
-/// part rows' count, newest `time_updated` and sum of `time_updated`.
-/// opencode stamps a row on every write, so a write to any of them changes
-/// it whatever the stamp is, except a write that keeps its row's stamp (a
-/// second write in the same millisecond) or two writes to one message's
-/// parts whose stamp changes cancel out in the sum with the count and the
-/// newest stamp unchanged.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Print {
-    pub message: i64,
-    pub parts: i64,
-    pub newest: i64,
-    pub sum: i64,
-}
-
-/// The part fingerprints a `(message_id, count, max, sum)` query gives, by
-/// message.
-pub(crate) fn part_prints(
-    conn: &Connection,
-    sql: &str,
-    session_id: &str,
-) -> Result<std::collections::HashMap<String, Print>> {
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt
-        .query_map(params![session_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                Print {
-                    message: 0,
-                    parts: r.get(1)?,
-                    newest: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                    sum: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                },
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(rows)
+    /// Rows of a message the caller neither keeps nor lists (a row
+    /// opencode copied from the older tables, an orphan) are not copied:
+    /// an idle comparison returns nothing.
+    #[test]
+    fn changed_parts_copies_only_the_messages_followed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE part (id text PRIMARY KEY, message_id text, session_id text, time_updated integer);
+             INSERT INTO part VALUES ('p1','m1','s',10), ('p2','m1','s',11),
+               ('c1','copied','s',5), ('o1','orphan','s',6), ('n1','new','s',7);",
+        )
+        .unwrap();
+        let sql = "SELECT message_id, id, time_updated FROM part WHERE session_id = ?1";
+        let m1: Vec<(Box<str>, i64)> = vec![("p1".into(), 10), ("p2".into(), 11)];
+        let kept: HashMap<&str, &[(Box<str>, i64)]> = HashMap::from([("m1", m1.as_slice())]);
+        let idle = changed_parts(&conn, sql, "s", &kept, &HashSet::from(["m1"])).unwrap();
+        assert!(idle.is_empty(), "{idle:?}");
+        // A new message the caller lists is returned whole; a restamped
+        // row returns its message's rows.
+        conn.execute("UPDATE part SET time_updated = 9 WHERE id = 'p2'", [])
+            .unwrap();
+        let found = changed_parts(&conn, sql, "s", &kept, &HashSet::from(["m1", "new"])).unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found["new"], vec![("n1".into(), 7)]);
+        assert_eq!(found["m1"], vec![("p1".into(), 10), ("p2".into(), 9)]);
+        // A row deleted returns what is left.
+        conn.execute("DELETE FROM part WHERE id = 'p2'", [])
+            .unwrap();
+        let found = changed_parts(&conn, sql, "s", &kept, &HashSet::from(["m1"])).unwrap();
+        assert_eq!(found["m1"], vec![("p1".into(), 10)]);
+    }
 }

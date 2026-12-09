@@ -667,6 +667,171 @@ fn a_clock_stepped_back_loses_no_write() {
     assert_eq!(c.turns.len(), 3);
 }
 
+/// Writes that leave a message's part count, newest stamp and sum of
+/// stamps as they were (what a fingerprint of those would miss): two rows
+/// trading stamps, and a row deleted while another is added with its
+/// stamp. Each row is compared with itself, so both are found.
+#[test]
+fn writes_whose_stamps_cancel_out_are_found() {
+    let (store, mut w, mut c) = two_messages();
+    for (id, at, t) in [("prt_b2", 2101, "more"), ("prt_b3", 2105, "most")] {
+        store.apply(&Write::Part {
+            id,
+            message: "msg_b",
+            created: at,
+            updated: at,
+            data: text(t),
+        });
+    }
+    c.take(w.poll().unwrap());
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    // prt_b and prt_b2 trade stamps (2100, 2101): the count, newest and sum
+    // stay.
+    for (id, created, at, t) in [("prt_b", 2100, 2101, "TWO"), ("prt_b2", 2101, 2100, "MORE")] {
+        store.apply(&Write::Part {
+            id,
+            message: "msg_b",
+            created,
+            updated: at,
+            data: text(t),
+        });
+    }
+    let events = w.poll().unwrap();
+    assert!(events.iter().any(|e| e.is_update()), "{events:?}");
+    c.take(events);
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    // prt_b2 (stamped 2100) is deleted and prt_b4 added at 2100.
+    store
+        .conn
+        .execute("DELETE FROM part WHERE id = 'prt_b2'", [])
+        .unwrap();
+    store.apply(&Write::Part {
+        id: "prt_b4",
+        message: "msg_b",
+        created: 2101,
+        updated: 2100,
+        data: text("instead"),
+    });
+    let events = w.poll().unwrap();
+    assert!(events.iter().any(|e| e.is_update()), "{events:?}");
+    c.take(events);
+    assert_eq!(json(&c.turns), json(&store.whole()));
+    assert!(c.turns[1].text.contains("instead"), "{}", c.turns[1].text);
+}
+
+/// The one write a poll cannot see: a row rewritten with the stamp it
+/// already had (a second write in the same millisecond), committed after
+/// the poll that follows the one that read the first write. Read again
+/// once more after a change, a message misses only that; the turn catches
+/// up with the message's next write.
+#[test]
+fn a_rewrite_that_keeps_its_stamp_is_seen_only_on_the_poll_after_a_change() {
+    let (store, mut w, mut c) = two_messages();
+    store.apply(&Write::Part {
+        id: "prt_b",
+        message: "msg_b",
+        created: 2100,
+        updated: 2200,
+        data: text("two!"),
+    });
+    c.take(w.poll().unwrap());
+    // The poll after the change reads the message again: nothing new.
+    assert!(w.poll().unwrap().is_empty());
+    // Now a rewrite at 2200 again is not seen.
+    store.apply(&Write::Part {
+        id: "prt_b",
+        message: "msg_b",
+        created: 2100,
+        updated: 2200,
+        data: text("two!!"),
+    });
+    assert!(w.poll().unwrap().is_empty());
+    assert_ne!(json(&c.turns), json(&store.whole()));
+    // Until the next write to the message.
+    store.apply(&Write::Part {
+        id: "prt_b",
+        message: "msg_b",
+        created: 2100,
+        updated: 2201,
+        data: text("two!!!"),
+    });
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&store.whole()));
+}
+
+/// The current schema: part rows trading stamps, one deleted while another
+/// is added with its stamp, and a rewrite that keeps its stamp.
+#[test]
+fn current_schema_rows_are_compared_one_by_one() {
+    let s = V2::new(false);
+    s.message("msg_01", "user", 1, 1100, v2_user("hi", 1100));
+    s.message("msg_02", "assistant", 2, 1200, v2_assistant(1200, false));
+    for (ordinal, at, t) in [(0, 1201, "a"), (1, 1202, "b"), (2, 1205, "c")] {
+        s.part(
+            "msg_02",
+            ordinal,
+            at,
+            serde_json::json!({"type": "text", "text": t}),
+        );
+    }
+    let mut w = ConversationWatcher::new(s.manager(), "ses_v2".into());
+    let mut c = Consumer::default();
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&s.whole()));
+    // Ordinals 0 and 1 trade stamps.
+    for (ordinal, at, t) in [(0, 1202, "A"), (1, 1201, "B")] {
+        s.part(
+            "msg_02",
+            ordinal,
+            at,
+            serde_json::json!({"type": "text", "text": t}),
+        );
+    }
+    let events = w.poll().unwrap();
+    assert!(events.iter().any(|e| e.is_update()), "{events:?}");
+    c.take(events);
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&s.whole()));
+    // Ordinal 1 (stamped 1201) is deleted and ordinal 3 added at 1201.
+    s.conn
+        .execute(
+            "DELETE FROM session_part WHERE message_id = 'msg_02' AND ordinal = 1",
+            [],
+        )
+        .unwrap();
+    s.part(
+        "msg_02",
+        3,
+        1201,
+        serde_json::json!({"type": "text", "text": "D"}),
+    );
+    let events = w.poll().unwrap();
+    assert!(events.iter().any(|e| e.is_update()), "{events:?}");
+    c.take(events);
+    assert_eq!(json(&c.turns), json(&s.whole()));
+    // After the poll that reads a change again, a rewrite keeping its
+    // stamp is not seen, until the message's next write.
+    assert!(w.poll().unwrap().is_empty());
+    s.part(
+        "msg_02",
+        3,
+        1201,
+        serde_json::json!({"type": "text", "text": "DD"}),
+    );
+    assert!(w.poll().unwrap().is_empty());
+    assert_ne!(json(&c.turns), json(&s.whole()));
+    s.part(
+        "msg_02",
+        3,
+        1206,
+        serde_json::json!({"type": "text", "text": "DDD"}),
+    );
+    c.take(w.poll().unwrap());
+    assert_eq!(json(&c.turns), json(&s.whole()));
+}
+
 /// The current schema: a row rewritten in place with an old stamp, and
 /// after the clock stepped back.
 #[test]

@@ -14,21 +14,22 @@
 //!
 //! Each [`ConversationWatcher::poll`], in one read transaction:
 //!
-//! 1. Asks for every message of the session with a fingerprint of its rows
-//!    (a `Print`): the message row's stamp, and its part rows' count,
-//!    newest stamp and sum of stamps. These queries select no `data`. A
-//!    message is read again when it is new, when its fingerprint or its
-//!    place changed, or when it changed in the poll before (a second write
-//!    in the same millisecond keeps a row's stamp); a message gone, or one
-//!    whose parts were deleted (a revert), shows there too. Stamps are only
-//!    compared for equality, so a row rewritten with an older stamp than
-//!    others, or after the clock stepped back, is found. The fingerprint
-//!    misses a write only when it keeps its row's stamp (a second write in
-//!    the same millisecond, which the read on the next poll catches unless
-//!    it commits a poll later), or when two rows of one message change in
-//!    one poll by stamps that cancel out in the sum while the count and the
-//!    newest stamp stay put (in practice, stamps from the same few
-//!    milliseconds, or a clock that stepped back).
+//! 1. Asks for every message row of the session (its id, place and
+//!    `time_updated`) and every part row (its message, its key in the
+//!    message, an `id` or an `ordinal`, and its `time_updated`), selecting
+//!    no `data`, and compares them row by row with the rows the poll
+//!    before read: a message is read again when it is new or gone, when
+//!    its place or stamp changed, when one of its part rows was added,
+//!    deleted, or has another stamp than it had, or when it changed in the
+//!    poll before. Stamps are compared only for equality, so a row
+//!    rewritten with an older stamp than others, or after the clock stepped
+//!    back, is found, and no two writes can cancel out. The one write the
+//!    comparison cannot see is one that leaves a row with the key and the
+//!    stamp it had (a second write to it in the same millisecond: an
+//!    update, or a delete and an insert under the same key). Reading a
+//!    changed message once more on the next poll catches that unless the
+//!    second write commits after that next poll began; then the turn stays
+//!    as it was until the message's next write.
 //! 2. Reloads each changed message and renders it through the same
 //!    per-message code a whole read runs.
 //! 3. Renders again any message whose rendering depends on what changed: a
@@ -49,13 +50,17 @@
 //!
 //! Step 1 is two queries per schema: the session's messages through the
 //! message table's `session_id` index, and its parts through the part
-//! table's, grouped by message. Each reads every row's `time_updated`
-//! (which precedes `data` in both tables, so no `data` page is touched)
-//! and decodes no JSON. Step 2 parses only the messages that changed. An
-//! idle poll reads no message. Between polls the watcher keeps a small
-//! record per message (its order, fingerprint, background launches and
-//! ends, what it was rendered with, and a hash of what it last emitted),
-//! not the turns: the database holds them.
+//! table's. Each reads every row's key and `time_updated` (which precede
+//! `data` in both tables, so no `data` page is touched) and decodes no
+//! JSON; a message whose rows match is compared in place, without copying
+//! a row, and the rows of a message not followed here (those opencode
+//! copied from the older tables, an orphaned part) are skipped. Step 2 parses only the messages that changed. An idle poll reads
+//! no message. Between polls the watcher keeps a small record per message
+//! (its order, its stamp, its part rows' keys and stamps, background
+//! launches and ends, what it was rendered with, and a hash of what it
+//! last emitted), not the turns: the database holds them. A part row costs
+//! two integers in the current schema (ordinal, stamp) and its `id` and a
+//! stamp in the older one.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -68,7 +73,7 @@ use crate::provider::{
     OpencodeConvo, background_ends, background_launch, last_snapshot, open_snapshot_repo,
     render_message,
 };
-use crate::reader::{DbReader, Print};
+use crate::reader::{DbReader, Stamps};
 use crate::types::{Message, MessageData, PartData, Session};
 use crate::v2;
 
@@ -81,8 +86,10 @@ type Key = (i64, String);
 struct Known {
     /// Whether it is an assistant message (only those chain snapshots).
     assistant: bool,
-    /// Its rows' fingerprint when last read.
-    print: Print,
+    /// Its row's `time_updated` when last read.
+    stamp: i64,
+    /// Its part rows' ids and `time_updated` when last read.
+    parts: Stamps<Box<str>>,
     /// The last snapshot its parts name.
     last_snapshot: Option<String>,
     /// The task ids its background launches run, in call order.
@@ -140,7 +147,10 @@ struct LiveV2 {
 #[derive(Debug, Default, Clone)]
 struct KnownV2 {
     seq: i64,
-    print: Print,
+    /// Its row's `time_updated` when last read.
+    stamp: i64,
+    /// Its part rows' ordinals and `time_updated` when last read.
+    parts: Stamps<i64>,
     /// `(call, work)` of its background launches.
     launches: Vec<(String, String)>,
     ends: Vec<(String, BackgroundFinish)>,
@@ -369,12 +379,12 @@ impl Live {
             .repo_path
             .as_ref()
             .and_then(|p| git2::Repository::open(p).ok());
-        // Every message with its fingerprint: what is new, changed, or
-        // gone.
-        let shape = db.message_prints(session_id)?;
-        let present: HashMap<&str, (i64, Print)> = shape
+        // Every message and part row with its stamp: what is new, changed,
+        // or gone.
+        let shape = db.message_stamps(session_id)?;
+        let present: HashMap<&str, (i64, i64)> = shape
             .iter()
-            .map(|(id, created, print)| (id.as_str(), (*created, *print)))
+            .map(|(id, created, stamp)| (id.as_str(), (*created, *stamp)))
             .collect();
         let gone: Vec<Key> = self
             .messages
@@ -390,14 +400,24 @@ impl Live {
                 events.push(WatcherEvent::TurnRemoved(id));
             }
         }
-        let known_at: HashMap<&str, (i64, Print)> = self
+        let kept: HashMap<&str, &[(Box<str>, i64)]> = self
             .messages
             .iter()
-            .map(|((created, id), k)| (id.as_str(), (*created, k.print)))
+            .map(|((_, id), k)| (id.as_str(), k.parts.as_slice()))
+            .collect();
+        let listed: HashSet<&str> = present.keys().copied().collect();
+        let mut parts = db.part_stamps(session_id, &kept, &listed)?;
+        let known_at: HashMap<&str, (i64, i64)> = self
+            .messages
+            .iter()
+            .map(|((created, id), k)| (id.as_str(), (*created, k.stamp)))
             .collect();
         let moved: HashSet<String> = shape
             .iter()
-            .filter(|(id, created, print)| known_at.get(id.as_str()) != Some(&(*created, *print)))
+            .filter(|(id, created, stamp)| {
+                known_at.get(id.as_str()) != Some(&(*created, *stamp))
+                    || parts.contains_key(id.as_str())
+            })
             .map(|(id, _, _)| id.clone())
             .collect();
         let changed: HashSet<String> = moved
@@ -428,7 +448,10 @@ impl Live {
             let key = (msg.time_created, msg.id.clone());
             let known = self.messages.entry(key).or_insert(record);
             known.assistant = matches!(msg.data, MessageData::Assistant(_));
-            known.print = present[id.as_str()].1;
+            known.stamp = present[id.as_str()].1;
+            if let Some(rows) = parts.remove(id.as_str()) {
+                known.parts = rows;
+            }
             known.last_snapshot = if known.assistant {
                 last_snapshot(&msg.parts)
             } else {
@@ -583,8 +606,8 @@ impl LiveV2 {
             .as_ref()
             .and_then(|p| git2::Repository::open(p).ok());
         let conn = db.conn();
-        // Every message, in order, with its fingerprint: what is new,
-        // changed, or gone.
+        // Every message, in order, and every part row, with their stamps:
+        // what is new, changed, or gone.
         let mut shape = v2::shape(conn, session_id)?;
         // The rows opencode copied from the older tables are theirs.
         let copy = v2::copy_of(shape.iter().map(|(id, _, _)| id.as_str()), &legacy_ids);
@@ -610,12 +633,21 @@ impl LiveV2 {
                 events.push(WatcherEvent::TurnRemoved(id));
             }
         }
+        let kept: HashMap<&str, &[(i64, i64)]> = self
+            .messages
+            .iter()
+            .map(|(id, k)| (id.as_str(), k.parts.as_slice()))
+            .collect();
+        // Only the rows of the messages followed here: not the copy's.
+        let mut parts = v2::part_stamps(conn, session_id, &kept, &present)?;
         let moved: HashSet<String> = shape
             .iter()
-            .filter(|(id, seq, print)| {
-                self.messages
-                    .get(id)
-                    .is_none_or(|k| k.seq != *seq || k.print != *print)
+            .filter(|(id, seq, stamp)| {
+                parts.contains_key(id)
+                    || self
+                        .messages
+                        .get(id)
+                        .is_none_or(|k| k.seq != *seq || k.stamp != *stamp)
             })
             .map(|(id, _, _)| id.clone())
             .collect();
@@ -630,9 +662,9 @@ impl LiveV2 {
             )
             .collect();
         self.settle = moved;
-        let prints: HashMap<&str, Print> = shape
+        let stamps: HashMap<&str, i64> = shape
             .iter()
-            .map(|(id, _, print)| (id.as_str(), *print))
+            .map(|(id, _, stamp)| (id.as_str(), *stamp))
             .collect();
 
         let mut loaded: HashMap<String, v2::Row> = HashMap::new();
@@ -642,7 +674,10 @@ impl LiveV2 {
             };
             let known = self.messages.entry(id.clone()).or_default();
             known.seq = row.seq;
-            known.print = prints[id.as_str()];
+            known.stamp = stamps[id.as_str()];
+            if let Some(rows) = parts.remove(id) {
+                known.parts = rows;
+            }
             known.launches = v2::launches(&row);
             known.ends = v2::ends(&row);
             known.snapshots = v2::snapshots(&row);
