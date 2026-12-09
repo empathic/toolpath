@@ -237,16 +237,19 @@ constraint; Pi reads any `*.jsonl` file in the project directory.
 `toolpath_pi::ConversationWatcher` (project + session id) follows one
 session file as it grows. Pi appends one line per entry, so each poll
 reads only the bytes past the last one it read: complete lines only (a
-line still being written waits for the next poll), checked against the 64
-bytes before the offset so that a rewrite (Pi rewrites the whole file
-when it first persists a session or migrates an older version) or a
+line still being written waits for the next poll), checked against the
+session header so that a rewrite (Pi rewrites the whole file when it
+migrates an older version, which changes the header's `version`) or a
 file that shrank is read again from its start, and a turn the rewritten
 file no longer has is sent as `TurnRemoved` (transiently, when a poll
-catches Pi mid-rewrite: the next poll sends the turns again). A line that is not JSON (one
+catches Pi mid-rewrite: the next poll sends the turns again). The header
+is told by its `id`, `version` and `timestamp`; a rewrite that keeps all
+three and is no shorter is not told from an append (Pi is not known to
+write one; pinned by a test). A line that is not JSON (one
 a crash tore, which Pi ends with a newline when it reopens the session)
 is skipped with a warning, by the watcher and a whole read alike, as Pi
 skips it. A poll costs one `stat`,
-a 64-byte read and the parse of the new lines; the directory is scanned
+a read of the header line and the parse of the new lines; the directory is scanned
 for the file only until it is found, by file name first and only then by
 each file's header (Pi creates it on the first assistant message, so a
 session not written yet polls as empty).

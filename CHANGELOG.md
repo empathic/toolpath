@@ -196,8 +196,11 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   when it is cancelled; the current schema's work is `Recorded`. `load_conversation` opens the snapshot repo through the
   provider's resolver.
 - **`toolpath-pi`**: `ConversationWatcher` reads only the complete lines
-  past its offset (re-reading a file Pi rewrote, and sending `TurnRemoved`
-  for a turn it no longer has) through the same fold as
+  past its offset (re-reading a file Pi rewrote, told by a shrink or by
+  the session header's `id`, `version` or `timestamp` changing, as a
+  migration changes `version`; a rewrite under the same header and no
+  shorter is not seen, pinned by a test; and sending `TurnRemoved` for a
+  turn it no longer has) through the same fold as
   `session_to_view`, holding a turn with calls until its results are in
   and the next user turn has come (a second result before then updates
   it, as a whole read takes it). **Behaviour** — a line that is not JSON
