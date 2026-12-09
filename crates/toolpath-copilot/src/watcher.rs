@@ -2,13 +2,14 @@
 //!
 //! `events.jsonl` is append-only, so a [`ConversationWatcher`] reads it from
 //! where the last poll stopped: each poll costs one `stat`, a read of the
-//! file's first bytes (up to 256, hashed to tell a replaced file), and a
-//! read of only the bytes appended since. A line is read once it is whole; a partial
-//! last line (the CLI mid-write) waits for the next poll. A file that is
-//! shorter than what was read, a different file at the same path (by
-//! device and inode on Unix, by creation time elsewhere), or one whose
-//! first bytes (up to 256, the start of `session.start`) changed, is read again
-//! from its start: a turn the consumer was sent before comes again as a
+//! file's first line (its `session.start`, to tell a replaced file), and a
+//! read of only the bytes appended since. A line is read once it is whole;
+//! a partial last line (the CLI mid-write) waits for the next poll. A file
+//! that is shorter than what was read, a different file at the same path
+//! (by device and inode on Unix, by creation time elsewhere), or one whose
+//! first line is another `session.start` (its `StartIdentity`: the session
+//! id, start time, event id and timestamp it carries) is read again from
+//! its start: a turn the consumer was sent before comes again as a
 //! [`WatcherEvent::TurnUpdated`] only when it changed (a `Turn` is only ever a
 //! turn's first sending), a new one as a [`WatcherEvent::Turn`], and a turn
 //! read before that the new file no longer has as a
@@ -39,7 +40,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use crate::error::Result;
@@ -80,10 +81,11 @@ pub struct ConversationWatcher {
     /// replaced file, so a turn the new file holds unchanged is not sent
     /// again.
     sent: HashMap<usize, u64>,
-    /// The length and hash of the file's first bytes read (up to
-    /// [`HEAD`]): a file whose start changed was replaced, whatever its
-    /// identity and size say.
-    head: Option<(u64, u64)>,
+    /// The `session.start` the file opened with, once its first line was
+    /// read: a file that opens with another was replaced, whatever its
+    /// identity and size say. `None` for a file whose first line is not a
+    /// `session.start` (never seen), which only identity and size tell.
+    start: Option<StartIdentity>,
     /// The ids of the turns read since the file was last read from its
     /// start.
     ids: HashSet<String>,
@@ -105,7 +107,7 @@ impl ConversationWatcher {
             identity: None,
             fold: Fold::live(),
             sent: HashMap::new(),
-            head: None,
+            start: None,
             ids: HashSet::new(),
             before_rewrite: None,
         }
@@ -127,7 +129,7 @@ impl ConversationWatcher {
         self.identity = None;
         self.fold = Fold::live();
         self.sent.clear();
-        self.head = None;
+        self.start = None;
         self.ids.clear();
         self.before_rewrite = None;
     }
@@ -161,13 +163,15 @@ impl ConversationWatcher {
         };
         let meta = file.metadata()?;
         let identity = FileIdentity::of(&meta);
-        let new_head = match self.head {
-            Some((n, h)) if meta.len() >= n => head_hash(&mut file, n)? != h,
+        let new_start = match &self.start {
+            Some(start) if meta.len() >= self.offset => {
+                first_start(&mut file)?.as_ref() != Some(start)
+            }
             _ => false,
         };
         if meta.len() < self.offset
             || (self.identity.is_some() && self.identity != identity)
-            || new_head
+            || new_start
         {
             // What the consumer holds stays known: a turn of the new file
             // it already has comes as an update, and only when it differs.
@@ -185,11 +189,13 @@ impl ConversationWatcher {
         let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
             return Ok(());
         };
-        self.offset += end as u64 + 1;
-        let n = self.offset.min(HEAD);
-        if self.head.is_none_or(|(m, _)| m < n) {
-            self.head = Some((n, head_hash(&mut file, n)?));
+        if self.offset == 0 {
+            self.start = bytes
+                .split(|&b| b == b'\n')
+                .next()
+                .and_then(StartIdentity::of);
         }
+        self.offset += end as u64 + 1;
         for raw in bytes[..end].split(|&b| b == b'\n') {
             let Some(line) = parse_line(raw) else {
                 continue;
@@ -260,19 +266,47 @@ impl ConversationWatcher {
     }
 }
 
-/// How many of the file's first bytes are compared to tell a replaced
-/// file: the start of its first line (`session.start`, with the session's
-/// id and start time).
-const HEAD: u64 = 256;
+/// What names the `session.start` a file opens with: the session's id
+/// and start time, and the line's own event id and timestamp. Copilot
+/// writes a new `session.start` for each session, so a file that opens
+/// with another one is another file. A file rewritten with the very same
+/// first line and no shorter is not told from an append.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartIdentity {
+    session_id: Option<String>,
+    start_time: Option<String>,
+    event_id: Option<String>,
+    timestamp: Option<String>,
+}
 
-/// A hash of the first `n` bytes of `file`.
-fn head_hash(file: &mut std::fs::File, n: u64) -> std::io::Result<u64> {
+impl StartIdentity {
+    /// The identity of `raw` when it is a `session.start` line.
+    fn of(raw: &[u8]) -> Option<Self> {
+        let line = parse_line(raw)?;
+        if line.kind != "session.start" {
+            return None;
+        }
+        let data = line.payload();
+        let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(String::from);
+        Some(Self {
+            session_id: text(data.get("sessionId")),
+            start_time: text(data.get("startTime")),
+            event_id: text(line.extra.get("id")),
+            timestamp: line.timestamp,
+        })
+    }
+}
+
+/// The identity of the `session.start` `file` opens with, if its first
+/// line is whole and is one.
+fn first_start(file: &mut std::fs::File) -> std::io::Result<Option<StartIdentity>> {
     file.seek(SeekFrom::Start(0))?;
-    let mut buf = Vec::with_capacity(n as usize);
-    file.take(n).read_to_end(&mut buf)?;
-    let mut h = DefaultHasher::new();
-    buf.hash(&mut h);
-    Ok(h.finish())
+    let mut line = Vec::new();
+    BufReader::new(&mut *file).read_until(b'\n', &mut line)?;
+    if line.last() != Some(&b'\n') {
+        return Ok(None);
+    }
+    Ok(StartIdentity::of(&line[..line.len() - 1]))
 }
 
 /// One line of `events.jsonl`, or `None` for a blank or malformed one,
@@ -307,9 +341,9 @@ fn progress(event: ConversationEvent) -> WatcherEvent {
 /// written in another's place gets anew. Neither is enough alone: Windows
 /// file-system tunneling gives a file renamed over another the old one's
 /// creation time, a platform may record none, and a file truncated and
-/// written again keeps its inode. The hash of the file's first bytes
-/// ([`HEAD`]) covers those: a replacement that starts with the very same
-/// bytes and is no shorter is the one case left.
+/// written again keeps its inode. The file's opening `session.start`
+/// ([`StartIdentity`]) covers those: a replacement that opens with the
+/// very same line and is no shorter is the one case left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     #[cfg(unix)]
@@ -385,7 +419,7 @@ mod tests {
         f.write_all(text.as_bytes()).unwrap();
     }
 
-    const START: &str = r#"{"type":"session.start","timestamp":"2026-07-02T15:28:00.000Z","data":{"model":"m","context":{"cwd":"/p"}}}"#;
+    const START: &str = r#"{"type":"session.start","id":"e0","timestamp":"2026-07-02T15:28:00.000Z","data":{"sessionId":"sess-1","startTime":"2026-07-02T15:28:00.000Z","model":"m","context":{"cwd":"/p"}}}"#;
     const USER: &str =
         r#"{"type":"user.message","timestamp":"2026-07-02T15:28:01.000Z","data":{"content":"hi"}}"#;
     const TURN: &str =
@@ -539,6 +573,56 @@ mod tests {
             [("updated", "t0".into()), ("turn", "t1".into())]
         );
         assert_eq!(events[0].as_turn().unwrap().text, "yo");
+    }
+
+    #[test]
+    fn a_file_of_another_session_written_in_place_is_read_again() {
+        let (_t, mgr, path) = setup();
+        append(&path, &format!("{START}\n{USER}\n"));
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        w.poll().unwrap();
+        // Same inode, longer, every timestamp the same: only the session
+        // id its `session.start` names differs.
+        let start = START.replace("\"sessionId\":\"sess-1\"", "\"sessionId\":\"sess-2\"");
+        fs::write(
+            &path,
+            format!("{start}\n{}\n{TURN}\n{CALL}\n", USER.replace("hi", "yo")),
+        )
+        .unwrap();
+        let events = w.poll().unwrap();
+        assert_eq!(
+            turns(&events),
+            [("updated", "t0".into()), ("turn", "t1".into())]
+        );
+        assert_eq!(events[0].as_turn().unwrap().text, "yo");
+    }
+
+    #[test]
+    fn an_append_to_the_same_session_is_not_a_replacement() {
+        let (_t, mgr, path) = setup();
+        append(&path, &format!("{START}\n{USER}\n"));
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        w.poll().unwrap();
+        // More lines, a second `session.start` of the same session among
+        // them: only the new turns come.
+        append(&path, &format!("{TURN}\n{CALL}\n{START}\n{USER}\n"));
+        assert_eq!(
+            turns(&w.poll().unwrap()),
+            [("turn", "t1".into()), ("turn", "t2".into())]
+        );
+        assert!(w.poll().unwrap().is_empty());
+    }
+
+    /// The one replacement not told: the very same first line, no
+    /// shorter. The watcher reads on from its offset.
+    #[test]
+    fn a_replacement_opening_with_the_same_session_start_is_not_seen() {
+        let (_t, mgr, path) = setup();
+        append(&path, &format!("{START}\n{USER}\n"));
+        let mut w = ConversationWatcher::new(mgr, "sess-1".into());
+        w.poll().unwrap();
+        fs::write(&path, format!("{START}\n{}\n", USER.replace("hi", "yo"))).unwrap();
+        assert!(turns(&w.poll().unwrap()).is_empty(), "the gap");
     }
 
     #[test]

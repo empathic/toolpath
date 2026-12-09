@@ -234,9 +234,12 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   the open turn, turns awaiting results or a sub-agent's end, and the
   last assistant turn; a replaced file (a shorter one, another file at
   the path by device and inode on Unix or creation time elsewhere, or one
-  whose first 256 bytes changed) is read again: a turn the consumer has
-  comes as `TurnUpdated` only when it changed, `Turn` is only a turn's
-  first sending, and `TurnRemoved` goes for the turns it no longer has. A
+  that opens with another `session.start`: another `sessionId`,
+  `startTime`, event `id` or `timestamp`) is read again; one opening with
+  the very same line and no shorter is not seen (pinned by a test). A
+  turn the consumer has comes as `TurnUpdated` only when it changed,
+  `Turn` is only a turn's first sending, and `TurnRemoved` goes for the
+  turns it no longer has. A
   `subagent.completed` repeated after its turn was let go of is not kept.
   The default model is the first `session.start`'s; the watcher gives it
   to the turns after that line. Turns written before the first

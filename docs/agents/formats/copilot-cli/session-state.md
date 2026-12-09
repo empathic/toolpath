@@ -95,17 +95,20 @@ identifier across these.
 ## Watching a session
 
 `events.jsonl` is only appended to, so `toolpath_copilot::ConversationWatcher`
-follows a session by reading it from where its last poll stopped: a `stat`
-and the bytes appended since, nothing more. It reads whole lines only (a
-partial last line waits for the next poll), and reads the file again from
-its start when it is shorter than what was read, a different file (by
-device and inode on Unix, by creation time elsewhere), or a file whose
-first 256 bytes (the start of `session.start`, with the session's id and
-start time) changed. The last covers what identity misses: Windows
-file-system tunneling gives a file renamed over another the old one's
-creation time, and a file truncated and written again keeps its inode.
-A replacement no shorter than what was read that starts with the very
-same bytes is not seen. Read again, a turn the consumer already has
+follows a session by reading it from where its last poll stopped: a `stat`,
+the file's first line, and the bytes appended since. It reads whole lines
+only (a partial last line waits for the next poll), and reads the file
+again from its start when it is shorter than what was read, a different
+file (by device and inode on Unix, by creation time elsewhere), or a file
+that opens with another `session.start`: one whose `sessionId`,
+`startTime`, event `id` or `timestamp` differs from the one read. The
+last covers what file identity misses: Windows file-system tunneling
+gives a file renamed over another the old one's creation time, and a
+file truncated and written again keeps its inode. Not seen (pinned by a
+test): a replacement no shorter than what was read that opens with the
+very same `session.start` line, and any replacement of a file whose
+first line is not a `session.start` (never observed) that keeps its
+identity and is no shorter. Read again, a turn the consumer already has
 comes as `TurnUpdated` only when it changed (`Turn` is only ever a
 turn's first sending), and each turn read before that the new file no
 longer has as `TurnRemoved`. The lines go through the same fold as a whole read, so a consumer
