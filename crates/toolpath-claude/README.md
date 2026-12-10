@@ -163,20 +163,94 @@ for event in watcher.poll()? {
         WatcherEvent::Turn(turn) => ui.add_turn(turn),
         WatcherEvent::TurnUpdated(turn) => ui.replace_turn(turn),
         WatcherEvent::TurnRemoved(id) => ui.remove_turn(id),
+        // The watcher moved to the file the session goes on in.
+        WatcherEvent::SessionChanged(change) => ui.session_changed(change),
         WatcherEvent::Progress { kind, data } => {
-            match kind.as_str() {
-                "session_rotated" => ui.notify_rotation(&data["from"], &data["to"]),
-                _ => {
-                    // Provider-specific progress data under data["claude"]
-                    if let Some(claude) = data.get("claude") {
-                        ui.show_progress(kind, claude);
-                    }
-                }
+            // Provider-specific progress data under data["claude"]
+            if let Some(claude) = data.get("claude") {
+                ui.show_progress(kind, claude);
             }
         }
+        _ => {}
     }
 }
 ```
+
+When the session goes on in another file, the watcher follows it and sends
+`WatcherEvent::SessionChanged(SessionChange { from, to, via })` before the
+new file's turns. `via` says how:
+
+- `SessionVia::Continuation`: Claude Code rotated to a new file. The same
+  conversation, so a consumer keeps what it holds. (Before 0.14.0 this was
+  a `Progress` event of kind `session_rotated` with `from` and `to` in its
+  data; that event is no longer sent.)
+- `SessionVia::Clear`: the person ran `/clear`. The same process, a new
+  conversation in a new file, which names the old one in a `derived-from`
+  record. A consumer may reset what it summarises and must keep following.
+
+A session cleared more than once is followed all the way (A, B, C), whether
+the files were there when the watcher started or appear while it runs, and
+a cleared-into file can rotate and the other way round. The watcher looks
+for the next file on every poll that finds nothing new: one directory
+listing, one read of the opening lines of each file it has not seen, and a
+`stat` of each file whose opening lines were not all written yet.
+
+A cleared-into file is followed only if it **began at or after the last
+entry of the file the watcher is on** (both are `timestamp`s Claude Code
+wrote in the files, not file-system times). A session that has an entry
+later than the file it was cleared into was written again since, by
+`claude --resume`: the process is on the session, and the watcher stays on
+it. Of several files that qualify it takes the one that began last. A file
+cleared from an earlier file of the same conversation (before a rotation)
+is followed too. A `subprocess` link, or any other kind, is another process
+and is not followed. The watcher does not go back: a session resumed after
+the watcher left it for the file it was cleared into is no longer watched.
+
+`skip_existing()` skips everything the session has written so far, wherever
+it is now. Given the id of a session that has since been cleared or rotated,
+the watcher follows it to the file the process is writing and skips what
+each file on the way holds; the moves are still reported by the next poll,
+so the consumer learns the id it is on, and nothing is replayed. A move the
+session makes after that delivers the new file from its start.
+
+The watcher keeps its held turns and its background-work state across every
+move. A `/clear` ends the conversation, not the process, so what the process
+left running runs on, and Claude Code writes that work's reports and end in
+the new file: the watcher sends them as a `TurnUpdated` for the turn of the
+old file that launched it. This is the one thing a watcher shows that no
+whole read does; a consumer that resets its turn list at a clear can keep
+the turns with unfinished background work to receive those updates.
+
+`ConversationWatcher::take_pending_changes()` gives the same moves, as
+`Vec<SessionChange>`, to a caller of the entry-level `poll()`. (It replaces
+`take_pending_rotations()`, which is gone.)
+
+### Session lineage
+
+A `/clear` (or a session started as a subprocess of another) leaves two
+conversations, not one: `read_conversation`, `list_conversations` and
+`session_chain` keep them apart, and documents derived from them stay
+separate. The link between them is there to read:
+
+```rust,ignore
+let lineage = manager.session_lineage("/path/to/project", "session-uuid")?;
+if let Some(from) = &lineage.predecessor {
+    println!("came from {} via {}", from.session_id, from.via); // e.g. "clear"
+}
+for next in &lineage.successors {
+    println!("{} came from this one via {}", next.session_id, next.via);
+}
+```
+
+Each link names a conversation by its chain head and carries a
+`toolpath_convo::SessionVia` (`Clear`, `Subprocess`, or the word Claude Code
+wrote). `ConversationMeta.predecessors` and `successors` (from `load_metadata`
+and `list_metadata`) carry all of them; a rotation adds to neither.
+Only a file's opening `derived-from` record is read (the lines before its
+first entry, at most 32), so the index stays incremental: a file's opening
+lines are read once, and again only if they were not all written yet and
+the file has changed since. Compactions and resumes inside one file, which
+Claude Code records the same way, are not links and are not surfaced.
 
 ### Enrichment
 

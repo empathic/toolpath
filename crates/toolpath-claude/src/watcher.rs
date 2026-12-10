@@ -2,12 +2,122 @@
 //!
 //! Provides a way to watch a conversation for new entries without re-processing
 //! entries that have already been seen.
+//!
+//! # Following a session into another file
+//!
+//! A watcher tails one file and moves to another when the live session
+//! does. Whenever a poll finds nothing new in the file it is on, it looks
+//! for the file the session went on in. The look is one directory
+//! listing, one read of the opening lines of each file not seen before,
+//! and a `stat` of each file whose opening lines were not all written
+//! yet. It looks in this order:
+//!
+//! 1. **A continuation**: a file whose first `sessionId` names this one
+//!    (Claude Code's bridge entry). The same conversation, next file;
+//!    [`SessionVia::Continuation`].
+//! 2. **A `/clear`**: a file whose opening `derived-from` record names
+//!    this file, or an earlier file of the same conversation, with
+//!    `via: "clear"`, and that **began at or after this file's last
+//!    entry**. The same process, a new conversation;
+//!    [`SessionVia::Clear`].
+//!
+//! The condition on when the cleared file began is what tells where the
+//! process is. In the transcripts sampled a cleared session's file was
+//! never written again once the new one began (7 of 7; the clear itself
+//! writes it nothing), so the new file begins after the old one's last
+//! entry. A session that has an entry later than the file it was cleared
+//! into was written again since, by `claude --resume`: the process is on
+//! the session, not on that file, and the watcher stays. If it is then
+//! cleared again, the newer file is the one that began after its last
+//! entry. Both times are `timestamp`s Claude Code wrote in the files (the
+//! last entry of the watched file, the first timestamped line of the
+//! cleared one), not file-system times, which change when a file is
+//! copied or synced. Of several files that qualify, the one that began
+//! last; at the same instant, the greatest id. A cleared file is followed
+//! once it holds a timestamped line: its record alone, written a moment
+//! earlier, does not say when it began.
+//!
+//! The watcher then reads that file from its start, and looks again from
+//! there, so a session cleared twice (A, B, C) is followed to C whether B
+//! and C were there when the watcher started or appear while it runs,
+//! and a file reached by a clear can rotate and the other way round. A
+//! session id is followed into once: links that loop are not followed
+//! round.
+//!
+//! Not followed:
+//!
+//! - A `derived-from` link of any other kind. A `subprocess` is another
+//!   process (its parent goes on being written), and no `resume` or
+//!   `compact` was seen linking two files. They are there to read
+//!   ([`ClaudeConvo::session_lineage`]).
+//! - A `clear` recorded only later in a file, not among its opening
+//!   lines (one file of an older version).
+//! - **A session written again after the watcher left it.** The watcher
+//!   does not go back: a session cleared into B, followed there, and
+//!   then resumed is no longer watched. Start a watcher on it.
+//!
+//! Each move is reported: [`ConversationWatcher::take_pending_changes`],
+//! and [`toolpath_convo::WatcherEvent::SessionChanged`] with the real
+//! `via` from the [`toolpath_convo::ConversationWatcher`] poll, before
+//! the new file's turns, dated by the new file's first timestamp
+//! ([`SessionChange::at`]). The file moved to is then read like any
+//! other: the poll that moves sends all of it at once, as the first poll
+//! sends the file the watcher starts on (no poll is bounded).
+//!
+//! ## Which conversation a turn is of
+//!
+//! Every turn the [`toolpath_convo::ConversationWatcher`] poll sends
+//! carries the conversation it was read from in
+//! [`toolpath_convo::Turn::session_id`]: the first segment of the
+//! conversation's chain, the id [`ClaudeConvo::read_conversation`] and
+//! `load_conversation` take, which a whole read of the conversation puts
+//! on every turn too. The chain head, not the file: a rotation keeps the
+//! conversation, and its id, while the file changes, so a consumer
+//! compares a turn's `session_id` with one id per conversation (the head
+//! it started on, then each new conversation's `to`) and never with the
+//! file a watcher is on. A `/clear` begins a new chain, whose head is the
+//! file moved to. After a clear, an update for a turn of the conversation
+//! left (below) keeps that conversation's id.
+//!
+//! ## What a move keeps
+//!
+//! The turns held for a later result and the fold over background work,
+//! whatever the `via`. A `/clear` ends the conversation, not the
+//! process, and what the process left running runs on: in 5 of 8 sampled
+//! clears the new file holds notifications (monitor events, a `killed`
+//! end) for work launched in the old one. So after a clear the watcher
+//! still sends a [`toolpath_convo::WatcherEvent::TurnUpdated`] for a turn
+//! of the old file when the new file records a report or the end of work
+//! that turn launched. This is the one place a watcher knows more than a
+//! whole read: a whole read of the old conversation stops at its last
+//! line and shows that work as running, and a whole read of the new one
+//! has no launch to put the end on. The update is for a turn of the
+//! conversation left, not of the new one: a consumer that reset its turn
+//! list at the change does not add it there. It keeps the turns with
+//! unfinished background work to apply such updates to, or drops them.
+//!
+//! ## What a long-lived watcher holds
+//!
+//! - The ids of the entries seen in the file it is on, and in the earlier
+//!   files of the same conversation (a rotation). Those of a conversation
+//!   left by a `/clear` are let go of at the move: the watcher never
+//!   reads that file again. [`ConversationWatcher::seen_count`] still
+//!   counts them.
+//! - One id for each session it has been on.
+//! - The turns that can still change. A turn whose call never gets a
+//!   result, or whose background work never gets its end (40 of 356
+//!   sampled waiting subagents; every run of a process that died), is
+//!   held for as long as the watcher lives, across clears too: nothing in
+//!   a transcript says such work is gone.
+//! - Notifications read before the launch they are news of, only while a
+//!   call that could be that launch still awaits its result.
 
 use crate::ClaudeConvo;
 use crate::chain;
 use crate::error::Result;
 use crate::types::{Conversation, ConversationEntry, MessageRole};
 use std::collections::HashSet;
+use toolpath_convo::{SessionChange, SessionVia};
 
 /// Watches a conversation for new entries.
 ///
@@ -15,7 +125,8 @@ use std::collections::HashSet;
 /// on subsequent polls.
 ///
 /// Uses `read_segment` (single-file) internally — the watcher tails
-/// individual files and follows rotations via `ChainIndex`.
+/// individual files and follows the session into the next one (a
+/// rotation, a `/clear`) via `ChainIndex`; see the [module docs](self).
 ///
 /// # Example
 ///
@@ -49,16 +160,25 @@ pub struct ConversationWatcher {
     session_id: String,
     seen_uuids: HashSet<String>,
     role_filter: Option<MessageRole>,
-    /// Avoids repeated successor scans when the current session is idle.
-    successor_checked: bool,
-    /// Rotations detected during the last `poll()`, consumed by
-    /// `take_pending_rotations`. Each entry is `(from_session, to_session)`.
-    pending_rotations: Vec<(String, String)>,
+    /// How many entry ids were let go of when the watcher left their
+    /// conversation for good.
+    seen_before: usize,
+    /// The moves to another file made since they were last taken.
+    pending_changes: Vec<SessionChange>,
+    /// Every session id this watcher has been on, so that links that
+    /// loop are not followed round.
+    visited: HashSet<String>,
     /// Cached chain index for incremental successor lookup.
     chain_index: chain::ChainIndex,
     /// The turns a later entry can still change, for the
     /// [`toolpath_convo::ConversationWatcher`] poll's updates.
     pub(crate) live: crate::provider::LiveTurns,
+    /// The conversation the watcher is in, by the id it is loaded by:
+    /// the first segment of the chain the file it is on belongs to, found
+    /// on the first read; a move to a new conversation sets it to the
+    /// file moved to (the first of its chain). What every turn read
+    /// carries ([`toolpath_convo::Turn::session_id`]).
+    conversation: Option<String>,
 }
 
 impl ConversationWatcher {
@@ -70,11 +190,30 @@ impl ConversationWatcher {
             session_id,
             seen_uuids: HashSet::new(),
             role_filter: None,
-            successor_checked: false,
-            pending_rotations: Vec::new(),
+            seen_before: 0,
+            pending_changes: Vec::new(),
+            visited: HashSet::new(),
             chain_index: chain::ChainIndex::new(),
             live: Default::default(),
+            conversation: None,
         }
+    }
+
+    /// The conversation the watcher is in ([`Self::conversation`]),
+    /// found from the chain index the first time it is asked for, and
+    /// handed to the fold of the turns read next.
+    pub(crate) fn enter_conversation(&mut self) -> Result<()> {
+        if self.conversation.is_none() {
+            self.chain_index
+                .refresh(self.manager.resolver(), &self.project)?;
+            self.conversation = self
+                .chain_index
+                .resolve_chain(&self.session_id)
+                .into_iter()
+                .next();
+        }
+        self.live.session = self.conversation.clone();
+        Ok(())
     }
 
     /// Sets a role filter - only entries with this role will be returned.
@@ -100,7 +239,7 @@ impl ConversationWatcher {
 
     /// Returns the number of entries that have been seen.
     pub fn seen_count(&self) -> usize {
-        self.seen_uuids.len()
+        self.seen_before + self.seen_uuids.len()
     }
 
     /// Polls for new conversation entries.
@@ -113,21 +252,21 @@ impl ConversationWatcher {
     /// On the first call, returns all existing entries (optionally filtered by role).
     /// On subsequent calls, returns only entries that haven't been seen before.
     ///
-    /// When the current session has been rotated to a successor file, the
-    /// watcher automatically follows the chain and returns entries from the
-    /// new file. Call [`Self::take_pending_rotations`] after poll to check whether
-    /// a rotation occurred.
+    /// When the session has gone on in another file (a rotation, a
+    /// `/clear`), the watcher follows it and returns entries from the new
+    /// file; see the [module docs](self). Call
+    /// [`Self::take_pending_changes`] after poll to check whether it
+    /// moved, and how.
     pub fn poll(&mut self) -> Result<Vec<ConversationEntry>> {
         let convo = self.manager.read_segment(&self.project, &self.session_id)?;
         let new_entries = self.extract_new_entries(&convo)?;
 
         if !new_entries.is_empty() {
-            self.successor_checked = false;
             return Ok(new_entries);
         }
 
-        // No new entries — check for a successor session
-        if self.follow_rotation()? {
+        // No new entries — check whether the session went on elsewhere
+        if self.follow_session(convo.last_activity)? {
             return self.poll();
         }
 
@@ -137,34 +276,35 @@ impl ConversationWatcher {
     /// Polls and returns the full conversation along with just the new entries.
     ///
     /// Useful when you need both the full state and the delta.
-    /// Follows session rotations the same way [`Self::poll`] does.
+    /// Follows the session into another file the same way [`Self::poll`] does.
     pub fn poll_with_full(&mut self) -> Result<(Conversation, Vec<ConversationEntry>)> {
         let convo = self.manager.read_segment(&self.project, &self.session_id)?;
         let new_entries = self.extract_new_entries(&convo)?;
 
         if !new_entries.is_empty() {
-            self.successor_checked = false;
             return Ok((convo, new_entries));
         }
 
-        // No new entries — check for rotation
-        if self.follow_rotation()? {
+        // No new entries — check whether the session went on elsewhere
+        if self.follow_session(convo.last_activity)? {
             return self.poll_with_full();
         }
 
         Ok((convo, new_entries))
     }
 
-    /// Resets the watcher, clearing all seen UUIDs and rotation state.
+    /// Resets the watcher, clearing all seen UUIDs and the moves not yet
+    /// taken.
     ///
     /// The next poll will return all entries as if it were the first call.
-    /// Does **not** revert `session_id` — if a rotation was already followed,
-    /// the watcher stays on the current (latest) session.
+    /// Does **not** revert `session_id` — if the session was already
+    /// followed into another file, the watcher stays on the current
+    /// (latest) one.
     pub fn reset(&mut self) {
         self.seen_uuids.clear();
+        self.seen_before = 0;
         self.live.clear();
-        self.successor_checked = false;
-        self.pending_rotations.clear();
+        self.pending_changes.clear();
     }
 
     /// Pre-marks entries as seen without returning them.
@@ -181,59 +321,110 @@ impl ConversationWatcher {
             .filter(|e| self.seen_uuids.insert(e.uuid.clone()))
             .collect();
         if self.role_filter.is_none() {
+            // A chain index that does not read leaves the turns without
+            // a conversation, as a whole read of a missing file would.
+            let _ = self.enter_conversation();
             self.live.read(fresh, None);
         }
     }
 
     /// Skips existing entries - next poll will only return new entries.
     ///
+    /// "Existing" is everything the session has written so far, wherever
+    /// it is now: if the session has already gone on in another file (a
+    /// rotation, a `/clear`; see the [module docs](self)), the watcher
+    /// follows it there, through as many files as it went, and skips
+    /// what each holds. So a watcher given an old session id lands on the
+    /// file the process is writing, with nothing replayed. The moves are
+    /// still reported, by the next poll, as they are for any other:
+    /// [`Self::take_pending_changes`], and
+    /// [`toolpath_convo::WatcherEvent::SessionChanged`] from the trait
+    /// poll, which is how the consumer learns the id it is on. A move the
+    /// session makes after this call delivers the new file from its
+    /// start.
+    ///
     /// As with [`Self::mark_seen`], the turns a later entry can still
-    /// change are kept for the trait poll's updates. Only the current
-    /// chain segment is read: a turn in an earlier segment of a rotated
-    /// session is not kept, and a later result or end for it is not
-    /// reported.
+    /// change are kept for the trait poll's updates, from every file
+    /// skipped through.
+    ///
+    /// Returns how many entries were skipped, over all those files.
     pub fn skip_existing(&mut self) -> Result<usize> {
-        let convo = self.manager.read_segment(&self.project, &self.session_id)?;
-        let count = convo.entries.len();
-        let fresh: Vec<&ConversationEntry> = convo
-            .entries
-            .iter()
-            .filter(|e| self.seen_uuids.insert(e.uuid.clone()))
-            .collect();
-        if self.role_filter.is_none() {
-            self.live.read(fresh, None);
+        let mut count = 0;
+        loop {
+            let convo = self.manager.read_segment(&self.project, &self.session_id)?;
+            count += convo.entries.len();
+            let fresh: Vec<&ConversationEntry> = convo
+                .entries
+                .iter()
+                .filter(|e| self.seen_uuids.insert(e.uuid.clone()))
+                // A bridge entry links two files; it is no content.
+                .filter(|e| !chain::is_bridge_entry(e, &self.session_id))
+                .collect();
+            if self.role_filter.is_none() {
+                self.enter_conversation()?;
+                self.live.read(fresh, None);
+            }
+            if !self.follow_session(convo.last_activity)? {
+                return Ok(count);
+            }
         }
-        Ok(count)
     }
 
-    /// Returns all rotations detected during the last `poll()`, consuming
-    /// them. Each entry is `(from_session, to_session)`. Multi-hop chains
-    /// produce multiple entries in traversal order.
-    pub fn take_pending_rotations(&mut self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.pending_rotations)
+    /// Returns the moves to another file made since the last call,
+    /// consuming them, in the order they were made. Each
+    /// [`SessionChange`] names the session left, the session moved to,
+    /// and how: its `via` is [`SessionVia::Continuation`] for a rotation
+    /// (the same conversation) and [`SessionVia::Clear`] for a `/clear`
+    /// (the same process, a new conversation). A session followed
+    /// through several files gives one for each move.
+    pub fn take_pending_changes(&mut self) -> Vec<SessionChange> {
+        std::mem::take(&mut self.pending_changes)
     }
 
-    /// Check for and follow a session rotation. Returns `true` if a
-    /// successor was found and the watcher switched to it.
-    fn follow_rotation(&mut self) -> Result<bool> {
-        if self.successor_checked {
-            return Ok(false);
-        }
-        self.successor_checked = true;
-
+    /// Look for the file the session went on in, and move to it. Returns
+    /// `true` if the watcher moved. `last_entry` is the time of the last
+    /// entry of the file the watcher is on. Looked for on every poll that
+    /// finds nothing new: a cleared session's file gets no further line
+    /// to prompt a later look, and the new file appears seconds to hours
+    /// after the old one's last.
+    fn follow_session(
+        &mut self,
+        last_entry: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<bool> {
         self.chain_index
             .refresh(self.manager.resolver(), &self.project)?;
 
-        if let Some(successor) = self.chain_index.successor_of(&self.session_id) {
-            let successor = successor.to_string();
-            let old_id = self.session_id.clone();
-            self.pending_rotations.push((old_id, successor.clone()));
-            self.session_id = successor;
-            self.successor_checked = false;
-            return Ok(true);
+        // The same conversation's next file first, then the file the
+        // process cleared into: a clear taken first would leave the rest
+        // of the conversation unread.
+        let next = match self.chain_index.successor_of(&self.session_id) {
+            Some(successor) => Some((successor.to_string(), SessionVia::Continuation)),
+            None => self
+                .chain_index
+                .followed_from(&self.session_id, last_entry)
+                .map(|link| (link.session_id.clone(), link.via.clone())),
+        };
+        let Some((to, via)) = next else {
+            return Ok(false);
+        };
+        self.visited.insert(self.session_id.clone());
+        if !self.visited.insert(to.clone()) {
+            return Ok(false);
         }
-
-        Ok(false)
+        if !via.is_same_conversation() {
+            // Left for good: this file is never read again, so its
+            // entries need no telling from new ones.
+            self.seen_before += self.seen_uuids.len();
+            self.seen_uuids.clear();
+        }
+        if !via.is_same_conversation() {
+            self.conversation = Some(to.clone());
+        }
+        let at = self.chain_index.began(&to);
+        let from = std::mem::replace(&mut self.session_id, to.clone());
+        self.pending_changes
+            .push(SessionChange::new(from, to, via).with_at(at));
+        Ok(true)
     }
 
     fn extract_new_entries(&mut self, convo: &Conversation) -> Result<Vec<ConversationEntry>> {

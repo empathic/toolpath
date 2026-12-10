@@ -22,6 +22,7 @@ a large fraction of the file.
 | `agent-name`            | no             | no          | Agent name for the session. |
 | `mode`                  | no             | no          | Active mode. Only `"normal"` observed. |
 | `atis-latch`            | no             | no          | Opaque latch value. Purpose unknown. |
+| `derived-from`          | no             | no          | The sessions this one came from, and how (`clear`, `subprocess`, `compact`, `resume`). See [session-chains.md](session-chains.md#lineage--derived-from). |
 | `pr-link`               | no             | no          | Pull request linked to the session. |
 | `frame-link`            | no             | no          | Frame URL linked to a local file. |
 | `relocated`             | no             | no          | New working directory for the session. |

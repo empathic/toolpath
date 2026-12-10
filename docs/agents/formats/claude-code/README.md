@@ -1,6 +1,6 @@
 # Claude Code on-disk format
 
-> **Reference revision:** 2026-04-23
+> **Reference revision:** 2026-12-10
 > **Tracks:** Claude Code 2.1.x
 > **First-hand samples:** 2.1.37, 2.1.90, 2.1.110, 2.1.112
 >

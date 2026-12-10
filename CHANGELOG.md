@@ -131,6 +131,9 @@ it would buy little and cost every one of them a rewrite) and
   guard against reuse (the process's start no later than `started_at`,
   with a second of slack since `ps -o lstart=` gives whole seconds, and
   under the harness's process tree where known).
+- **`toolpath-claude`**: a file reached by a move arrives whole in the
+  poll that moves, as the first file does on the first poll: no poll is
+  bounded, so a move bypasses nothing, and is left so.
 - **`toolpath-convo`**: **Breaking** — `ToolInvocation::background` is
   a list: `Vec<BackgroundWork>` where it was `Option<BackgroundWork>`.
   It holds every piece of work the call left running, in the order the
@@ -334,6 +337,69 @@ it would buy little and cost every one of them a rewrite) and
   stop following. After such a change a watcher may still send
   `TurnUpdated` for a turn of `from` (`toolpath-claude` does, for
   background work launched before a `/clear`).
+- **`toolpath-claude`**: **Breaking** — a session rotation is sent as
+  `WatcherEvent::SessionChanged` with `via` `Continuation` in place of
+  `WatcherEvent::Progress { kind: "session_rotated", data: {from, to} }`,
+  which is no longer sent. Migration: match `SessionChanged(change)`, or
+  read `event.as_session_change()`. **Breaking** —
+  `ConversationWatcher::take_pending_rotations()` is replaced by
+  `take_pending_changes() -> Vec<SessionChange>`, which also says how
+  each move was made.
+- **`toolpath-claude`**: the watcher follows a `/clear`. Claude Code
+  begins a new file whose opening `derived-from` record names the
+  cleared session with `via: "clear"`; the watcher moves to it and sends
+  `SessionChanged` with `via` `Clear`, before the new file's turns. It
+  looks for the next file (a continuation first, then a clear) on every
+  poll that finds nothing new (one directory listing, a read of the
+  opening lines of each file not seen before, and a `stat` of each file
+  whose opening lines were not all written yet), since a
+  cleared file is never written again to prompt a later look. A cleared
+  file is followed only if it began at or after the last entry of the
+  file the watcher is on, by the `timestamp`s in the two files: a
+  session with a later entry was resumed after that clear and is where
+  the process is, so the watcher stays on it. Of several files that
+  qualify it takes the one that began last, and it looks at the files
+  cleared from every segment of the conversation it is on. A session
+  cleared several times is followed through each file, whether the
+  files were there at the start or appear later; a session id is
+  followed into once. `skip_existing()` follows the same way and skips
+  what every file on the way holds, so a watcher given an old id lands
+  on the live file with nothing replayed and the moves still reported;
+  it returns the entries skipped over all those files. It keeps its
+  held turns and its background-work fold across every move, so work
+  launched before a clear that reports or ends in the new file updates
+  the turn that launched it (`TurnUpdated` for a turn of the old file).
+  The entry ids of a conversation left by a clear are let go of. A
+  `subprocess` link, or any other kind, is not followed; a `clear`
+  recorded only later in a file is not seen; a session written again
+  after the watcher left it is not gone back to.
+- **`toolpath-claude`**: lineage is indexed beside the succession map,
+  never in it. `session_chain`, `read_conversation`,
+  `list_conversations`, cache sync and every derived document are
+  unchanged: a cleared session and the one it cleared into stay two
+  conversations and two documents. `ClaudeConvo::session_lineage(project,
+  id) -> Result<SessionLineage>` (`SessionLineage { predecessor,
+  successors }`) gives the links
+  read from each file's opening `derived-from` record (the lines before
+  its first entry, at most 32; the first of `sessions` naming another
+  Claude Code session), each naming a conversation by its chain head
+  with its `SessionVia` (`Clear`, `Subprocess`, or Claude Code's word);
+  a link is never a `Continuation`. `load_metadata` and `list_metadata`
+  put all of them in `ConversationMeta.predecessors` / `successors`.
+  Compactions and resumes Claude Code records inside one file are not
+  links and are not surfaced. A file's opening lines are read once, in
+  one pass for both its first `sessionId` and its record; a file whose
+  opening lines were not all written is read again only when its length
+  or modification time changes; a file with a record is not settled
+  until a line says when it began (its first `timestamp`, looked for in
+  its first 256 lines: one first timestamped past the 32 opening lines
+  was settled not knowing, and never followed). A file's head is written
+  once: the `last-prompt` line most files open with names the session's
+  first prompt and is not rewritten (57 files sampled;
+  `docs/agents/formats/claude-code/session-chains.md`).
+  `list_conversation_metadata` (and
+  `list_metadata`) look at the directory once for the listing, not once
+  for each conversation: 3.4 s to 0.08 s for 3,000 sessions.
 - **`toolpath-codex`**: current Codex writes an `item_completed` event
   whose item is a `CommandExecution` for every unified-exec process when
   it ends, also after its round's `task_complete`. It is now read as
@@ -470,9 +536,11 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   watcher keeps the turns that can still change and emits a
   `TurnUpdated` when a result, a launch or an end arrives, possibly many
   polls later, and for a turn `skip_existing`/`mark_seen` skipped (from
-  the current chain segment). A consumer replacing its copies converges
-  on a whole read. A watcher with a role filter holds nothing between
-  polls.
+  every file `skip_existing` passes through). A consumer replacing its
+  copies converges on a whole read, but for the turns of a conversation
+  left by a `/clear`, which the watcher goes on updating and no whole
+  read of the new file shows (see the section above). A watcher with a
+  role filter holds nothing between polls.
 - **`toolpath-convo`** (watchers): **Breaking** — `WatcherEvent` gains
   `TurnRemoved(id)`: a turn sent before that the source no longer has (a
   reverted message, a deleted bubble, a file rewritten without it). The

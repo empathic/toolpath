@@ -25,7 +25,8 @@ later than") unless the note says otherwise.
 
 This reference tracks Claude Code **2.1.x**. First-hand samples span
 client versions 2.1.37, 2.1.90, 2.1.110, and 2.1.112, plus a local
-store spanning 2.1.215 – 2.1.245. Reference revision: **2026-08-25**.
+store spanning 2.1.215 – 2.1.245 and, for session lineage, one spanning
+2.1.306 – 2.1.341. Reference revision: **2026-12-10**.
 
 ---
 
@@ -63,6 +64,7 @@ See [jsonl-envelope.md](jsonl-envelope.md) for field definitions.
 | `custom-title`, `agent-name`, `pr-link`                | Observed from 2.1.220                              |
 | `frame-link`                                           | Observed at 2.1.231 (1 sample)                     |
 | `atis-latch`                                           | Observed from 2.1.235                              |
+| `derived-from` (session lineage: `clear`, `subprocess`, in-file `compact`/`resume`) | Observed from 2.1.327; see [session-chains.md](session-chains.md) |
 | `compact_boundary` as top-level `type`                 | Newer variant; coexists with older `type: "system"` + `subtype: "compact_boundary"` |
 | `system.subtype` values: `turn_duration`, `stop_hook_summary`, `task_started`/`task_progress`/`task_notification` | 2.1.x+ (origin unclear) |
 

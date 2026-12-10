@@ -532,7 +532,10 @@ fn conversation_to_view(convo: &Conversation) -> ConversationView {
         version: Some(v),
     });
 
-    ConversationView {
+    // Every turn names the conversation: for a chain, its first
+    // segment, which `read_conversation` names the merged conversation
+    // by.
+    let mut view = ConversationView {
         id: convo.session_id.clone(),
         started_at: convo.started_at,
         last_activity: convo.last_activity,
@@ -543,7 +546,9 @@ fn conversation_to_view(convo: &Conversation) -> ConversationView {
         session_ids: vec![],
         base: view_base,
         producer,
-    }
+    };
+    view.stamp_session_ids();
+    view
 }
 
 /// The calls of a view under construction, by the index of their turn's
@@ -854,11 +859,15 @@ impl ConversationProvider for ClaudeConvo {
             .read_conversation_metadata(project, conversation_id)
             .map_err(|e| ConvoError::Provider(e.to_string()))?;
 
+        // The metadata read refreshed the index these links come from.
+        let (predecessors, successors) = self.lineage_links(project, &meta.session_id);
         Ok(ConversationMeta::new(meta.session_id)
             .with_started_at(meta.started_at)
             .with_last_activity(meta.last_activity)
             .with_message_count(meta.message_count)
-            .with_file_path(meta.file_path))
+            .with_file_path(meta.file_path)
+            .with_predecessors(predecessors)
+            .with_successors(successors))
     }
 
     /// Claude Code launches subagents, background commands, monitors and
@@ -876,11 +885,14 @@ impl ConversationProvider for ClaudeConvo {
         Ok(metas
             .into_iter()
             .map(|m| {
+                let (predecessors, successors) = self.lineage_links(project, &m.session_id);
                 ConversationMeta::new(m.session_id)
                     .with_started_at(m.started_at)
                     .with_last_activity(m.last_activity)
                     .with_message_count(m.message_count)
                     .with_file_path(m.file_path)
+                    .with_predecessors(predecessors)
+                    .with_successors(successors)
             })
             .collect())
     }
@@ -896,17 +908,19 @@ impl toolpath_convo::ConversationWatcher for crate::watcher::ConversationWatcher
 
         let mut events: Vec<WatcherEvent> = Vec::new();
 
-        // Check for session rotations and prepend Progress events
-        for (from, to) in self.take_pending_rotations() {
-            events.push(WatcherEvent::Progress {
-                kind: "session_rotated".into(),
-                data: serde_json::json!({
-                    "from": from,
-                    "to": to,
-                }),
-            });
-        }
+        // A move to another file comes first, before the turns of that
+        // file: the same conversation carried on (a rotation), or a new
+        // one the same process began (a `/clear`). What is held, and the
+        // fold over background work, carry across either: see the
+        // watcher's module docs.
+        events.extend(
+            self.take_pending_changes()
+                .into_iter()
+                .map(WatcherEvent::SessionChanged),
+        );
 
+        self.enter_conversation()
+            .map_err(|e| ConvoError::Provider(e.to_string()))?;
         self.live.read(&entries, Some(&mut events));
         if self.is_filtered() {
             // A filtered watcher is not shown the entries that would let
@@ -951,6 +965,10 @@ pub(crate) struct LiveTurns {
     /// this set names one the transcript never showed.
     seen: std::collections::HashSet<String>,
     tracker: background::Tracker,
+    /// The conversation the entries read now belong to: every turn read
+    /// carries it ([`Turn::session_id`]), and keeps it when the watcher
+    /// moves on.
+    pub(crate) session: Option<String>,
 }
 
 #[cfg(feature = "watcher")]
@@ -1022,9 +1040,10 @@ impl LiveTurns {
                     }
                 }
                 Some(msg) => {
+                    let session = self.session.clone();
                     let turn = match events.as_deref_mut() {
                         Some(events) => {
-                            let turn = message_to_turn(entry, msg);
+                            let turn = message_to_turn(entry, msg).with_session_id(session);
                             emitted.insert(turn.id.clone(), events.len());
                             events.push(WatcherEvent::Turn(Box::new(turn.clone())));
                             Held {
@@ -1034,7 +1053,7 @@ impl LiveTurns {
                             }
                         }
                         None => Held {
-                            turn: bare_message_to_turn(entry, msg),
+                            turn: bare_message_to_turn(entry, msg).with_session_id(session),
                             cwd: entry.cwd.clone(),
                             mutations_pending: true,
                         },
@@ -2324,23 +2343,39 @@ mod tests {
         ];
         fs::write(project_dir.join("session-b.jsonl"), entries_b.join("\n")).unwrap();
 
-        // Second poll via trait: should include rotation Progress event
+        // Second poll via trait: should include the session change
         let events = toolpath_convo::ConversationWatcher::poll(&mut watcher).unwrap();
 
-        // First event: Progress(session_rotated) with from/to
+        // First event: SessionChanged, a continuation, with from/to
         assert!(
             events.len() >= 2,
-            "Expected Progress + Turn, got {} events",
+            "Expected SessionChanged + Turn, got {} events",
             events.len()
         );
-        match &events[0] {
-            WatcherEvent::Progress { kind, data } => {
-                assert_eq!(kind, "session_rotated");
-                assert_eq!(data["from"], "session-a");
-                assert_eq!(data["to"], "session-b");
-            }
-            other => panic!("Expected Progress, got {:?}", std::mem::discriminant(other)),
-        }
+        assert_eq!(
+            events[0].as_session_change(),
+            Some(
+                &toolpath_convo::SessionChange::new(
+                    "session-a",
+                    "session-b",
+                    toolpath_convo::SessionVia::Continuation
+                )
+                // The new file's first entry, the bridge.
+                .with_at(
+                    "2024-01-01T01:00:00Z"
+                        .parse::<chrono::DateTime<chrono::Utc>>()
+                        .unwrap()
+                )
+            ),
+            "Expected SessionChanged, got {:?}",
+            events[0]
+        );
+        // The rotation is no longer sent as a Progress event too.
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e.as_progress(), Some(("session_rotated", _))))
+        );
 
         // Second event: Turn for b1 (bridge entry b0 filtered out)
         match &events[1] {

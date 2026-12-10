@@ -1,10 +1,15 @@
-# Session chains, rotation, and compaction
+# Session chains, rotation, lineage, and compaction
 
 A single logical Claude Code conversation can span multiple JSONL files.
 Claude Code **rotates** to a new file under several conditions, and
 **compacts** the in-memory conversation mid-file when the context
 window fills. Reconstructing a full logical conversation means
 understanding both mechanics.
+
+A third relation is not continuation at all: a session that **derives
+from** another (a `/clear`, a subprocess) is a new conversation in a new
+file that names where it came from. See
+[§Lineage](#lineage--derived-from).
 
 ## Rotation triggers
 
@@ -20,8 +25,9 @@ at least these situations:
 - **Explicit resume** — `claude --resume <session-uuid>` continues
   into a new file.
 - **`--fork-session`** — explicitly fork a session into a branch.
-- **Manual user action** (e.g. `/clear` followed by continuation in
-  some setups).
+- **`/clear`** — a new file and a new conversation, linked back by a
+  `derived-from` record, not by a bridge entry. See
+  [§Lineage](#lineage--derived-from).
 
 Don't rely on any filename prefix as a rotation signal — modern
 versions give successor files the same UUID-naming scheme as fresh
@@ -120,6 +126,106 @@ def read_chain(chain_files):
 Or simpler: **keep only entries whose `sessionId` matches the filename's
 session ID**. This drops bridge entries and any other replayed
 prefix records.
+
+## Lineage — `derived-from`
+
+A session that came from another without continuing it carries a
+`derived-from` record:
+
+```json
+{"type":"derived-from","v":1,"sessionId":"<this file's id>","sessions":[{"type":"claude_code_session","id":"<other session>","via":"clear"}]}
+```
+
+It has no `uuid`, `parentUuid` or `timestamp`: it is one of the session
+metadata records (`mode`, `session-owner`, `permission-mode`, …), not a
+transcript entry. Measured over the main session files on one machine
+(84 files; 26 with such records, 31 records in all):
+
+- **`sessionId` is always the file's own id** (31 of 31). The file
+  holding the record is the derived one; `sessions` names where it came
+  from.
+- **Where it sits.** In 8 files it is among the opening lines, before
+  the first entry that carries a `uuid`: on line 3 to 6, after `mode`,
+  `data-flow-incomplete`, `session-owner` and the like, and before
+  `file-history-snapshot`. (The first `uuid` line was line 3 to 9 in
+  all 84 files.) It is not the first line and not always the same line.
+  It is also written again later in a file, thousands of lines in (23
+  records in 19 files), when the list grows.
+- **`via` and whether the file changes:**
+
+  | `via` | names | where | meaning |
+  |---|---|---|---|
+  | `clear` | another session | opening lines (7 files) | `/clear`: the same process began a new conversation in this file. The parent file is in the same project directory, and was never written again once this one began (7 of 7; the new file's first entry is from 4 seconds to 18 hours after the parent's last, and the clear itself writes nothing to the parent). |
+  | `subprocess` | another session | opening lines (1 file) | A session another session started. The entry also has `started` (this file's id). The parent was in another project directory and went on being written for hours: a different process. |
+  | `compact` | the file itself | mid-file (15 entries) | A compaction inside this file. No file change. |
+  | `resume` | the file itself | mid-file (9 entries) | The session was resumed (`claude --resume`) and went on in the same file. No file change. |
+
+- **`sessions` is the file's history, not several parents.** A later
+  record repeats the earlier entries and adds what happened since, and
+  what happened in the parent can follow the link:
+  `[(P, clear), (P, resume)]` in a file cleared from a session that had
+  been resumed; `[(P, clear), (P, compact), (this, compact)]` later in
+  another. The same parent can so appear once for each `via`. In every
+  opening record the **first** entry is the link to the parent (8 of
+  8); no record named two different other sessions.
+- **One parent can have several children**: nothing stops a session
+  being cleared, resumed later by another process, and cleared again.
+  No sampled parent had two `clear` children.
+- **The opening record can be missing.** One `clear` child, written by
+  an older version, has its record only later in the file. A reader of
+  the opening lines does not see that link.
+- **Work outlives a `/clear`.** The process is the same, and what it
+  left running runs on: in 5 of 8 `clear` pairs the child file holds
+  task notifications (monitor events, a `killed` end) for work launched
+  in the parent. A reader of one file alone sees the launch without the
+  end, or the end without the launch.
+
+A `derived-from` link is not a continuation: the two files are two
+conversations, with separate histories, and nothing is replayed across
+(the child's entries all carry its own `sessionId`; there is no bridge
+entry). Do not merge them, and do not skip any of the child's entries.
+
+`toolpath-claude` keeps the two relations apart. The succession map
+(`session_chain`, `read_conversation`, `list_conversations`) holds
+bridge-entry continuations only, so a cleared session and its child stay
+two documents. Lineage is a typed link beside it, read from the opening
+lines only (up to the first `uuid` line, at most 32 lines; the first
+entry of `sessions` naming another Claude Code session):
+`ClaudeConvo::session_lineage` gives a conversation's predecessor and
+successors with their `SessionVia`, and `ConversationMeta.predecessors` /
+`successors` carry all of them. The watcher follows a `clear` link (not a
+`subprocess`, nor any other kind) and reports
+`WatcherEvent::SessionChanged` with `via` `Clear`, and only to a file
+that began at or after the last entry of the file it is on: a session
+with an entry later than the file it was cleared into was resumed
+(`claude --resume`) and is where the process is. Both times are
+`timestamp`s in the files (the watched file's last entry, the cleared
+file's first timestamped line), so the index also keeps the first
+`timestamp` of a derived file (looked for in its first 256 lines, past
+the 32 opening ones: a file not known to have begun is never followed); of several `clear`
+children that qualify the watcher takes the one that began last, and it
+looks at the children of every file of the conversation it is on. It
+keeps its held turns and its background-work state across the move, so
+the end of work launched before the clear, written in the new file,
+still updates the launching turn.
+
+A file whose opening lines are not all written when it is first read
+(empty, no `sessionId` in fewer than ten lines, a record with no
+timestamped line after it, a last line half written) is read again only
+when its length or modification time changes.
+
+**A file's head is written once.** Current Claude Code opens most files
+with a `last-prompt` line (`{"type": "last-prompt", "leafUuid",
+"sessionId"}`, 57 of 84 top-level files sampled) and writes it again
+after each prompt further down (up to 1,099 times in one file). That
+first line could suggest the head is rewritten as the session goes on;
+it is not. In all 57 files the first line's `leafUuid` names the
+session's first prompt, an entry on lines 6 to 12, never a later one
+(the last `last-prompt` names a different entry in the 55 files with
+more than one prompt), and a live session's first line stayed the same
+while the file grew. The first batch Claude Code writes holds the
+`last-prompt` line ahead of the entry it names. So reading a file's
+opening lines once, as the chain index does, holds.
 
 ## Compaction — `compact_boundary`
 
