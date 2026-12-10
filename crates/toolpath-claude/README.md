@@ -291,6 +291,15 @@ the `<task-notification>` that ends it (a user entry, or a `queued_command`
 attachment when the agent was busy), a `TaskStop`, a monitor's expiry, or a
 resume of the same subagent (which ends its earlier runs as `Ended` until a
 notification says how).
+
+Not every notification is an end. A subagent that stops while background
+work of its own still runs gets one with `<status>completed</status>` whose
+note says the result may be interim; the real end follows under the same
+task id. That one is recorded as a report, `BackgroundReportKind::Waiting`,
+so the work reads as `BackgroundState::Waiting` (still `is_running()`)
+until its end. A monitor's events are `Event` reports, the summary the
+event's first line. `last_report` holds the latest and `reports` counts
+them; the watcher sends a `TurnUpdated` for each.
 `reports_background_work()` is `true`. The format is described in
 `docs/agents/formats/claude-code/tools.md`.
 

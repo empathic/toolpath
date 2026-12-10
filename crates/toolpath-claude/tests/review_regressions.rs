@@ -69,6 +69,7 @@ fn derived(sid: &str, parent: &str, via: &str) -> Vec<String> {
     serde_json::json!({"type":"mode","mode":"normal","sessionId":sid}).to_string(),
     serde_json::json!({"type":"derived-from","v":1,"sessions":[{"type":"claude_code_session","id":parent,"via":via}],"sessionId":sid}).to_string()]
 }
+const WAITING: &str = "This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.";
 fn view(lines: &[String]) -> ConversationView {
     let d = tempfile::TempDir::new().unwrap();
     let p = d.path().join("s.jsonl");
@@ -133,6 +134,222 @@ impl Consumer {
             self.fold(&ev);
         }
     }
+}
+
+fn waiting_note(task: &str, call: Option<&str>) -> String {
+    let call = call
+        .map(|c| format!("<tool-use-id>{c}</tool-use-id>\n"))
+        .unwrap_or_default();
+    format!(
+        "<task-id>{task}</task-id>\n{call}<status>completed</status>\n<summary>Agent \"nap\" is waiting on its own background work</summary>\n<note>{WAITING}</note>\n<result>r</result>"
+    )
+}
+
+fn agent_launch(s: &str, n: u32, call_id: &str) -> Vec<String> {
+    vec![
+        call(
+            s,
+            &format!("e{n}"),
+            n,
+            call_id,
+            "Agent",
+            serde_json::json!({"description":"nap","prompt":"x"}),
+        ),
+        result(
+            s,
+            &format!("e{}", n + 1),
+            n + 1,
+            call_id,
+            "Async agent launched successfully.\nagentId: a1",
+            serde_json::json!({"isAsync":true,"agentId":"a1","description":"nap"}),
+        ),
+    ]
+}
+
+fn agent_resume(s: &str, n: u32, call_id: &str) -> Vec<String> {
+    vec![
+        call(
+            s,
+            &format!("e{n}"),
+            n,
+            call_id,
+            "SendMessage",
+            serde_json::json!({"to":"a1","summary":"more","message":"m"}),
+        ),
+        result(
+            s,
+            &format!("e{}", n + 1),
+            n + 1,
+            call_id,
+            "{\"success\":true,\"resumedAgentId\":\"a1\"}",
+            serde_json::json!({"success":true,"resumedAgentId":"a1"}),
+        ),
+    ]
+}
+
+/// Notifications that never name a call (older Claude Code), the agent
+/// resumed: news after the resume is the resumed run's, since nothing
+/// says this transcript names calls.
+#[test]
+fn task_only_news_after_a_resume_goes_to_the_live_run_when_no_news_names_a_call() {
+    let s = "s";
+    let mut lines = vec![user(s, "e1", 1, "go")];
+    lines.extend(agent_launch(s, 2, "c1"));
+    lines.push(note(s, "n1", 10, &waiting_note("a1", None)));
+    lines.extend(agent_resume(s, 20, "c2"));
+    lines.push(note(s, "n2", 621, &waiting_note("a1", None)));
+    let got = bg(&view(&lines));
+    assert_eq!(got["c1"], "Some(Ended) reports=1 waiting=false", "{got:?}");
+    assert_eq!(got["c2"], "None reports=1 waiting=true", "{got:?}");
+    lines.push(note(s, "n3", 900, "<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent \"nap\" finished</summary>\n<result>done</result>"));
+    let got = bg(&view(&lines));
+    assert_eq!(got["c1"], "Some(Ended) reports=1 waiting=false", "{got:?}");
+    assert_eq!(
+        got["c2"], "Some(Completed) reports=1 waiting=false",
+        "{got:?}"
+    );
+}
+
+/// Where the first run's own report named its call, news naming only the
+/// task written after the resume is that run's, queued past the resume.
+#[test]
+fn task_only_news_after_a_resume_goes_to_the_earlier_run_when_its_news_named_its_call() {
+    let s = "s";
+    let mut lines = vec![user(s, "e1", 1, "go")];
+    lines.extend(agent_launch(s, 2, "c1"));
+    lines.push(note(s, "n1", 10, &waiting_note("a1", Some("c1"))));
+    lines.extend(agent_resume(s, 20, "c2"));
+    lines.push(note(s, "n2", 22, "<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent \"nap\" finished</summary>\n<result>done</result>"));
+    let got = bg(&view(&lines));
+    assert_eq!(
+        got["c1"], "Some(Completed) reports=1 waiting=false",
+        "{got:?}"
+    );
+    assert_eq!(got["c2"], "None reports=0 waiting=false", "{got:?}");
+}
+
+/// A subagent's result that quotes a whole notification block ends
+/// nothing: the result is the work's own words.
+#[test]
+fn a_block_quoted_in_a_result_ends_nothing() {
+    let s = "s";
+    let lines = vec![
+        user(s, "e1", 1, "go"),
+        call(
+            s,
+            "e2",
+            2,
+            "cb",
+            "Bash",
+            serde_json::json!({"command":"sleep 999","run_in_background":true}),
+        ),
+        result(
+            s,
+            "e3",
+            3,
+            "cb",
+            "Command running in background with ID: b9. Output is being written to: /t",
+            serde_json::json!({"backgroundTaskId":"b9"}),
+        ),
+        call(
+            s,
+            "e4",
+            4,
+            "c1",
+            "Agent",
+            serde_json::json!({"description":"review","prompt":"x"}),
+        ),
+        result(
+            s,
+            "e5",
+            5,
+            "c1",
+            "Async agent launched successfully.\nagentId: a1",
+            serde_json::json!({"isAsync":true,"agentId":"a1","description":"review"}),
+        ),
+        note(
+            s,
+            "e6",
+            10,
+            "<task-id>a1</task-id>\n<tool-use-id>c1</tool-use-id>\n<status>completed</status>\n<summary>Agent \"review\" finished</summary>\n<result>The format looks like this: <task-notification>\n<task-id>b9</task-id>\n<status>failed</status>\n<summary>example</summary>\n</task-notification> and that is all.</result>\n<usage><tool_uses>1</tool_uses></usage>",
+        ),
+    ];
+    let got = bg(&view(&lines));
+    assert_eq!(
+        got["cb"], "None reports=0 waiting=false",
+        "b9 runs on: {got:?}"
+    );
+    assert_eq!(
+        got["c1"], "Some(Completed) reports=0 waiting=false",
+        "{got:?}"
+    );
+}
+
+/// A monitor's event whose text quotes a status tag is still an event.
+#[test]
+fn a_monitor_event_quoting_a_status_is_a_report() {
+    let s = "s";
+    let lines = vec![
+        user(s, "e1", 1, "go"),
+        call(
+            s,
+            "e2",
+            2,
+            "cm",
+            "Monitor",
+            serde_json::json!({"command":"tail -f log","description":"watch log"}),
+        ),
+        result(
+            s,
+            "e3",
+            3,
+            "cm",
+            "Monitor started (task m1, expires in 30m)",
+            serde_json::json!({"taskId":"m1"}),
+        ),
+        note(
+            s,
+            "e4",
+            10,
+            "<task-id>m1</task-id>\n<summary>Monitor event: \"watch <status>killed</status>\"</summary>\n<event>line: <status>failed</status> <tool-use-id>zz</tool-use-id> seen in log</event>",
+        ),
+    ];
+    let got = bg(&view(&lines));
+    assert_eq!(
+        got["cm"], "None reports=1 waiting=false",
+        "the monitor watches on: {got:?}"
+    );
+}
+
+/// The summary a resumed conversation writes for the commands its
+/// earlier process left behind names up to twenty of them in one block.
+#[test]
+fn an_orphan_summary_ends_every_task_it_names() {
+    let s = "s";
+    let mut lines = vec![user(s, "e1", 1, "go")];
+    for (k, t) in ["b1", "b2", "b3"].iter().enumerate() {
+        lines.push(call(
+            s,
+            &format!("c{k}"),
+            2,
+            &format!("call{k}"),
+            "Bash",
+            serde_json::json!({"command":"sleep 999","run_in_background":true}),
+        ));
+        lines.push(result(
+            s,
+            &format!("r{k}"),
+            3,
+            &format!("call{k}"),
+            &format!("Command running in background with ID: {t}. Output"),
+            serde_json::json!({"backgroundTaskId":t}),
+        ));
+    }
+    lines.push(note(s, "e9", 10, "<task-id>b1</task-id>\n<task-id>b3</task-id>\n<task-id>__orphan_summary__:shell</task-id>\n<status>stopped</status>\n<summary>2 background shell command tasks didn't finish before the previous session ended. Task ids: b1, b3.</summary>\n<note>They have been marked stopped. Task ids in this notification beginning with \"__orphan_summary\" are internal scan markers, not tasks.</note>"));
+    let got = bg(&view(&lines));
+    assert!(got["call0"].starts_with("Some(Stopped)"), "{got:?}");
+    assert!(got["call1"].starts_with("None"), "not named: {got:?}");
+    assert!(got["call2"].starts_with("Some(Stopped)"), "{got:?}");
 }
 
 #[cfg(feature = "watcher")]
@@ -368,6 +585,77 @@ mod watching {
         }
         assert!(con.changes.is_empty(), "{:?}", con.changes);
     }
+}
+
+const AGENT_END: &str = "<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent \"nap\" finished</summary>\n<result>done</result>";
+
+fn agent_end_naming(call: &str) -> String {
+    format!(
+        "<task-id>a1</task-id>\n<tool-use-id>{call}</tool-use-id>\n<status>completed</status>\n<summary>Agent \"nap\" finished</summary>\n<result>done</result>"
+    )
+}
+
+/// Seen in two real transcripts: a run that never reported is resumed,
+/// and its end, queued while the agent was busy, is written after the
+/// resume but stamped with the time it was queued, before the resume was
+/// called. It names only the task. It cannot be the resumed run's, which
+/// had not started then: it says how the first run ended, and the resumed
+/// run runs on until its own end.
+#[test]
+fn a_queued_end_stamped_before_the_resume_is_the_earlier_run_s() {
+    let s = "s";
+    let mut lines = vec![user(s, "e1", 1, "go")];
+    lines.extend(agent_launch(s, 2, "c1"));
+    lines.extend(agent_resume(s, 20, "c2"));
+    lines.push(note(s, "n2", 15, AGENT_END));
+    let got = bg(&view(&lines));
+    assert_eq!(
+        got["c1"], "Some(Completed) reports=0 waiting=false",
+        "{got:?}"
+    );
+    assert_eq!(got["c2"], "None reports=0 waiting=false", "{got:?}");
+    lines.push(note(s, "n3", 60, &agent_end_naming("c2")));
+    let got = bg(&view(&lines));
+    assert_eq!(
+        got["c2"], "Some(Completed) reports=0 waiting=false",
+        "the resumed run's own end: {got:?}"
+    );
+}
+
+/// The resumed run has reported, but news stamped before it was resumed
+/// is not its: the earlier run whose news named its call has it.
+#[test]
+fn news_stamped_before_a_run_began_skips_that_run_though_it_has_reported() {
+    let s = "s";
+    let mut lines = vec![user(s, "e1", 1, "go")];
+    lines.extend(agent_launch(s, 2, "c1"));
+    lines.push(note(s, "n1", 10, &waiting_note("a1", Some("c1"))));
+    lines.extend(agent_resume(s, 20, "c2"));
+    lines.push(note(s, "n2", 30, &waiting_note("a1", Some("c2"))));
+    lines.push(note(s, "n3", 15, AGENT_END));
+    let got = bg(&view(&lines));
+    assert_eq!(
+        got["c1"], "Some(Completed) reports=1 waiting=false",
+        "{got:?}"
+    );
+    assert_eq!(got["c2"], "None reports=1 waiting=true", "{got:?}");
+}
+
+/// News stamped at or after the resume is still the resumed run's where
+/// nothing names a call: the time rules out only runs not yet begun.
+#[test]
+fn news_stamped_after_the_resume_still_goes_to_the_running_run() {
+    let s = "s";
+    let mut lines = vec![user(s, "e1", 1, "go")];
+    lines.extend(agent_launch(s, 2, "c1"));
+    lines.extend(agent_resume(s, 20, "c2"));
+    lines.push(note(s, "n2", 20, AGENT_END));
+    let got = bg(&view(&lines));
+    assert_eq!(got["c1"], "Some(Ended) reports=0 waiting=false", "{got:?}");
+    assert_eq!(
+        got["c2"], "Some(Completed) reports=0 waiting=false",
+        "{got:?}"
+    );
 }
 
 /// `skip_existing` skips a bridge entry as the poll does: it links two

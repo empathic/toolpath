@@ -196,7 +196,9 @@ fn metadata_holds_every_successor() {
 mod watching {
     use super::*;
     use std::collections::BTreeMap;
-    use toolpath_convo::{ConversationWatcher, SessionChange, Turn, WatcherEvent};
+    use toolpath_convo::{
+        BackgroundStatus, ConversationWatcher, SessionChange, Turn, WatcherEvent,
+    };
 
     fn append(project: &Project, session: &str, line: &str) {
         use std::io::Write;
@@ -423,6 +425,70 @@ mod watching {
                 .unwrap()
                 .is_running()
         );
+    }
+
+    /// The monitor started before the first clear runs on through both:
+    /// its event is written in the second file and its expiry in the
+    /// third. The watcher, on the same process throughout, reports both
+    /// on the turn that launched it. No whole read does: the first
+    /// conversation ends with the monitor running, and the others hold
+    /// no launch to put its news on.
+    #[test]
+    fn work_launched_before_a_clear_is_reported_from_the_file_after_it() {
+        let project = Project::with_chain();
+        let mut watcher = watcher(&project, "clear-a");
+        let mut consumer = Consumer::default();
+
+        consumer.fold(&ConversationWatcher::poll(&mut watcher).unwrap());
+        assert!(
+            consumer
+                .call("toolu_mon_a")
+                .background
+                .first()
+                .unwrap()
+                .is_running()
+        );
+
+        let events = ConversationWatcher::poll(&mut watcher).unwrap();
+        let updated: Vec<&Turn> = events
+            .iter()
+            .filter(|e| e.is_update())
+            .filter_map(WatcherEvent::as_turn)
+            .collect();
+        assert_eq!(updated.len(), 1, "the event in clear-b updates the launch");
+        let monitor = updated[0].tool_uses[0].background.first().unwrap();
+        assert_eq!(monitor.reports, 1);
+        assert_eq!(
+            monitor.last_report.as_ref().unwrap().summary.as_deref(),
+            Some("compiling")
+        );
+        assert!(monitor.is_running());
+        consumer.fold(&events);
+        consumer.drain(&mut watcher);
+
+        let monitor = consumer.call("toolu_mon_a").background.first().unwrap();
+        assert_eq!(monitor.id, "m101");
+        assert_eq!(
+            monitor.finished.as_ref().unwrap().status,
+            BackgroundStatus::Expired
+        );
+        assert_eq!(monitor.reports, 1);
+
+        let manager = project.manager();
+        let whole = manager.load_conversation(PROJECT, "clear-a").unwrap();
+        let running: Vec<&str> = whole
+            .running_background_work()
+            .map(|(call, _)| call.id.as_str())
+            .collect();
+        assert_eq!(running, ["toolu_mon_a"], "a whole read stops at the clear");
+        let last = manager.load_conversation(PROJECT, "clear-c").unwrap();
+        let launched: Vec<&str> = last
+            .turns()
+            .flat_map(|t| &t.tool_uses)
+            .filter(|c| !c.background.is_empty())
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(launched, ["toolu_agent_c"]);
     }
 
     /// A file reached by a clear can rotate, and a rotated file can be

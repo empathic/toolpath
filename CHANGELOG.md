@@ -400,6 +400,41 @@ it would buy little and cost every one of them a rewrite) and
   `list_conversation_metadata` (and
   `list_metadata`) look at the directory once for the listing, not once
   for each conversation: 3.4 s to 0.08 s for 3,000 sessions.
+- **`toolpath-claude`**: not every `<task-notification>` is an end. A
+  `completed` one whose `<note>` says the agent stopped with background
+  work of its own still running (or, with no such note, whose
+  `<summary>` says it is waiting on its own background work) is a
+  `Waiting` report: the run stays running, `state()` is `Waiting`, and
+  the end comes later under the same task id. Before, the first such
+  notification ended the run. A monitor's event (a block with no
+  `<status>` whose `<event>` is not the expiry) is an `Event` report,
+  its summary the event's first line; a monitor's events after its end
+  are not read. A `completed` notification whose note says the agent is
+  being resumed with messages that came too late, and will notify
+  again, is an `Event` report too, not an end. Which run a notification
+  naming only the task belongs to has changed. Of the runs begun when
+  the notification was recorded (whose call was made by then): the
+  latest running run of that task that has reported; else the latest run
+  a resume ended when news of that run named its call (so the news was
+  queued past the resume); else the run that started first; else the
+  latest run a resume ended (before: always the oldest running run). A
+  notification Claude Code queued carries the time it was queued, which
+  can be before a resume written ahead of it: in two real transcripts the
+  queued end of a run that never reported ended the resumed run, which
+  ran on for 4 and 22 minutes (its own end, naming its call, was then
+  ignored); it now ends the run it was of. Over 999 transcripts with
+  background work this changes those 2 and nothing else (the 41 times a
+  run a resume ended was taken for news naming its call stand). A
+  notification that names several
+  tasks (the `stopped` summary of the commands an earlier process left
+  behind) ends each, not only the first. The tags of a notification are
+  read only from the part before its `<result>`, which is the work's
+  own words and can quote any of them, a whole notification too: a
+  block with a result runs to the entry's last closing tag. A tag
+  counts only at the block's own level, so a `<status>` in a monitor's
+  event is text. A resume still ends every earlier run of its agent, a waiting
+  one too, as `Ended`. The watcher sends a `TurnUpdated` for a report as
+  it does for an end.
 - **`toolpath-codex`**: current Codex writes an `item_completed` event
   whose item is a `CommandExecution` for every unified-exec process when
   it ends, also after its round's `task_complete`. It is now read as
@@ -520,7 +555,8 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   calls moved to the background) and ends from `<task-notification>`s,
   whether written as a user entry or a `queued_command` attachment: by
   the call they name, by the task's oldest running run when they name
-  only the task or a call the transcript never shows; from `TaskStop` and
+  only the task or a call the transcript never shows (as released, that
+  rule is the one the section above states); from `TaskStop` and
   `KillShell`; from a monitor's expiry; and from a resume, which ends
   every earlier run of that agent as `Ended` until a notification naming
   its call says how (final once a later run of the agent has finished,
