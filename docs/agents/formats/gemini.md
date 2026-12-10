@@ -504,7 +504,8 @@ is `Unknown`.
 `toolpath-gemini` reads the launch into `ToolInvocation.background`
 (a list in `toolpath-convo`; a `run_shell_command` result names one
 PID, so a Gemini call holds one piece of work or none) (`Task`, id =
-the PID, label = the call's `description` or `command`)
+the PID, `pid` = the same number as the operating-system
+process id it is, label = the call's `description` or `command`)
 and the first later completion note naming the PID as its end
 (`Completed`, or `Failed` with the error as summary).
 `reports_background_work()` is `true`. The polling `ConversationWatcher`

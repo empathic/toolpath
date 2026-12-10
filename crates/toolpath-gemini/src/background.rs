@@ -26,6 +26,11 @@
 //! none does not say: [`EndRecording::Unknown`]. The settings files are
 //! not read: they say how the CLI is set now, not when the session ran.
 //!
+//! The PID is the operating-system process id of the shell the CLI
+//! spawned, so it is also the work's [`BackgroundWork::pid`]: with ends
+//! unrecorded, asking the system after that process is the only way a
+//! consumer learns whether the command still runs.
+//!
 //! Checked against the Gemini CLI source only: no chat on the machine this
 //! was written on ran a background command.
 
@@ -88,7 +93,12 @@ pub(crate) fn fill(turns: &mut [Turn]) {
                 BackgroundWork::new(pid.clone(), BackgroundKind::Task)
                     .with_label(label)
                     .with_started_at(at)
-                    .with_end_recording(recording),
+                    .with_end_recording(recording)
+                    // The PID is the shell's operating-system process id
+                    // (`ShellExecutionService`), so a consumer on the same
+                    // machine can ask the system whether it still runs. One
+                    // too long for a `u32` is kept as the id alone.
+                    .with_pid(pid.parse::<u32>().ok()),
             ];
             running.insert(pid, (t, c));
         }
@@ -211,6 +221,8 @@ mod tests {
         let calls = &turns[0].tool_uses;
         let dev = calls[0].background.first().unwrap();
         assert_eq!((dev.id.as_str(), dev.kind), ("4242", BackgroundKind::Task));
+        // The PID is the system's, so it is the work's `pid` too.
+        assert_eq!(dev.pid, Some(4242));
         assert_eq!(dev.label.as_deref(), Some("npm run dev"));
         // A completion note in the chat says ends are recorded.
         assert_eq!(dev.end_recording, EndRecording::Recorded);
@@ -238,6 +250,25 @@ mod tests {
         let work = turns[0].tool_uses[0].background[0].clone();
         assert_eq!(work.end_recording, EndRecording::Unknown);
         assert!(!work.is_running() && work.may_be_running());
+        // What a consumer has left to go on: the process id.
+        assert_eq!(work.pid, Some(1));
+    }
+
+    #[test]
+    fn a_pid_too_long_for_the_system_is_the_id_alone() {
+        let mut turns = vec![turn(
+            "m1",
+            "2026-11-01T10:00:00Z",
+            "",
+            vec![shell(
+                "c1",
+                "Command is running in background. PID: 99999999999. Initial output:\n",
+            )],
+        )];
+        fill(&mut turns);
+        let work = turns[0].tool_uses[0].background[0].clone();
+        assert_eq!(work.id, "99999999999");
+        assert_eq!(work.pid, None);
     }
 
     #[test]

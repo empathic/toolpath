@@ -334,6 +334,12 @@ it would buy little and cost every one of them a rewrite) and
   stop following. After such a change a watcher may still send
   `TurnUpdated` for a turn of `from` (`toolpath-claude` does, for
   background work launched before a `/clear`).
+- **`toolpath-gemini`**: a background shell command's `PID` is the
+  operating-system process id of the shell the CLI spawned, so it is now
+  the work's `BackgroundWork::pid` as well as its `id`; one too long for
+  a `u32` is kept as the id alone. With no completion note in the chat
+  (`EndRecording::Unknown`), asking the system after that process is how
+  a consumer learns whether the command still runs.
 - **`toolpath-claude`**, **`toolpath-gemini`**, **`toolpath-opencode`**:
   no change in what is read. A call in these holds one piece of
   background work or none (a Claude Code receipt names one task and a

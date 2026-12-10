@@ -471,20 +471,25 @@ pub(crate) fn conversation_to_view(convo: &Conversation) -> ConversationView {
         vcs_remote: None,
     });
 
-    ConversationView {
-        id: convo.session_uuid.clone(),
-        started_at: convo.started_at,
-        last_activity: convo.last_activity,
-        items: turns.into_iter().map(Item::Turn).collect(),
-        total_usage,
-        provider_id: Some("gemini-cli".into()),
-        files_changed,
-        session_ids: vec![],
-        base: view_base,
-        producer: Some(toolpath_convo::ProducerInfo {
-            name: "gemini-cli".into(),
-            version: None,
-        }),
+    {
+        let mut view = ConversationView {
+            id: convo.session_uuid.clone(),
+            started_at: convo.started_at,
+            last_activity: convo.last_activity,
+            items: turns.into_iter().map(Item::Turn).collect(),
+            total_usage,
+            provider_id: Some("gemini-cli".into()),
+            files_changed,
+            session_ids: vec![],
+            base: view_base,
+            producer: Some(toolpath_convo::ProducerInfo {
+                name: "gemini-cli".into(),
+                version: None,
+            }),
+        };
+        // Every turn names the session it was read from.
+        view.stamp_session_ids();
+        view
     }
 }
 
