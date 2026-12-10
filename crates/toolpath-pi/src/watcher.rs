@@ -73,6 +73,7 @@ use crate::types::{Entry, SessionHeader};
 ///         WatcherEvent::TurnUpdated(t) => println!("updated: {}", t.id),
 ///         WatcherEvent::TurnRemoved(id) => println!("removed: {id}"),
 ///         WatcherEvent::Progress { kind, .. } => println!("{kind}"),
+///         _ => {}
 ///     }
 /// }
 /// ```
@@ -503,6 +504,7 @@ mod tests {
                 WatcherEvent::TurnUpdated(t) => ("updated", t.id.clone()),
                 WatcherEvent::TurnRemoved(id) => ("removed", id.clone()),
                 WatcherEvent::Progress { kind, .. } => ("progress", kind.clone()),
+                other => panic!("an event this watcher does not send: {other:?}"),
             })
             .collect()
     }

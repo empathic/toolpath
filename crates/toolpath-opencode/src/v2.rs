@@ -311,14 +311,14 @@ fn data_time(data: &Value, key: &str) -> Option<i64> {
 }
 
 /// Render `row` of `session`, with `parent` as its parent, `finishes` (by
-/// call id) for its background launches, and its file changes diffed in
+/// call id and work id) for its background launches, and its file changes diffed in
 /// `repo` from `prev_snapshot` (the snapshot the assistant message before
 /// it ended on).
 pub(crate) fn render(
     session: &SessionV2,
     row: &Row,
     parent: Option<String>,
-    finishes: &HashMap<String, BackgroundFinish>,
+    finishes: &HashMap<(String, String), BackgroundFinish>,
     repo: Option<&git2::Repository>,
     prev_snapshot: Option<String>,
 ) -> Rendered {
@@ -334,24 +334,10 @@ pub(crate) fn render(
         vcs_branch: None,
         vcs_revision: None,
     });
-    let turn = |role: Role, text: String| Turn {
-        provider: None,
-        id: row.id.clone(),
-        parent_id: None,
-        group_id: None,
-        role,
-        timestamp: stamp(created),
-        text,
-        thinking: None,
-        thinking_signature: None,
-        tool_uses: Vec::new(),
-        model: None,
-        stop_reason: None,
-        token_usage: None,
-        attributed_token_usage: None,
-        environment: environment.clone(),
-        delegations: Vec::new(),
-        file_mutations: Vec::new(),
+    let turn = |role: Role, text: String| {
+        Turn::new(row.id.clone(), role, stamp(created))
+            .with_text(text)
+            .with_environment(environment.clone())
     };
     let mut out = match row.kind.as_str() {
         "user" => Rendered::Turn(Box::new(turn(Role::User, text_of(&row.data)))),
@@ -549,7 +535,7 @@ pub(crate) fn copy_of<'a>(
 fn tool_call(
     part: &Value,
     created: i64,
-    finishes: &HashMap<String, BackgroundFinish>,
+    finishes: &HashMap<(String, String), BackgroundFinish>,
 ) -> ToolInvocation {
     let id = part
         .get("id")
@@ -588,10 +574,7 @@ fn tool_call(
             .join("\n")
     });
     let result = match state.get("status").and_then(Value::as_str) {
-        Some("completed") => Some(ToolResult {
-            content: content_text.unwrap_or_default(),
-            is_error: false,
-        }),
+        Some("completed") => Some(ToolResult::new(content_text.unwrap_or_default())),
         Some("error") => {
             let message = state
                 .get("error")
@@ -599,13 +582,10 @@ fn tool_call(
                 .and_then(Value::as_str)
                 .unwrap_or("error")
                 .to_string();
-            Some(ToolResult {
-                content: match content_text {
-                    Some(c) if !c.is_empty() => format!("{message}\n{c}"),
-                    _ => message,
-                },
-                is_error: true,
-            })
+            Some(ToolResult::error(match content_text {
+                Some(c) if !c.is_empty() => format!("{message}\n{c}"),
+                _ => message,
+            }))
         }
         _ => None,
     };
@@ -620,17 +600,15 @@ fn tool_call(
                 .and_then(Value::as_i64)
                 .unwrap_or(created);
             work.started_at = millis(ran);
-            work.finished = finishes.get(&id).cloned();
+            work.finished = finishes.get(&(id.clone(), work.id.clone())).cloned();
             work
         });
-    ToolInvocation {
-        category: category(&name),
-        id,
-        name,
-        input,
-        result,
-        background,
-    }
+    let category = category(&name);
+    let mut call = ToolInvocation::new(id, name, input)
+        .with_category(category)
+        .with_result(result);
+    call.background.extend(background);
+    call
 }
 
 /// The category of a current-schema tool name.
@@ -727,16 +705,13 @@ fn launch(name: &str, input: &Value, state: &Value, content: &str) -> Option<Bac
     } else {
         return None;
     };
-    Some(BackgroundWork {
-        id,
-        kind,
-        label,
-        started_at: None,
-        finished: None,
-        // opencode prompts the session with every end it settles, except
-        // when the session that would hear it is being torn down.
-        end_recording: EndRecording::Recorded,
-    })
+    Some(
+        BackgroundWork::new(id, kind)
+            .with_label(label)
+            // opencode prompts the session with every end it settles, except
+            // when the session that would hear it is being torn down.
+            .with_end_recording(EndRecording::Recorded),
+    )
 }
 
 /// The ends a message records: a `synthetic` message opening with a
@@ -796,11 +771,9 @@ pub(crate) fn ends(row: &Row) -> Vec<(String, BackgroundFinish)> {
     id.map(|id| {
         vec![(
             id,
-            BackgroundFinish {
-                at: millis(at),
-                status,
-                summary,
-            },
+            BackgroundFinish::new(status)
+                .with_at(millis(at))
+                .with_summary(summary),
         )]
     })
     .unwrap_or_default()
@@ -856,23 +829,23 @@ pub(crate) fn launches(row: &Row) -> Vec<(String, String)> {
         Rendered::Turn(t) => t
             .tool_uses
             .iter()
-            .filter_map(|c| Some((c.id.clone(), c.background.as_ref()?.id.clone())))
+            .flat_map(|c| c.background.iter().map(|w| (c.id.clone(), w.id.clone())))
             .collect(),
         Rendered::Event(_) => Vec::new(),
     }
 }
 
-/// The finish of each launch in `rows` (by call id): the first end after
+/// The finish of each launch in `rows` (by call id and work id): the first end after
 /// it naming its work.
 pub(crate) fn finishes_of<'a>(
     rows: impl Iterator<Item = (&'a [(String, String)], &'a [(String, BackgroundFinish)])>,
-) -> HashMap<String, BackgroundFinish> {
+) -> HashMap<(String, String), BackgroundFinish> {
     let mut waiting: HashMap<String, Vec<String>> = HashMap::new();
     let mut out = HashMap::new();
     for (launched, ended) in rows {
         for (work, finish) in ended {
             for call in waiting.remove(work).unwrap_or_default() {
-                out.insert(call, finish.clone());
+                out.insert((call, work.clone()), finish.clone());
             }
         }
         for (call, work) in launched {
@@ -935,25 +908,30 @@ pub(crate) fn view(
             Rendered::Event(e) => Item::Event(e),
         });
     }
-    ConversationView {
-        id: session.id.clone(),
-        started_at: millis(session.time_created),
-        last_activity: millis(session.time_updated),
-        items,
-        total_usage: total_set.then_some(total),
-        provider_id: Some("opencode".into()),
-        files_changed,
-        session_ids: vec![session.id.clone()],
-        base: Some(SessionBase {
-            working_dir: Some(session.directory.clone()),
-            vcs_revision: Some(session.project_id.clone()),
-            vcs_branch: None,
-            vcs_remote: None,
-        }),
-        producer: Some(ProducerInfo {
-            name: "opencode".into(),
-            version: Some(session.version.clone()),
-        }),
+    {
+        let mut view = ConversationView {
+            id: session.id.clone(),
+            started_at: millis(session.time_created),
+            last_activity: millis(session.time_updated),
+            items,
+            total_usage: total_set.then_some(total),
+            provider_id: Some("opencode".into()),
+            files_changed,
+            session_ids: vec![session.id.clone()],
+            base: Some(SessionBase {
+                working_dir: Some(session.directory.clone()),
+                vcs_revision: Some(session.project_id.clone()),
+                vcs_branch: None,
+                vcs_remote: None,
+            }),
+            producer: Some(ProducerInfo {
+                name: "opencode".into(),
+                version: Some(session.version.clone()),
+            }),
+        };
+        // Every turn names the session it was read from.
+        view.stamp_session_ids();
+        view
     }
 }
 

@@ -953,25 +953,7 @@ mod tests {
     use crate::{ConversationEvent, DelegatedWork, EnvironmentSnapshot, TokenUsage, ToolResult};
 
     fn base_turn(id: &str, role: Role) -> Turn {
-        Turn {
-            provider: None,
-            id: id.to_string(),
-            parent_id: None,
-            group_id: None,
-            role,
-            timestamp: "2026-01-01T00:00:00Z".to_string(),
-            text: String::new(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+        Turn::new(id.to_string(), role, "2026-01-01T00:00:00Z".to_string())
     }
 
     fn view_with(turns: Vec<Turn>) -> ConversationView {
@@ -1506,17 +1488,15 @@ mod tests {
             vcs_branch: Some("main".into()),
             vcs_revision: None,
         });
-        assistant.tool_uses = vec![ToolInvocation {
-            id: "call-1".into(),
-            name: "write_file".into(),
-            input: serde_json::json!({ "file_path": "a.rs", "content": "fn main() {}" }),
-            result: Some(ToolResult {
-                content: "ok".into(),
-                is_error: false,
-            }),
-            category: Some(crate::ToolCategory::FileWrite),
-            background: None,
-        }];
+        assistant.tool_uses = vec![
+            ToolInvocation::new(
+                "call-1",
+                "write_file",
+                serde_json::json!({ "file_path": "a.rs", "content": "fn main() {}" }),
+            )
+            .with_category(crate::ToolCategory::FileWrite)
+            .with_result(ToolResult::new("ok")),
+        ];
         assistant.file_mutations = vec![crate::FileMutation {
             path: "a.rs".into(),
             tool_id: Some("call-1".into()),
@@ -1628,14 +1608,8 @@ mod tests {
     }
 
     fn fw_tool(name: &str, id: &str, input: serde_json::Value) -> ToolInvocation {
-        ToolInvocation {
-            id: id.to_string(),
-            name: name.to_string(),
-            input,
-            result: None,
-            category: Some(ToolCategory::FileWrite),
-            background: None,
-        }
+        ToolInvocation::new(id.to_string(), name.to_string(), input)
+            .with_category(ToolCategory::FileWrite)
     }
 
     #[test]
@@ -1699,14 +1673,10 @@ mod tests {
     #[test]
     fn test_tool_use_non_filewrite_ignored() {
         let mut turn = base_turn("t1", Role::Assistant);
-        turn.tool_uses = vec![ToolInvocation {
-            id: "tu1".into(),
-            name: "Read".into(),
-            input: serde_json::json!({"file_path": "x.rs"}),
-            result: None,
-            category: Some(ToolCategory::FileRead),
-            background: None,
-        }];
+        turn.tool_uses = vec![
+            ToolInvocation::new("tu1", "Read", serde_json::json!({"file_path": "x.rs"}))
+                .with_category(ToolCategory::FileRead),
+        ];
         let view = view_with(vec![turn]);
         let path = derive_path(&view, &DeriveConfig::default());
         assert!(!path.steps[0].change.contains_key("x.rs"));
@@ -1894,17 +1864,11 @@ mod tests {
     #[test]
     fn test_tool_uses_included_when_enabled() {
         let mut turn = base_turn("t1", Role::Assistant);
-        turn.tool_uses = vec![ToolInvocation {
-            id: "tu1".into(),
-            name: "Read".into(),
-            input: serde_json::json!({}),
-            result: Some(ToolResult {
-                content: "x".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::FileRead),
-            background: None,
-        }];
+        turn.tool_uses = vec![
+            ToolInvocation::new("tu1", "Read", serde_json::json!({}))
+                .with_category(ToolCategory::FileRead)
+                .with_result(ToolResult::new("x")),
+        ];
         let view = view_with(vec![turn]);
         let path = derive_path(&view, &DeriveConfig::default());
         let sc = conv_change(&path.steps[0]);
@@ -1914,14 +1878,10 @@ mod tests {
     #[test]
     fn test_tool_uses_omitted_when_disabled() {
         let mut turn = base_turn("t1", Role::Assistant);
-        turn.tool_uses = vec![ToolInvocation {
-            id: "tu1".into(),
-            name: "Read".into(),
-            input: serde_json::json!({}),
-            result: None,
-            category: Some(ToolCategory::FileRead),
-            background: None,
-        }];
+        turn.tool_uses = vec![
+            ToolInvocation::new("tu1", "Read", serde_json::json!({}))
+                .with_category(ToolCategory::FileRead),
+        ];
         let view = view_with(vec![turn]);
         let cfg = DeriveConfig {
             include_tool_uses: false,

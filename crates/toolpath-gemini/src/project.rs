@@ -622,47 +622,13 @@ mod tests {
     }
 
     fn user_turn(id: &str, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::User,
-            timestamp: "2026-04-17T15:00:00Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+        Turn::new(id, Role::User, "2026-04-17T15:00:00Z").with_text(text)
     }
 
     fn assistant_turn(id: &str, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2026-04-17T15:00:01Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: Some("gemini-3-flash-preview".into()),
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+        Turn::new(id, Role::Assistant, "2026-04-17T15:00:01Z")
+            .with_text(text)
+            .with_model("gemini-3-flash-preview".to_string())
     }
 
     fn view_with(turns: Vec<Turn>) -> ConversationView {
@@ -766,17 +732,15 @@ mod tests {
     #[test]
     fn test_tool_call_with_success_result_wraps_into_function_response() {
         let mut t = assistant_turn("a1", "Reading.");
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc1".into(),
-            name: "read_file".into(),
-            input: serde_json::json!({"path": "src/main.rs"}),
-            result: Some(ToolResult {
-                content: "fn main(){}".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::FileRead),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new(
+                "tc1",
+                "read_file",
+                serde_json::json!({"path": "src/main.rs"}),
+            )
+            .with_category(ToolCategory::FileRead)
+            .with_result(ToolResult::new("fn main(){}")),
+        ];
         let convo = GeminiProjector::default()
             .project(&view_with(vec![t]))
             .unwrap();
@@ -797,17 +761,15 @@ mod tests {
     #[test]
     fn test_tool_call_with_error_result_sets_error_status() {
         let mut t = assistant_turn("a1", "");
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc1".into(),
-            name: "run_shell_command".into(),
-            input: serde_json::json!({"command": "nope"}),
-            result: Some(ToolResult {
-                content: "boom".into(),
-                is_error: true,
-            }),
-            category: Some(ToolCategory::Shell),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new(
+                "tc1",
+                "run_shell_command",
+                serde_json::json!({"command": "nope"}),
+            )
+            .with_category(ToolCategory::Shell)
+            .with_result(ToolResult::error("boom")),
+        ];
         let convo = GeminiProjector::default()
             .project(&view_with(vec![t]))
             .unwrap();
@@ -880,17 +842,11 @@ mod tests {
             cache_write_tokens: None,
             ..Default::default()
         });
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc1".into(),
-            name: "read_file".into(),
-            input: serde_json::json!({"path": "src/a.rs"}),
-            result: Some(ToolResult {
-                content: "fn a(){}".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::FileRead),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new("tc1", "read_file", serde_json::json!({"path": "src/a.rs"}))
+                .with_category(ToolCategory::FileRead)
+                .with_result(ToolResult::new("fn a(){}")),
+        ];
 
         let convo = GeminiProjector::default()
             .project(&view_with(vec![user_turn("u1", "Read src/a.rs"), t]))

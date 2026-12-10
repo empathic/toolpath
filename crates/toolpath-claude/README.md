@@ -208,8 +208,11 @@ is empty).
 and keeps the work running: every `Agent` delegation, a `SendMessage` that
 resumes a stopped subagent, `Bash` with `run_in_background` (or one that
 outran its timeout), `Monitor`, and an MCP call past its time limit. Each such
-call gets `ToolInvocation.background` (`Delegation` for a subagent, `Task`
-for the rest) with the receipt's id and time; its `finished` is filled from
+call gets one piece of work in `ToolInvocation.background` (`Delegation`
+for a subagent, `Task` for the rest) with the receipt's id and time. The
+field is a list, and a Claude Code call holds one piece or none: a receipt
+names one task, and a resumed subagent runs again on the call that resumed
+it. Its `finished` is filled from
 the `<task-notification>` that ends it (a user entry, or a `queued_command`
 attachment when the agent was busy), a `TaskStop`, a monitor's expiry, or a
 resume of the same subagent (which ends its earlier runs as `Ended` until a

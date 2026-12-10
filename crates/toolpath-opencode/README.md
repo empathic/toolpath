@@ -83,7 +83,9 @@ one write it can miss: a second write in the same millisecond, committed
 late), and a consumer that keeps the turns it is
 sent (`Turn`, `TurnUpdated`, `TurnRemoved`) holds what a whole read
 gives. Work a call leaves running is in `ToolInvocation.background`
-(`reports_background_work()` is `true`): background `task` runs in the
+(`reports_background_work()` is `true`; the field is a list, and an
+opencode call holds one piece of work or none, a tool part being one
+task, command or job): background `task` runs in the
 older schema; subagents, background shell commands and Code Mode
 scripts in the current one, each ended by the message opencode prompts
 the session with. See `docs/agents/formats/opencode.md`.

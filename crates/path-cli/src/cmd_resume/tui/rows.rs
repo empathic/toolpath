@@ -112,24 +112,10 @@ mod tests {
             items: turns
                 .iter()
                 .enumerate()
-                .map(|(n, (role, text, timestamp))| Turn {
-                    provider: None,
-                    id: format!("t{n}"),
-                    parent_id: n.checked_sub(1).map(|p| format!("t{p}")),
-                    group_id: None,
-                    role: role.clone(),
-                    timestamp: timestamp.to_string(),
-                    text: text.to_string(),
-                    thinking: None,
-                    thinking_signature: None,
-                    tool_uses: vec![],
-                    model: None,
-                    stop_reason: None,
-                    token_usage: None,
-                    attributed_token_usage: None,
-                    environment: None,
-                    delegations: vec![],
-                    file_mutations: vec![],
+                .map(|(n, (role, text, timestamp))| {
+                    Turn::new(format!("t{n}"), role.clone(), timestamp.to_string())
+                        .with_parent_id(n.checked_sub(1).map(|p| format!("t{p}")))
+                        .with_text(text.to_string())
                 })
                 .map(Item::Turn)
                 .collect(),

@@ -857,35 +857,13 @@ mod tests {
             id: "x".into(),
             ..Default::default()
         };
-        view.items.push(toolpath_convo::Item::Turn(Turn {
-            provider: None,
-            id: "a1".into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2026-07-01T00:00:00Z".into(),
-            text: String::new(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![ToolInvocation {
-                id: String::new(), // empty!
-                name: "bash".into(),
-                input: json!({"command": "ls"}),
-                result: Some(ToolResult {
-                    content: "out".into(),
-                    is_error: false,
-                }),
-                category: Some(ToolCategory::Shell),
-                background: None,
-            }],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: Vec::new(),
-            file_mutations: Vec::new(),
-        }));
+        view.items.push(toolpath_convo::Item::Turn(
+            Turn::new("a1", Role::Assistant, "2026-07-01T00:00:00Z").with_tool_uses(vec![
+                ToolInvocation::new("", "bash", json!({"command": "ls"}))
+                    .with_category(ToolCategory::Shell)
+                    .with_result(ToolResult::new("out")),
+            ]),
+        ));
         let session = CopilotProjector::new().project(&view).unwrap();
         // Collect toolCallId from the start + complete + the message's request.
         let mut ids: Vec<String> = Vec::new();
@@ -923,37 +901,15 @@ mod tests {
                 id: "x".into(),
                 ..Default::default()
             };
-            v.items.push(toolpath_convo::Item::Turn(Turn {
-                provider: None,
-                id: "a1".into(),
-                parent_id: None,
-                group_id: None,
-                role: Role::Assistant,
-                timestamp: "2026-07-01T00:00:00Z".into(),
-                text: String::new(),
-                thinking: None,
-                thinking_signature: None,
-                tool_uses: vec![tool],
-                model: None,
-                stop_reason: None,
-                token_usage: None,
-                attributed_token_usage: None,
-                environment: None,
-                delegations: Vec::new(),
-                file_mutations: Vec::new(),
-            }));
+            v.items.push(toolpath_convo::Item::Turn(
+                Turn::new("a1", Role::Assistant, "2026-07-01T00:00:00Z").with_tool_uses(vec![tool]),
+            ));
             v
         }
-        let base = |id: &str, name: &str, input| ToolInvocation {
-            id: id.into(),
-            name: name.into(),
-            input,
-            result: Some(ToolResult {
-                content: "done".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::FileWrite),
-            background: None,
+        let base = |id: &str, name: &str, input| {
+            ToolInvocation::new(id, name, input)
+                .with_category(ToolCategory::FileWrite)
+                .with_result(ToolResult::new("done"))
         };
         let find = |lines: &[EventLine], kind: &str, kv: &str| -> serde_json::Value {
             lines
@@ -1052,51 +1008,31 @@ mod tests {
         // with a flat markdown diff instead.
         use serde_json::json;
         use toolpath_convo::{ToolCategory, ToolInvocation, ToolResult};
-        let mk = |name: &str, cat, input| ToolInvocation {
-            id: format!("c-{name}"),
-            name: name.into(),
-            input,
-            result: Some(ToolResult {
-                content: "ok".into(),
-                is_error: false,
-            }),
-            category: Some(cat),
-            background: None,
+        let mk = |name: &str, cat, input| {
+            ToolInvocation::new(format!("c-{name}"), name, input)
+                .with_category(cat)
+                .with_result(ToolResult::new("ok"))
         };
         let mut view = ConversationView {
             id: "x".into(),
             ..Default::default()
         };
-        view.items.push(toolpath_convo::Item::Turn(Turn {
-            provider: None,
-            id: "a1".into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2026-07-01T00:00:00Z".into(),
-            text: "t".into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![
-                mk(
-                    "Edit",
-                    ToolCategory::FileWrite,
-                    json!({"file_path": "/p/a.md", "old_string": "x", "new_string": "y"}),
-                ),
-                mk(
-                    "Read",
-                    ToolCategory::FileRead,
-                    json!({"file_path": "/p/b.rs", "offset": 10, "limit": 5}),
-                ),
-            ],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: Vec::new(),
-            file_mutations: Vec::new(),
-        }));
+        view.items.push(toolpath_convo::Item::Turn(
+            Turn::new("a1", Role::Assistant, "2026-07-01T00:00:00Z")
+                .with_text("t")
+                .with_tool_uses(vec![
+                    mk(
+                        "Edit",
+                        ToolCategory::FileWrite,
+                        json!({"file_path": "/p/a.md", "old_string": "x", "new_string": "y"}),
+                    ),
+                    mk(
+                        "Read",
+                        ToolCategory::FileRead,
+                        json!({"file_path": "/p/b.rs", "offset": 10, "limit": 5}),
+                    ),
+                ]),
+        ));
         let session = CopilotProjector::new().project(&view).unwrap();
         let msg = session
             .lines
@@ -1136,35 +1072,13 @@ mod tests {
             provider_id: Some("codex".into()),
             ..Default::default()
         };
-        view.items.push(toolpath_convo::Item::Turn(Turn {
-            provider: None,
-            id: "a1".into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2026-07-01T00:00:00Z".into(),
-            text: String::new(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![ToolInvocation {
-                id: "c1".into(),
-                name: "shell".into(),
-                input: json!({"command": "ls"}),
-                result: Some(ToolResult {
-                    content: "out".into(),
-                    is_error: false,
-                }),
-                category: Some(ToolCategory::Shell),
-                background: None,
-            }],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: Vec::new(),
-            file_mutations: Vec::new(),
-        }));
+        view.items.push(toolpath_convo::Item::Turn(
+            Turn::new("a1", Role::Assistant, "2026-07-01T00:00:00Z").with_tool_uses(vec![
+                ToolInvocation::new("c1", "shell", json!({"command": "ls"}))
+                    .with_category(ToolCategory::Shell)
+                    .with_result(ToolResult::new("out")),
+            ]),
+        ));
         let projected = CopilotProjector::new().project(&view).unwrap();
         let back = to_view(&projected);
         assert_eq!(back.turns().next().unwrap().tool_uses[0].name, "bash");

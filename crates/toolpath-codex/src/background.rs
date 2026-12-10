@@ -310,14 +310,9 @@ impl Tracker {
         calls.push(call.to_string());
         vec![Effect::Launch {
             call: call.to_string(),
-            work: BackgroundWork {
-                id,
-                kind,
-                label: None,
-                started_at,
-                finished: None,
-                end_recording,
-            },
+            work: BackgroundWork::new(id, kind)
+                .with_started_at(started_at)
+                .with_end_recording(end_recording),
         }]
     }
 
@@ -333,11 +328,9 @@ impl Tracker {
             .into_iter()
             .map(|call| Effect::Finish {
                 call,
-                finish: BackgroundFinish {
-                    at,
-                    status: status.clone(),
-                    summary: summary.clone(),
-                },
+                finish: BackgroundFinish::new(status.clone())
+                    .with_at(at)
+                    .with_summary(summary.clone()),
             })
             .collect()
     }

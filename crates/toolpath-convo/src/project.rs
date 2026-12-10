@@ -226,25 +226,7 @@ mod tests {
     }
 
     fn make_turn(id: &str, role: Role, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role,
-            timestamp: "2026-01-01T00:00:00Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+        Turn::new(id, role, "2026-01-01T00:00:00Z").with_text(text)
     }
 
     fn view_with_turns() -> ConversationView {
@@ -407,45 +389,23 @@ mod tests {
             id: "s3".into(),
             started_at: None,
             last_activity: None,
-            items: vec![Item::Turn(Turn {
-                provider: None,
-                id: "t1".into(),
-                parent_id: None,
-                group_id: None,
-                role: Role::Assistant,
-                timestamp: "2026-01-01T00:00:00Z".into(),
-                text: "reading file".into(),
-                thinking: None,
-                thinking_signature: None,
-                tool_uses: vec![
-                    ToolInvocation {
-                        id: "u1".into(),
-                        name: "Read".into(),
-                        input: serde_json::json!({"file": "src/main.rs"}),
-                        result: Some(ToolResult {
-                            content: "fn main() {}".into(),
-                            is_error: false,
-                        }),
-                        category: None,
-                        background: None,
-                    },
-                    ToolInvocation {
-                        id: "u2".into(),
-                        name: "Bash".into(),
-                        input: serde_json::json!({"command": "cargo test"}),
-                        result: None,
-                        category: None,
-                        background: None,
-                    },
-                ],
-                model: None,
-                stop_reason: None,
-                token_usage: None,
-                attributed_token_usage: None,
-                environment: None,
-                delegations: vec![],
-                file_mutations: Vec::new(),
-            })],
+            items: vec![Item::Turn(
+                Turn::new("t1", Role::Assistant, "2026-01-01T00:00:00Z")
+                    .with_text("reading file")
+                    .with_tool_uses(vec![
+                        ToolInvocation::new(
+                            "u1",
+                            "Read",
+                            serde_json::json!({"file": "src/main.rs"}),
+                        )
+                        .with_result(ToolResult::new("fn main() {}")),
+                        ToolInvocation::new(
+                            "u2",
+                            "Bash",
+                            serde_json::json!({"command": "cargo test"}),
+                        ),
+                    ]),
+            )],
             total_usage: None,
             provider_id: None,
             files_changed: vec![],
@@ -485,56 +445,29 @@ mod tests {
             started_at: None,
             last_activity: None,
             items: vec![
-                Item::Turn(Turn {
-                    provider: None,
-                    id: "t1".into(),
-                    parent_id: None,
-                    group_id: None,
-                    role: Role::Assistant,
-                    timestamp: "2026-01-01T00:00:00Z".into(),
-                    text: "turn 1".into(),
-                    thinking: None,
-                    thinking_signature: None,
-                    tool_uses: vec![],
-                    model: None,
-                    stop_reason: None,
-                    token_usage: Some(TokenUsage {
-                        input_tokens: Some(100),
-                        output_tokens: Some(50),
-                        cache_read_tokens: None,
-                        cache_write_tokens: None,
-                        ..Default::default()
-                    }),
-                    attributed_token_usage: None,
-                    environment: None,
-                    delegations: vec![],
-                    file_mutations: Vec::new(),
-                }),
-                Item::Turn(Turn {
-                    provider: None,
-                    id: "t2".into(),
-                    parent_id: Some("t1".into()),
-                    group_id: None,
-                    role: Role::Assistant,
-                    timestamp: "2026-01-01T00:00:01Z".into(),
-                    text: "turn 2".into(),
-                    thinking: None,
-                    thinking_signature: None,
-                    tool_uses: vec![],
-                    model: None,
-                    stop_reason: None,
-                    token_usage: Some(TokenUsage {
-                        input_tokens: Some(200),
-                        output_tokens: Some(75),
-                        cache_read_tokens: None,
-                        cache_write_tokens: None,
-                        ..Default::default()
-                    }),
-                    attributed_token_usage: None,
-                    environment: None,
-                    delegations: vec![],
-                    file_mutations: Vec::new(),
-                }),
+                Item::Turn(
+                    Turn::new("t1", Role::Assistant, "2026-01-01T00:00:00Z")
+                        .with_text("turn 1")
+                        .with_token_usage(TokenUsage {
+                            input_tokens: Some(100),
+                            output_tokens: Some(50),
+                            cache_read_tokens: None,
+                            cache_write_tokens: None,
+                            ..Default::default()
+                        }),
+                ),
+                Item::Turn(
+                    Turn::new("t2", Role::Assistant, "2026-01-01T00:00:01Z")
+                        .with_parent_id("t1".to_string())
+                        .with_text("turn 2")
+                        .with_token_usage(TokenUsage {
+                            input_tokens: Some(200),
+                            output_tokens: Some(75),
+                            cache_read_tokens: None,
+                            cache_write_tokens: None,
+                            ..Default::default()
+                        }),
+                ),
             ],
             total_usage: None,
             provider_id: None,

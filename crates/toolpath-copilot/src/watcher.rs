@@ -62,6 +62,7 @@ const EVENTS_FILE: &str = "events.jsonl";
 ///         WatcherEvent::Turn(t) | WatcherEvent::TurnUpdated(t) => println!("{}: {}", t.id, t.text),
 ///         WatcherEvent::TurnRemoved(id) => println!("removed {id}"),
 ///         WatcherEvent::Progress { kind, .. } => println!("{kind}"),
+///         _ => {}
 ///     }
 /// }
 /// ```
@@ -147,6 +148,11 @@ impl ConversationWatcher {
     pub fn poll(&mut self) -> Result<Vec<WatcherEvent>> {
         let mut events = Vec::new();
         self.read(Some(&mut events))?;
+        // Every turn names the session it was read from, as a whole read
+        // names it (its directory's id).
+        for event in &mut events {
+            event.stamp_session_id(&self.session_id);
+        }
         Ok(events)
     }
 
@@ -398,6 +404,7 @@ mod tests {
                 WatcherEvent::TurnUpdated(t) => Some(("updated", t.id.clone())),
                 WatcherEvent::TurnRemoved(id) => Some(("removed", id.clone())),
                 WatcherEvent::Progress { .. } => None,
+                _ => None,
             })
             .collect()
     }

@@ -186,10 +186,7 @@ fn project_view(
         let turn = if parent == turn.parent_id.as_deref() {
             Cow::Borrowed(turn)
         } else {
-            Cow::Owned(Turn {
-                parent_id: parent.map(str::to_string),
-                ..turn.clone()
-            })
+            Cow::Owned(turn.clone().with_parent_id(parent.map(str::to_string)))
         };
         let pi = pi_extras(&turn).cloned().unwrap_or_default();
         let before = entries.len();
@@ -681,53 +678,21 @@ mod tests {
     use toolpath_convo::{TokenUsage, ToolCategory, ToolInvocation, ToolResult};
 
     fn user_turn(id: &str, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::User,
-            timestamp: "2026-04-16T10:00:00Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+        Turn::new(id, Role::User, "2026-04-16T10:00:00Z").with_text(text)
     }
 
     fn assistant_turn(id: &str, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2026-04-16T10:00:01Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: Some("claude-sonnet-4-5".into()),
-            stop_reason: Some("stop".into()),
-            token_usage: Some(TokenUsage {
+        Turn::new(id, Role::Assistant, "2026-04-16T10:00:01Z")
+            .with_text(text)
+            .with_model("claude-sonnet-4-5".to_string())
+            .with_stop_reason("stop".to_string())
+            .with_token_usage(TokenUsage {
                 input_tokens: Some(100),
                 output_tokens: Some(50),
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 ..Default::default()
-            }),
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+            })
     }
 
     fn view_with(turns: Vec<Turn>) -> ConversationView {
@@ -778,17 +743,11 @@ mod tests {
     #[test]
     fn test_assistant_turn_with_tool_call_and_result() {
         let mut t = assistant_turn("a1", "I'll read it.");
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc1".into(),
-            name: "read".into(),
-            input: serde_json::json!({"path": "x.rs"}),
-            result: Some(ToolResult {
-                content: "fn main(){}".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::FileRead),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new("tc1", "read", serde_json::json!({"path": "x.rs"}))
+                .with_category(ToolCategory::FileRead)
+                .with_result(ToolResult::new("fn main(){}")),
+        ];
         let session = PiProjector::default().project(&view_with(vec![t])).unwrap();
         // session header + assistant + tool-result = 3 entries
         assert_eq!(session.entries.len(), 3);
@@ -839,17 +798,11 @@ mod tests {
         // ancestry, so a2 must be parented to the synthesized tool-result
         // entry, not to a1, or that result (and a1's whole line) drops off.
         let mut a1 = assistant_turn("a1", "reading");
-        a1.tool_uses = vec![ToolInvocation {
-            id: "tc1".into(),
-            name: "read".into(),
-            input: serde_json::json!({"path": "x.rs"}),
-            result: Some(ToolResult {
-                content: "fn main(){}".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::FileRead),
-            background: None,
-        }];
+        a1.tool_uses = vec![
+            ToolInvocation::new("tc1", "read", serde_json::json!({"path": "x.rs"}))
+                .with_category(ToolCategory::FileRead)
+                .with_result(ToolResult::new("fn main(){}")),
+        ];
         let mut a2 = assistant_turn("a2", "done");
         a2.parent_id = Some("a1".into());
         let session = PiProjector::default()
@@ -867,14 +820,10 @@ mod tests {
         // Claude's `Bash` should land as Pi's `bash` because the category
         // routes it through `native_name(Shell, _)`.
         let mut t = assistant_turn("a1", "");
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc1".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({"command": "ls"}),
-            result: None,
-            category: Some(ToolCategory::Shell),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new("tc1", "Bash", serde_json::json!({"command": "ls"}))
+                .with_category(ToolCategory::Shell),
+        ];
         let session = PiProjector::default().project(&view_with(vec![t])).unwrap();
         match &session.entries[1] {
             Entry::Message {

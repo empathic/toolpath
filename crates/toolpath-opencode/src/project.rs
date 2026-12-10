@@ -840,47 +840,14 @@ mod tests {
     use toolpath_convo::{ToolCategory, ToolInvocation, ToolResult};
 
     fn user_turn(text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: "u1".into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::User,
-            timestamp: "2026-04-21T12:00:00.000Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+        Turn::new("u1", Role::User, "2026-04-21T12:00:00.000Z").with_text(text)
     }
 
     fn assistant_turn(text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: "a1".into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2026-04-21T12:00:01.000Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: Some("claude-sonnet-4-6".into()),
-            stop_reason: Some("stop".into()),
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+        Turn::new("a1", Role::Assistant, "2026-04-21T12:00:01.000Z")
+            .with_text(text)
+            .with_model("claude-sonnet-4-6".to_string())
+            .with_stop_reason("stop".to_string())
     }
 
     fn view_with(turns: Vec<Turn>) -> ConversationView {
@@ -935,17 +902,11 @@ mod tests {
     #[test]
     fn tool_call_lands_as_tool_part() {
         let mut t = assistant_turn("");
-        t.tool_uses = vec![ToolInvocation {
-            id: "call_x".into(),
-            name: "Bash".into(),
-            input: json!({"command": "ls"}),
-            result: Some(ToolResult {
-                content: "out\n".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::Shell),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new("call_x", "Bash", json!({"command": "ls"}))
+                .with_category(ToolCategory::Shell)
+                .with_result(ToolResult::new("out\n")),
+        ];
         let s = OpencodeProjector::default()
             .project(&view_with(vec![t]))
             .unwrap();
@@ -974,17 +935,11 @@ mod tests {
     #[test]
     fn errored_tool_use_produces_error_state() {
         let mut t = assistant_turn("");
-        t.tool_uses = vec![ToolInvocation {
-            id: "c".into(),
-            name: "bash".into(),
-            input: json!({"command": "false"}),
-            result: Some(ToolResult {
-                content: "exit 1".into(),
-                is_error: true,
-            }),
-            category: Some(ToolCategory::Shell),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new("c", "bash", json!({"command": "false"}))
+                .with_category(ToolCategory::Shell)
+                .with_result(ToolResult::error("exit 1")),
+        ];
         let s = OpencodeProjector::default()
             .project(&view_with(vec![t]))
             .unwrap();
@@ -1002,14 +957,14 @@ mod tests {
     #[test]
     fn foreign_tool_name_remaps_via_category() {
         let mut t = assistant_turn("");
-        t.tool_uses = vec![ToolInvocation {
-            id: "c".into(),
-            name: "Edit".into(),
-            input: json!({"file_path": "x.rs", "old_string": "a", "new_string": "b"}),
-            result: None,
-            category: Some(ToolCategory::FileWrite),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new(
+                "c",
+                "Edit",
+                json!({"file_path": "x.rs", "old_string": "a", "new_string": "b"}),
+            )
+            .with_category(ToolCategory::FileWrite),
+        ];
         let s = OpencodeProjector::default()
             .project(&view_with(vec![t]))
             .unwrap();

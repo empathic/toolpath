@@ -570,15 +570,15 @@ impl Builder {
             };
             match effect {
                 Effect::Launch { mut work, .. } => {
-                    if inv.background.is_none() {
+                    if inv.background.is_empty() {
                         work.label = work
                             .label
                             .or_else(|| crate::background::label_for(&inv.name, &inv.input));
-                        inv.background = Some(work);
+                        inv.background.push(work);
                     }
                 }
                 Effect::Finish { finish, .. } => {
-                    if let Some(work) = inv.background.as_mut()
+                    if let Some(work) = inv.background.first_mut()
                         && work.finished.is_none()
                     {
                         work.finished = Some(finish);
@@ -598,14 +598,7 @@ impl Builder {
         input: Value,
     ) -> Option<Pushed> {
         let category = tool_category(&name);
-        let invocation = ToolInvocation {
-            id: call_id.clone(),
-            name,
-            input,
-            result: None,
-            category,
-            background: None,
-        };
+        let invocation = ToolInvocation::new(call_id.clone(), name, input).with_category(category);
 
         let (turn_idx, tool_idx, pushed) = match self.last_assistant_turn_index() {
             Some(idx) if self.kept[idx] => {
@@ -652,10 +645,7 @@ impl Builder {
                     Some(existing) => format!("{}\n{}", existing.content, output),
                     None => output.to_string(),
                 };
-                inv.result = Some(ToolResult {
-                    content: merged,
-                    is_error: is_error || prior_error,
-                });
+                inv.result = Some(ToolResult::new(merged).with_is_error(is_error || prior_error));
             }
         }
     }
@@ -683,10 +673,7 @@ impl Builder {
                     } else {
                         format!("(exit {})", exec.exit_code.unwrap_or_default())
                     };
-                    inv.result = Some(ToolResult {
-                        content: body,
-                        is_error,
-                    });
+                    inv.result = Some(ToolResult::new(body).with_is_error(is_error));
                 } else if is_error && let Some(r) = inv.result.as_mut() {
                     r.is_error = true;
                 }
@@ -821,9 +808,10 @@ impl Builder {
         {
             return true;
         }
-        self.turns[idx].tool_uses.iter().any(|call| {
-            call.result.is_none() || call.background.as_ref().is_some_and(|w| w.may_be_running())
-        })
+        self.turns[idx]
+            .tool_uses
+            .iter()
+            .any(|call| call.result.is_none() || call.may_have_running_background())
     }
 
     /// Let go of the turn at `idx`, which no line in its round or a later
@@ -1043,29 +1031,18 @@ fn message_to_turn(
         vcs_revision: None,
     });
 
-    Turn {
-        provider: None,
-        id: msg.id.clone().unwrap_or_default(),
-        parent_id: None,
-        group_id: None,
-        role: role.clone(),
-        timestamp: timestamp.to_string(),
-        text,
-        thinking: None,
-        thinking_signature: None,
-        tool_uses: Vec::new(),
-        model: if role == Role::Assistant {
-            model.map(str::to_string)
-        } else {
-            None
-        },
-        stop_reason: None,
-        token_usage: None,
-        attributed_token_usage: None,
-        environment,
-        delegations: Vec::new(),
-        file_mutations: Vec::new(),
-    }
+    Turn::new(
+        msg.id.clone().unwrap_or_default(),
+        role.clone(),
+        timestamp.to_string(),
+    )
+    .with_text(text)
+    .with_model(if role == Role::Assistant {
+        model.map(str::to_string)
+    } else {
+        None
+    })
+    .with_environment(environment)
 }
 
 fn synthetic_assistant_turn(
@@ -1073,29 +1050,17 @@ fn synthetic_assistant_turn(
     working_dir: Option<&str>,
     model: Option<&str>,
 ) -> Turn {
-    Turn {
-        provider: None,
-        id: format!("synth-{}", timestamp),
-        parent_id: None,
-        group_id: None,
-        role: Role::Assistant,
-        timestamp: timestamp.to_string(),
-        text: String::new(),
-        thinking: None,
-        thinking_signature: None,
-        tool_uses: Vec::new(),
-        model: model.map(str::to_string),
-        stop_reason: None,
-        token_usage: None,
-        attributed_token_usage: None,
-        environment: working_dir.map(|wd| EnvironmentSnapshot {
-            working_dir: Some(wd.to_string()),
-            vcs_branch: None,
-            vcs_revision: None,
-        }),
-        delegations: Vec::new(),
-        file_mutations: Vec::new(),
-    }
+    Turn::new(
+        format!("synth-{}", timestamp),
+        Role::Assistant,
+        timestamp.to_string(),
+    )
+    .with_model(model.map(str::to_string))
+    .with_environment(working_dir.map(|wd| EnvironmentSnapshot {
+        working_dir: Some(wd.to_string()),
+        vcs_branch: None,
+        vcs_revision: None,
+    }))
 }
 
 /// Component-wise `acc += delta`, treating `None` as 0 on the addend.
@@ -1249,15 +1214,11 @@ impl ConversationProvider for CodexConvo {
             .io
             .read_metadata(path)
             .map_err(|e| ConvoError::Provider(e.to_string()))?;
-        Ok(ConversationMeta {
-            id: meta.id,
-            started_at: meta.started_at,
-            last_activity: meta.last_activity,
-            message_count: meta.line_count,
-            file_path: Some(meta.file_path),
-            predecessor: None,
-            successor: None,
-        })
+        Ok(ConversationMeta::new(meta.id)
+            .with_started_at(meta.started_at)
+            .with_last_activity(meta.last_activity)
+            .with_message_count(meta.line_count)
+            .with_file_path(Some(meta.file_path)))
     }
 
     fn list_metadata(&self, _project: &str) -> toolpath_convo::Result<Vec<ConversationMeta>> {
@@ -1266,14 +1227,12 @@ impl ConversationProvider for CodexConvo {
             .map_err(|e| ConvoError::Provider(e.to_string()))?;
         Ok(metas
             .into_iter()
-            .map(|m| ConversationMeta {
-                id: m.id,
-                started_at: m.started_at,
-                last_activity: m.last_activity,
-                message_count: m.line_count,
-                file_path: Some(m.file_path),
-                predecessor: None,
-                successor: None,
+            .map(|m| {
+                ConversationMeta::new(m.id)
+                    .with_started_at(m.started_at)
+                    .with_last_activity(m.last_activity)
+                    .with_message_count(m.line_count)
+                    .with_file_path(Some(m.file_path))
             })
             .collect())
     }

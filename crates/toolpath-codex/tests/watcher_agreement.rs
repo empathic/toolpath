@@ -46,6 +46,7 @@ impl Consumer {
                     continue;
                 }
                 WatcherEvent::Progress { .. } => continue,
+                _ => continue,
             };
             match self.turns.iter_mut().find(|t| t.id == turn.id) {
                 Some(held) => *held = turn,
@@ -191,10 +192,10 @@ fn background_work_reads_launches_and_ends() {
     let calls: Vec<_> = view.turns().flat_map(|t| &t.tool_uses).collect();
     for id in ["call_follow", "call_mail", "call_wait1", "call_wait2"] {
         let call = calls.iter().find(|c| c.id == id).unwrap();
-        assert!(call.background.is_none(), "{id}");
+        assert!(call.background.is_empty(), "{id}");
     }
     let cell = calls.iter().find(|c| c.id == "call_cell").unwrap();
-    let cell = cell.background.as_ref().unwrap();
+    let cell = cell.background.first().unwrap();
     assert_eq!(
         cell.label.as_deref(),
         Some("text(await tools.exec_command({cmd:'cargo test --release'}))")

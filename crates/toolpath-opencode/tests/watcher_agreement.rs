@@ -330,6 +330,7 @@ impl Consumer {
                         .collect();
                 }
                 WatcherEvent::Progress { kind, .. } => self.progress.push(kind),
+                _ => {}
             }
         }
     }
@@ -397,7 +398,7 @@ fn a_watcher_agrees_with_a_whole_read_after_every_write() {
     let whole = store.whole();
     let calls: Vec<_> = whole.iter().flat_map(|t| &t.tool_uses).collect();
     let first = calls.iter().find(|c| c.id == "call_task").unwrap();
-    let work = first.background.as_ref().expect("launched");
+    let work = first.background.first().expect("launched");
     assert_eq!(work.id, "ses_child");
     let end = work.finished.as_ref().expect("ended");
     assert_eq!(end.status, BackgroundStatus::Completed);
@@ -409,7 +410,7 @@ fn a_watcher_agrees_with_a_whole_read_after_every_write() {
     assert_eq!(
         second
             .background
-            .as_ref()
+            .first()
             .unwrap()
             .finished
             .as_ref()
@@ -421,7 +422,7 @@ fn a_watcher_agrees_with_a_whole_read_after_every_write() {
         calls
             .iter()
             .filter(|c| c.id != "call_task" && c.id != "call_task2")
-            .all(|c| c.background.is_none())
+            .all(|c| c.background.is_empty())
     );
     let msg4 = whole.iter().find(|t| t.id == "msg_04").unwrap();
     assert!(
@@ -459,7 +460,7 @@ fn a_watcher_reports_a_background_end_on_the_turn_that_launched_it() {
         panic!("one update, got {events:?}");
     };
     assert_eq!(launcher.id, "msg_02");
-    let work = launcher.tool_uses[1].background.as_ref().unwrap();
+    let work = launcher.tool_uses[1].background.first().unwrap();
     assert_eq!(
         work.finished.as_ref().map(|f| &f.status),
         Some(&BackgroundStatus::Completed)

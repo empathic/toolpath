@@ -214,6 +214,7 @@ impl Consumer {
                     continue;
                 }
                 WatcherEvent::Progress { .. } => continue,
+                _ => continue,
             };
             if is_update {
                 updated += 1;

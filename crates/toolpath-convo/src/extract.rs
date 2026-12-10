@@ -33,6 +33,12 @@ use crate::{
 /// path). Structural changes with types `conversation.init`,
 /// `conversation.append`, and `tool.invoke` are recognized; everything else
 /// is silently skipped.
+///
+/// Every top-level turn carries [`Turn::session_id`]: the view's id (the
+/// `conversation.init` session id, or the session in an append's artifact
+/// key), as a provider's whole read stamps it
+/// ([`ConversationView::stamp_session_ids`]). A path that names no session
+/// leaves it `None`, never `Some("")`.
 pub fn extract_conversation(path: &Path) -> ConversationView {
     let mut view = ConversationView::default();
 
@@ -269,6 +275,12 @@ pub fn extract_conversation(path: &Path) -> ConversationView {
             .map(|dt| dt.with_timezone(&chrono::Utc));
     }
 
+    // Every turn names its conversation, as a provider's whole read does;
+    // an empty id names none.
+    if !view.id.is_empty() {
+        view.stamp_session_ids();
+    }
+
     view
 }
 
@@ -352,25 +364,23 @@ fn build_turn(step: &Step, extra: &HashMap<String, serde_json::Value>) -> Turn {
         .get("attributed_token_usage")
         .and_then(|v| serde_json::from_value::<TokenUsage>(v.clone()).ok());
 
-    Turn {
-        id: base_id(&step.step.id).to_string(),
-        parent_id,
-        group_id,
+    Turn::new(
+        base_id(&step.step.id).to_string(),
         role,
-        timestamp: step.step.timestamp.clone(),
-        text,
-        thinking,
-        thinking_signature,
-        tool_uses,
-        model,
-        provider: None,
-        stop_reason,
-        token_usage,
-        attributed_token_usage,
-        environment,
-        delegations,
-        file_mutations: Vec::new(),
-    }
+        step.step.timestamp.clone(),
+    )
+    .with_parent_id(parent_id)
+    .with_group_id(group_id)
+    .with_text(text)
+    .with_thinking(thinking)
+    .with_thinking_signature(thinking_signature)
+    .with_tool_uses(tool_uses)
+    .with_model(model)
+    .with_stop_reason(stop_reason)
+    .with_token_usage(token_usage)
+    .with_attributed_token_usage(attributed_token_usage)
+    .with_environment(environment)
+    .with_delegations(delegations)
 }
 
 /// Build `Turn.environment` by preferring a nested `environment` object
@@ -418,14 +428,11 @@ fn build_inline_tool_uses(extra: &HashMap<String, serde_json::Value>) -> Vec<Too
             let result = obj
                 .get("result")
                 .and_then(|v| serde_json::from_value::<ToolResult>(v.clone()).ok());
-            Some(ToolInvocation {
-                id,
-                name,
-                input,
-                result,
-                category,
-                background: None,
-            })
+            Some(
+                ToolInvocation::new(id, name, input)
+                    .with_category(category)
+                    .with_result(result),
+            )
         })
         .collect()
 }
@@ -501,21 +508,14 @@ fn build_tool_invocation(extra: &HashMap<String, serde_json::Value>) -> ToolInvo
         .unwrap_or(false);
 
     let result_content = extra.get("result").and_then(|v| v.as_str());
-    let result = result_content.map(|content| ToolResult {
-        content: content.to_string(),
-        is_error,
-    });
+    let result =
+        result_content.map(|content| ToolResult::new(content.to_string()).with_is_error(is_error));
 
     let category = parse_category(extra.get("category"));
 
-    ToolInvocation {
-        id,
-        name,
-        input,
-        result,
-        category,
-        background: None,
-    }
+    ToolInvocation::new(id, name, input)
+        .with_category(category)
+        .with_result(result)
 }
 
 fn parse_category(value: Option<&serde_json::Value>) -> Option<ToolCategory> {
@@ -749,6 +749,67 @@ mod tests {
         assert_eq!(turns[1].role, Role::Assistant);
         assert_eq!(turns[1].text, "I'll fix that.");
         assert_eq!(turns[1].model.as_deref(), Some("claude-opus-4-6"));
+    }
+
+    #[test]
+    fn test_every_turn_carries_the_session_id_of_the_init() {
+        let append = |id: &str, parent: Vec<&str>, key: &str, role: &str| {
+            make_step(
+                id,
+                "human:alex",
+                "2026-01-01T00:00:01Z",
+                parent,
+                vec![(
+                    key,
+                    "conversation.append",
+                    extras(&[
+                        ("role", serde_json::json!(role)),
+                        ("text", serde_json::json!("hi")),
+                    ]),
+                )],
+            )
+        };
+        let path = make_path(vec![
+            make_step(
+                "step-001",
+                "tool:claude-code",
+                "2026-01-01T00:00:00Z",
+                vec![],
+                vec![(
+                    "agent://claude-code/sess-1",
+                    "conversation.init",
+                    HashMap::new(),
+                )],
+            ),
+            append(
+                "step-002",
+                vec!["step-001"],
+                "agent://claude-code/sess-1",
+                "user",
+            ),
+            append(
+                "step-003",
+                vec!["step-002"],
+                "agent://claude-code/sess-1",
+                "assistant",
+            ),
+        ]);
+        let view = extract_conversation(&path);
+        assert_eq!(view.turns().count(), 2);
+        assert!(
+            view.turns()
+                .all(|t| t.session_id.as_deref() == Some("sess-1"))
+        );
+
+        // A path that names no session: no turn says it is of one.
+        let path = make_path(vec![
+            append("step-001", vec![], "conversation", "user"),
+            append("step-002", vec!["step-001"], "conversation", "assistant"),
+        ]);
+        let view = extract_conversation(&path);
+        assert!(view.id.is_empty());
+        assert_eq!(view.turns().count(), 2);
+        assert!(view.turns().all(|t| t.session_id.is_none()));
     }
 
     #[test]
@@ -1372,25 +1433,9 @@ mod tests {
     }
 
     fn bare_turn(id: &str, parent_id: Option<&str>, role: Role, timestamp: &str) -> Turn {
-        Turn {
-            id: id.into(),
-            parent_id: parent_id.map(|s| s.into()),
-            role,
-            timestamp: timestamp.into(),
-            text: "text".into(),
-            thinking: None,
-            thinking_signature: None,
-            provider: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: vec![],
-            group_id: None,
-            attributed_token_usage: None,
-        }
+        Turn::new(id, role, timestamp)
+            .with_parent_id(parent_id.map(|s| s.into()))
+            .with_text("text")
     }
 
     fn bare_event(id: &str, event_type: &str, timestamp: &str) -> ConversationEvent {

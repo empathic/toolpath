@@ -132,8 +132,9 @@ sub-agent turns empty because they live in separate session files).
 ### Background work
 
 Delegation is synchronous, so a `task` call is never left running. A
-background `run_shell_command` is: its launch is
-`ToolInvocation.background` (id = the PID), ended by the CLI's
+background `run_shell_command` is: its launch is the one piece of work
+in `ToolInvocation.background` (a list; a result names one PID, so a
+Gemini call holds one piece or none) (id = the PID), ended by the CLI's
 `[Background command completed …]` note when the user's settings make it
 write one (`reports_background_work()` is `true`). Its `end_recording` is
 `Recorded` when the chat holds a completion note outside an assistant

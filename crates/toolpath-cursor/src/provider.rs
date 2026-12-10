@@ -325,27 +325,32 @@ pub fn session_to_view(session: &CursorSession) -> ConversationView {
         .last_activity()
         .or_else(|| session.bubbles.last().and_then(|b| b.created_at_utc()));
 
-    ConversationView {
-        id: session.id().to_string(),
-        started_at,
-        last_activity,
-        items: turns.into_iter().map(Item::Turn).collect(),
-        total_usage: total_usage_set.then_some(total_usage),
-        provider_id: Some(PROVIDER_ID.to_string()),
-        files_changed: files_changed_order,
-        session_ids: vec![session.id().to_string()],
-        base: Some(SessionBase {
-            working_dir: session
-                .workspace_path()
-                .map(|p| p.to_string_lossy().into_owned()),
-            vcs_revision: None,
-            vcs_branch: None,
-            vcs_remote: None,
-        }),
-        producer: Some(ProducerInfo {
-            name: PROVIDER_ID.into(),
-            version: session.data.agent_backend.clone(),
-        }),
+    {
+        let mut view = ConversationView {
+            id: session.id().to_string(),
+            started_at,
+            last_activity,
+            items: turns.into_iter().map(Item::Turn).collect(),
+            total_usage: total_usage_set.then_some(total_usage),
+            provider_id: Some(PROVIDER_ID.to_string()),
+            files_changed: files_changed_order,
+            session_ids: vec![session.id().to_string()],
+            base: Some(SessionBase {
+                working_dir: session
+                    .workspace_path()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                vcs_revision: None,
+                vcs_branch: None,
+                vcs_remote: None,
+            }),
+            producer: Some(ProducerInfo {
+                name: PROVIDER_ID.into(),
+                version: session.data.agent_backend.clone(),
+            }),
+        };
+        // Every turn names the session it was read from.
+        view.stamp_session_ids();
+        view
     }
 }
 
@@ -449,25 +454,8 @@ impl Placed {
                 index,
                 text,
                 timestamp,
-            } => Turn {
-                provider: None,
-                id: format!("system-{index}"),
-                parent_id: None,
-                group_id: None,
-                role: Role::System,
-                timestamp: timestamp.clone(),
-                text: text.clone(),
-                thinking: None,
-                thinking_signature: None,
-                tool_uses: Vec::new(),
-                model: None,
-                stop_reason: None,
-                token_usage: None,
-                attributed_token_usage: None,
-                environment: None,
-                delegations: Vec::new(),
-                file_mutations: Vec::new(),
-            },
+            } => Turn::new(format!("system-{index}"), Role::System, timestamp.clone())
+                .with_text(text.clone()),
         }
     }
 }
@@ -580,25 +568,14 @@ impl Render<'_> {
 
     fn user_turn(&self, bubble: &Bubble, parent: Option<&str>) -> Turn {
         let environment = self.environment();
-        Turn {
-            provider: None,
-            id: bubble.bubble_id.clone(),
-            parent_id: parent.map(str::to_string),
-            group_id: None,
-            role: Role::User,
-            timestamp: bubble.created_at.clone().unwrap_or_default(),
-            text: bubble.text.clone(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: Vec::new(),
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment,
-            delegations: Vec::new(),
-            file_mutations: Vec::new(),
-        }
+        Turn::new(
+            bubble.bubble_id.clone(),
+            Role::User,
+            bubble.created_at.clone().unwrap_or_default(),
+        )
+        .with_parent_id(parent.map(str::to_string))
+        .with_text(bubble.text.clone())
+        .with_environment(environment)
     }
 
     fn assistant_turn(&self, bubble: &Bubble, parent: Option<&str>) -> Turn {
@@ -681,25 +658,21 @@ impl Render<'_> {
             .filter_map(ToolInvocation::as_delegation)
             .collect();
 
-        Turn {
-            provider: None,
-            id: bubble.bubble_id.clone(),
-            parent_id: parent.map(str::to_string),
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: bubble.created_at.clone().unwrap_or_default(),
-            text: bubble.text.clone(),
-            thinking,
-            thinking_signature,
-            tool_uses,
-            model,
-            stop_reason: None,
-            token_usage,
-            attributed_token_usage: None,
-            environment,
-            delegations,
-            file_mutations,
-        }
+        Turn::new(
+            bubble.bubble_id.clone(),
+            Role::Assistant,
+            bubble.created_at.clone().unwrap_or_default(),
+        )
+        .with_parent_id(parent.map(str::to_string))
+        .with_text(bubble.text.clone())
+        .with_thinking(thinking)
+        .with_thinking_signature(thinking_signature)
+        .with_tool_uses(tool_uses)
+        .with_model(model)
+        .with_token_usage(token_usage)
+        .with_environment(environment)
+        .with_delegations(delegations)
+        .with_file_mutations(file_mutations)
     }
 
     fn to_invocation(&self, tf: &ToolFormerData) -> ToolInvocation {
@@ -733,30 +706,18 @@ impl Render<'_> {
             }
         }
         let result = match (tf.is_completed(), tf.parse_result().ok().flatten()) {
-            (true, Some(v)) => Some(ToolResult {
-                content: result_to_text(tf, &v),
-                is_error: false,
-            }),
+            (true, Some(v)) => Some(ToolResult::new(result_to_text(tf, &v))),
             // Server may emit a result on `running` too; treat any
             // present non-null result as the tool's output.
-            (false, Some(v)) if !tf.is_error() => Some(ToolResult {
-                content: result_to_text(tf, &v),
-                is_error: false,
-            }),
-            (false, _) if tf.is_error() => Some(ToolResult {
-                content: format!("tool {} errored", tf.name),
-                is_error: true,
-            }),
+            (false, Some(v)) if !tf.is_error() => Some(ToolResult::new(result_to_text(tf, &v))),
+            (false, _) if tf.is_error() => {
+                Some(ToolResult::error(format!("tool {} errored", tf.name)))
+            }
             _ => None,
         };
-        ToolInvocation {
-            id: tf.tool_call_id.clone(),
-            name: tf.name.clone(),
-            input,
-            result,
-            category: tool_category(tf.tool, &tf.name),
-            background: None,
-        }
+        ToolInvocation::new(tf.tool_call_id.clone(), tf.name.clone(), input)
+            .with_category(tool_category(tf.tool, &tf.name))
+            .with_result(result)
     }
 
     fn file_mutation_for_edit(&self, tf: &ToolFormerData, tool_id: &str) -> Option<FileMutation> {
@@ -915,15 +876,11 @@ impl ConversationProvider for CursorConvo {
             .io
             .read_session_metadata(conversation_id)
             .map_err(|e| ConvoTraitError::Provider(e.to_string()))?;
-        Ok(ConversationMeta {
-            id: m.id,
-            started_at: m.started_at,
-            last_activity: m.last_activity,
-            message_count: m.message_count,
-            file_path: m.workspace_path,
-            predecessor: None,
-            successor: None,
-        })
+        Ok(ConversationMeta::new(m.id)
+            .with_started_at(m.started_at)
+            .with_last_activity(m.last_activity)
+            .with_message_count(m.message_count)
+            .with_file_path(m.workspace_path))
     }
 
     fn list_metadata(&self, _project: &str) -> toolpath_convo::Result<Vec<ConversationMeta>> {
@@ -932,14 +889,12 @@ impl ConversationProvider for CursorConvo {
             .map_err(|e| ConvoTraitError::Provider(e.to_string()))?;
         Ok(metas
             .into_iter()
-            .map(|m| ConversationMeta {
-                id: m.id,
-                started_at: m.started_at,
-                last_activity: m.last_activity,
-                message_count: m.message_count,
-                file_path: m.workspace_path,
-                predecessor: None,
-                successor: None,
+            .map(|m| {
+                ConversationMeta::new(m.id)
+                    .with_started_at(m.started_at)
+                    .with_last_activity(m.last_activity)
+                    .with_message_count(m.message_count)
+                    .with_file_path(m.workspace_path)
             })
             .collect())
     }

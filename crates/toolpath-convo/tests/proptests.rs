@@ -22,25 +22,9 @@ use toolpath_convo::{
 };
 
 fn turn(id: &str, parent: Option<&str>, role: Role, text: &str) -> Turn {
-    Turn {
-        id: id.into(),
-        parent_id: parent.map(Into::into),
-        group_id: None,
-        role,
-        timestamp: "2026-01-01T00:00:00Z".into(),
-        text: text.into(),
-        thinking: None,
-        thinking_signature: None,
-        provider: None,
-        tool_uses: vec![],
-        model: None,
-        stop_reason: None,
-        token_usage: None,
-        attributed_token_usage: None,
-        environment: None,
-        delegations: vec![],
-        file_mutations: vec![],
-    }
+    Turn::new(id, role, "2026-01-01T00:00:00Z")
+        .with_parent_id(parent.map(Into::into))
+        .with_text(text)
 }
 
 /// One generated stream element, before ids/parents are resolved.

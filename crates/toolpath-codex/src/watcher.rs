@@ -51,6 +51,7 @@ use crate::types::RolloutLine;
 ///         WatcherEvent::TurnUpdated(t) => println!("updated: {}", t.id),
 ///         WatcherEvent::TurnRemoved(id) => println!("removed: {id}"),
 ///         WatcherEvent::Progress { kind, .. } => println!("{kind}"),
+///         _ => {}
 ///     }
 /// }
 /// ```
@@ -463,10 +464,7 @@ mod tests {
             .flat_map(|t| &t.tool_uses)
             .find(|c| c.id == "c1")
             .unwrap();
-        let work = launched
-            .background
-            .as_ref()
-            .expect("a yielded cell runs on");
+        let work = launched.background.first().expect("a yielded cell runs on");
         assert_eq!(work.id, "7");
         assert!(work.may_be_running());
         assert_eq!(work.end_recording, toolpath_convo::EndRecording::Unknown);
@@ -488,7 +486,7 @@ mod tests {
             .flat_map(|t| &t.tool_uses)
             .find(|c| c.id == "c1")
             .expect("the launching turn is updated");
-        let finish = cell.background.as_ref().unwrap().finished.as_ref().unwrap();
+        let finish = cell.background.first().unwrap().finished.as_ref().unwrap();
         assert_eq!(finish.status, toolpath_convo::BackgroundStatus::Completed);
     }
 
@@ -512,7 +510,7 @@ mod tests {
                 .filter_map(|e| e.as_turn())
                 .flat_map(|t| &t.tool_uses)
                 .any(
-                    |c| c.id == "c1" && c.background.as_ref().is_some_and(|w| w.finished.is_some())
+                    |c| c.id == "c1" && c.background.first().is_some_and(|w| w.finished.is_some())
                 ),
             "{events:?}"
         );

@@ -502,7 +502,9 @@ none, the chat does not say whether an end would be written: each launch
 is `Unknown`.
 
 `toolpath-gemini` reads the launch into `ToolInvocation.background`
-(`Task`, id = the PID, label = the call's `description` or `command`)
+(a list in `toolpath-convo`; a `run_shell_command` result names one
+PID, so a Gemini call holds one piece of work or none) (`Task`, id =
+the PID, label = the call's `description` or `command`)
 and the first later completion note naming the PID as its end
 (`Completed`, or `Failed` with the error as summary).
 `reports_background_work()` is `true`. The polling `ConversationWatcher`

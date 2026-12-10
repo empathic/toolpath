@@ -273,15 +273,13 @@ impl AgentStore {
                         .iter()
                         .filter(|p| p["type"] == "tool-call")
                         .map(|p| {
-                            let name = p["toolName"].as_str().unwrap_or_default().to_string();
-                            ToolInvocation {
-                                id: p["toolCallId"].as_str().unwrap_or_default().to_string(),
-                                category: crate::tool_category(0, &name),
+                            let name = p["toolName"].as_str().unwrap_or_default();
+                            ToolInvocation::new(
+                                p["toolCallId"].as_str().unwrap_or_default(),
                                 name,
-                                input: p["args"].clone(),
-                                result: None,
-                                background: None,
-                            }
+                                p["args"].clone(),
+                            )
+                            .with_category(crate::tool_category(0, name))
                         })
                         .collect();
                     turns.push(turn);
@@ -297,29 +295,34 @@ impl AgentStore {
                         else {
                             continue;
                         };
-                        tu.result = Some(ToolResult {
-                            content: match &p["result"] {
+                        tu.result = Some(
+                            ToolResult::new(match &p["result"] {
                                 Value::String(s) => s.clone(),
                                 other => other.to_string(),
-                            },
-                            is_error: p["isError"].as_bool().unwrap_or(false),
-                        });
+                            })
+                            .with_is_error(p["isError"].as_bool().unwrap_or(false)),
+                        );
                     }
                 }
                 _ => {}
             }
         }
-        Ok(ConversationView {
-            id: self.meta.agent_id.clone(),
-            started_at: created,
-            last_activity: created,
-            items: turns.into_iter().map(Item::Turn).collect(),
-            provider_id: Some(AGENT_PROVIDER_ID.into()),
-            producer: Some(ProducerInfo {
-                name: AGENT_PROVIDER_ID.into(),
-                version: None,
-            }),
-            ..Default::default()
+        Ok({
+            let mut view = ConversationView {
+                id: self.meta.agent_id.clone(),
+                started_at: created,
+                last_activity: created,
+                items: turns.into_iter().map(Item::Turn).collect(),
+                provider_id: Some(AGENT_PROVIDER_ID.into()),
+                producer: Some(ProducerInfo {
+                    name: AGENT_PROVIDER_ID.into(),
+                    version: None,
+                }),
+                ..Default::default()
+            };
+            // Every turn names the session it was read from.
+            view.stamp_session_ids();
+            view
         })
     }
 
@@ -524,25 +527,9 @@ pub(crate) fn system_text(msg: &Value) -> String {
 }
 
 fn new_turn(id: String, role: Role, timestamp: &str, text: String, before: &[Turn]) -> Turn {
-    Turn {
-        provider: None,
-        parent_id: before.last().map(|t| t.id.clone()),
-        id,
-        group_id: None,
-        role,
-        timestamp: timestamp.to_string(),
-        text,
-        thinking: None,
-        thinking_signature: None,
-        tool_uses: Vec::new(),
-        model: None,
-        stop_reason: None,
-        token_usage: None,
-        attributed_token_usage: None,
-        environment: None,
-        delegations: Vec::new(),
-        file_mutations: Vec::new(),
-    }
+    Turn::new(id, role, timestamp.to_string())
+        .with_parent_id(before.last().map(|t| t.id.clone()))
+        .with_text(text)
 }
 
 fn default_name(view: &ConversationView) -> String {
@@ -651,17 +638,11 @@ mod tests {
         let mut a = turn("a1", Role::Assistant, "Acknowledged.");
         a.thinking = Some("the user wants a codeword kept".into());
         let mut b = turn("a2", Role::Assistant, "");
-        b.tool_uses = vec![ToolInvocation {
-            id: "call-1".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({"command": "ls"}),
-            result: Some(ToolResult {
-                content: "notes.txt".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::Shell),
-            background: None,
-        }];
+        b.tool_uses = vec![
+            ToolInvocation::new("call-1", "Bash", serde_json::json!({"command": "ls"}))
+                .with_category(ToolCategory::Shell)
+                .with_result(ToolResult::new("notes.txt")),
+        ];
         ConversationView {
             id: "chat-1".into(),
             items: vec![

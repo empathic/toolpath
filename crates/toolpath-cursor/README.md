@@ -42,12 +42,12 @@ with content-blob lookup) and maps it to Toolpath documents.
 | `bubble.allThinkingBlocks[*].text` | `Turn.thinking` |
 | `bubble.toolFormerData` | one entry in `Turn.tool_uses[]` |
 | `toolFormerData.tool == 38` (edit_file_v2) | `ToolCategory::FileWrite` + `FileMutation` with resolved before/after content and unified diff |
-| `toolFormerData.tool == 15` (run_terminal_command_v2) | `ToolCategory::Shell` + `ToolResult { content: output, is_error: exitCode != 0 }` |
+| `toolFormerData.tool == 15` (run_terminal_command_v2) | `ToolCategory::Shell` + a `ToolResult` whose `content` is the output and whose `is_error` is `exitCode != 0` |
 | `toolFormerData.tool == 40` (read_file_v2) | `ToolCategory::FileRead` |
 | `toolFormerData.tool == 42` (glob_file_search) | `ToolCategory::FileSearch` |
 | `bubble.tokenCount` | `Turn.token_usage` |
 | `bubble.modelInfo.modelName` | `Turn.model` (overrides composer default) |
-| Unknown `toolFormerData.tool` ids | preserved as `ToolInvocation { category: None }` — `name` + `input` still carry the call |
+| Unknown `toolFormerData.tool` ids | preserved as a `ToolInvocation` with no `category` — `name` + `input` still carry the call |
 
 Provider-specific UI metadata (`checkpointId`, `requestId`,
 `capabilityType`, `richText`, Lexical editor DOM, the

@@ -103,14 +103,9 @@ fn bare_message_to_turn(entry: &ConversationEntry, msg: &Message) -> Turn {
         .map(|tu| {
             let result = find_tool_result_in_parts(msg, tu.id);
             let category = tool_category(tu.name);
-            ToolInvocation {
-                id: tu.id.to_string(),
-                name: tu.name.to_string(),
-                input: tu.input.clone(),
-                result,
-                category,
-                background: None,
-            }
+            ToolInvocation::new(tu.id.to_string(), tu.name.to_string(), tu.input.clone())
+                .with_category(category)
+                .with_result(result)
         })
         .collect();
 
@@ -134,38 +129,30 @@ fn bare_message_to_turn(entry: &ConversationEntry, msg: &Message) -> Turn {
 
     let delegations = extract_delegations(&tool_uses);
 
-    Turn {
-        provider: None,
-        id: entry.uuid.clone(),
-        parent_id: entry.parent_uuid.clone(),
-        // The API message ID (`msg_…`). Claude Code writes one JSONL line
-        // per content block, so several turns can share one group_id —
-        // and each repeats the message-level `usage`. Downstream accounting
-        // (sum_usage, derive_path) counts a message group once.
-        group_id: msg.id.clone(),
-        role: claude_role_to_role(&msg.role),
-        timestamp: entry.timestamp.clone(),
-        text,
-        thinking_signature: thinking
-            .as_deref()
-            .zip(msg.thinking_signature())
-            .map(|(text, sig)| {
-                toolpath_convo::ThinkingSignature::new(
-                    toolpath_convo::ThinkingSignature::ANTHROPIC,
-                    sig,
-                    text,
-                )
-            }),
-        thinking,
-        tool_uses,
-        model: msg.model.clone(),
-        stop_reason: msg.stop_reason.clone(),
-        token_usage,
-        attributed_token_usage: None,
-        environment,
-        delegations,
-        file_mutations: Vec::new(),
-    }
+    Turn::new(
+        entry.uuid.clone(),
+        claude_role_to_role(&msg.role),
+        entry.timestamp.clone(),
+    )
+    .with_parent_id(entry.parent_uuid.clone())
+    .with_group_id(msg.id.clone())
+    .with_text(text)
+    .with_thinking_signature(thinking.as_deref().zip(msg.thinking_signature()).map(
+        |(text, sig)| {
+            toolpath_convo::ThinkingSignature::new(
+                toolpath_convo::ThinkingSignature::ANTHROPIC,
+                sig,
+                text,
+            )
+        },
+    ))
+    .with_thinking(thinking)
+    .with_tool_uses(tool_uses)
+    .with_model(msg.model.clone())
+    .with_stop_reason(msg.stop_reason.clone())
+    .with_token_usage(token_usage)
+    .with_environment(environment)
+    .with_delegations(delegations)
 }
 
 /// For each file-write tool invocation in the turn, synthesize a unified
@@ -277,10 +264,7 @@ fn find_tool_result_in_parts(msg: &Message, tool_use_id: &str) -> Option<ToolRes
             tool_use_id: id,
             content,
             is_error,
-        } if id == tool_use_id => Some(ToolResult {
-            content: content.text(),
-            is_error: *is_error,
-        }),
+        } if id == tool_use_id => Some(ToolResult::new(content.text()).with_is_error(*is_error)),
         _ => None,
     })
 }
@@ -317,10 +301,8 @@ fn merge_tool_results_into_items(items: &mut [Item], msg: &Message) -> Vec<Strin
                 .iter_mut()
                 .find(|tu| tu.id == tr.tool_use_id && tu.result.is_none())
             {
-                invocation.result = Some(ToolResult {
-                    content: tr.content.text(),
-                    is_error: tr.is_error,
-                });
+                invocation.result =
+                    Some(ToolResult::new(tr.content.text()).with_is_error(tr.is_error));
                 merged.push(tr.tool_use_id.to_string());
                 break;
             }
@@ -872,15 +854,11 @@ impl ConversationProvider for ClaudeConvo {
             .read_conversation_metadata(project, conversation_id)
             .map_err(|e| ConvoError::Provider(e.to_string()))?;
 
-        Ok(ConversationMeta {
-            id: meta.session_id,
-            started_at: meta.started_at,
-            last_activity: meta.last_activity,
-            message_count: meta.message_count,
-            file_path: Some(meta.file_path),
-            predecessor: None,
-            successor: None,
-        })
+        Ok(ConversationMeta::new(meta.session_id)
+            .with_started_at(meta.started_at)
+            .with_last_activity(meta.last_activity)
+            .with_message_count(meta.message_count)
+            .with_file_path(meta.file_path))
     }
 
     /// Claude Code launches subagents, background commands, monitors and
@@ -897,14 +875,12 @@ impl ConversationProvider for ClaudeConvo {
 
         Ok(metas
             .into_iter()
-            .map(|m| ConversationMeta {
-                id: m.session_id,
-                started_at: m.started_at,
-                last_activity: m.last_activity,
-                message_count: m.message_count,
-                file_path: Some(m.file_path),
-                predecessor: None,
-                successor: None,
+            .map(|m| {
+                ConversationMeta::new(m.session_id)
+                    .with_started_at(m.started_at)
+                    .with_last_activity(m.last_activity)
+                    .with_message_count(m.message_count)
+                    .with_file_path(m.file_path)
             })
             .collect())
     }
@@ -1150,7 +1126,7 @@ impl LiveTurns {
 fn settled(turn: &Turn, tracker: &background::Tracker) -> bool {
     turn.tool_uses.iter().all(|c| {
         c.result.is_some()
-            && c.background.as_ref().is_none_or(|w| {
+            && c.background.iter().all(|w| {
                 w.finished.as_ref().is_some_and(|f| {
                     f.status != toolpath_convo::BackgroundStatus::Ended
                         || !tracker.is_refinable(&c.id)
@@ -1171,10 +1147,7 @@ fn merge_result(turn: &mut Turn, call_id: &str, tr: &crate::types::ToolResultRef
     else {
         return false;
     };
-    let result = ToolResult {
-        content: tr.content.text(),
-        is_error: tr.is_error,
-    };
+    let result = ToolResult::new(tr.content.text()).with_is_error(tr.is_error);
     if let Some(delegation) = turn
         .delegations
         .iter_mut()
@@ -1274,25 +1247,7 @@ mod tests {
     }
 
     fn message_turn_stub(id: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2024-01-01T00:00:00Z".into(),
-            text: String::new(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: vec![],
-        }
+        Turn::new(id, Role::Assistant, "2024-01-01T00:00:00Z")
     }
 
     #[test]
@@ -1945,42 +1900,16 @@ mod tests {
     #[test]
     fn test_merge_tool_results_by_id() {
         // Verify that merge matches by tool_use_id, not position
-        let mut turns = vec![Item::Turn(Turn {
-            provider: None,
-            id: "t1".into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2024-01-01T00:00:00Z".into(),
-            text: "test".into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![
-                ToolInvocation {
-                    id: "tool-a".into(),
-                    name: "Read".into(),
-                    input: serde_json::json!({}),
-                    result: None,
-                    category: Some(ToolCategory::FileRead),
-                    background: None,
-                },
-                ToolInvocation {
-                    id: "tool-b".into(),
-                    name: "Write".into(),
-                    input: serde_json::json!({}),
-                    result: None,
-                    category: Some(ToolCategory::FileWrite),
-                    background: None,
-                },
-            ],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        })];
+        let mut turns = vec![Item::Turn(
+            Turn::new("t1", Role::Assistant, "2024-01-01T00:00:00Z")
+                .with_text("test")
+                .with_tool_uses(vec![
+                    ToolInvocation::new("tool-a", "Read", serde_json::json!({}))
+                        .with_category(ToolCategory::FileRead),
+                    ToolInvocation::new("tool-b", "Write", serde_json::json!({}))
+                        .with_category(ToolCategory::FileWrite),
+                ]),
+        )];
 
         // Create a message with results in reversed order
         let msg: Message = serde_json::from_str(
@@ -2354,8 +2283,8 @@ mod tests {
         assert_eq!(metas[0].id, "session-a");
 
         // Chains are transparent — no predecessor/successor links
-        assert!(metas[0].predecessor.is_none());
-        assert!(metas[0].successor.is_none());
+        assert!(metas[0].predecessors.is_empty());
+        assert!(metas[0].successors.is_empty());
     }
 
     #[cfg(feature = "watcher")]
@@ -2545,15 +2474,15 @@ mod tests {
         // Aggregated message count across both segments (2 + 3 = 5)
         assert_eq!(meta_a.message_count, 5);
         // Chains are transparent — no predecessor/successor links
-        assert!(meta_a.predecessor.is_none());
-        assert!(meta_a.successor.is_none());
+        assert!(meta_a.predecessors.is_empty());
+        assert!(meta_a.successors.is_empty());
 
         // Load from a successor — still resolves the full chain
         let meta_b =
             ConversationProvider::load_metadata(&provider, "/test/project", "session-b").unwrap();
         assert_eq!(meta_b.id, "session-a"); // head of chain
         assert_eq!(meta_b.message_count, 5);
-        assert!(meta_b.predecessor.is_none());
-        assert!(meta_b.successor.is_none());
+        assert!(meta_b.predecessors.is_empty());
+        assert!(meta_b.successors.is_empty());
     }
 }

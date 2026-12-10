@@ -169,6 +169,7 @@ impl Consumer {
                     continue;
                 }
                 WatcherEvent::Progress { .. } => continue,
+                _ => continue,
             };
             match self.turns.iter_mut().find(|t| t.id == turn.id) {
                 Some(have) => {

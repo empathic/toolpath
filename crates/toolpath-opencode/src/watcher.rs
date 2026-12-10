@@ -249,6 +249,11 @@ impl ConversationWatcher {
     pub fn poll(&mut self) -> Result<Vec<WatcherEvent>> {
         let mut events = Vec::new();
         self.read(Some(&mut events))?;
+        // Every turn names the session it was read from, as a whole read
+        // names it (its row's id).
+        for event in &mut events {
+            event.stamp_session_id(&self.session_id);
+        }
         Ok(events)
     }
 
@@ -704,7 +709,7 @@ impl LiveV2 {
                 finishes: known
                     .launches
                     .iter()
-                    .map(|(call, _)| finishes.get(call).cloned())
+                    .map(|launch| finishes.get(launch).cloned())
                     .collect::<Vec<_>>(),
                 prev_snapshot: if repo.is_some() && !known.snapshots.is_empty() {
                     prev_snapshot.clone()
@@ -766,12 +771,14 @@ impl LiveV2 {
     }
 }
 
-/// Fill in the ends of `turn`'s background launches, in call order.
+/// Fill in the ends of `turn`'s background launches, in call order: the
+/// launches are listed one for each piece of work, as the turn holds
+/// them.
 fn finish(turn: &mut Turn, finishes: &[Option<BackgroundFinish>]) {
     let works = turn
         .tool_uses
         .iter_mut()
-        .filter_map(|call| call.background.as_mut());
+        .flat_map(|call| call.background.iter_mut());
     for (work, finish) in works.zip(finishes) {
         work.finished = finish.clone();
     }
