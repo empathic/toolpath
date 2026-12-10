@@ -334,6 +334,76 @@ it would buy little and cost every one of them a rewrite) and
   stop following. After such a change a watcher may still send
   `TurnUpdated` for a turn of `from` (`toolpath-claude` does, for
   background work launched before a `/clear`).
+- **`toolpath-codex`**: current Codex writes an `item_completed` event
+  whose item is a `CommandExecution` for every unified-exec process when
+  it ends, also after its round's `task_complete`. It is now read as
+  the end of record for an `exec_command` process left running, beside
+  a `write_stdin` output that says the process exited, whichever is
+  read first. And as launch and end together for a process a completed
+  code-mode `exec` script left running: the work goes on the one `exec`
+  call whose script names `exec_command`, was called in the item's
+  round, and whose time from call to output holds the process's start;
+  no such call, or more than one, records nothing, as does an item
+  whose start Codex lost. Such a process is launched earlier only when
+  the script's whole output is the result object `exec_command`
+  returned with no `exit_code`: the launch is read from the output
+  (`EndRecording::Unknown`, since the text is the script's), and the
+  item ends it later. That reading can be taken back: when the item
+  shows the process started before the script's call (the script
+  printed a `write_stdin` poll of another call's process), that piece
+  is removed from the call's background work, the watcher sends the
+  turn again without it, and the process goes to the call that held its
+  start. Also when a `write_stdin` reported the process's exit before
+  its item came, so that the piece has an end already: it is taken back
+  all the same (before, it stayed on the call beside the process's real
+  launch on another). A printed
+  id whose item was already read launches nothing, and an item ends
+  work only if its process started no later than the launch was read
+  (Codex gives an id to a new process once its last has ended).
+  **A call holds every piece of work it left running**, and only a
+  code-mode `exec` call holds more than one. A script that yielded is
+  its cell, and a process it started that outlives the cell is work of
+  the same call beside it, launched and ended by its item: one read
+  after the `wait` output that says the cell ended, the only record of
+  that end (a process whose item is read before it counts as ended
+  inside the script, and a cell never waited on has none of its
+  processes recorded). A completed script that left several processes
+  running holds each, launched and ended by its own item, one of them
+  earlier where the script printed its result. An item under a process
+  id the call already holds is a new piece only if its process started
+  after that piece's launch was read; an end is for the piece of that id
+  launched last that has no end, a taking back for the one launched last
+  that has no end or (an ended piece taken back) has one; and a
+  `CommandExecution` item is read once, by its `id`. Taking back
+  removes that one piece and leaves the call's other work.
+  `end_recording` for a process is `Recorded` only in a rollout that
+  keeps these items (its first `session_meta` says `history_mode:
+  "paginated"`, or an item has already been read; a later
+  `session_meta` can be history a fork copied), and `Unknown` in any
+  other, where the end is written only if the model asks with
+  `write_stdin`. Known gap: unless
+  the script printed the result object, a process a script left running
+  is invisible while it runs and arrives with its end, and one that
+  outlives Codex with no item written is never seen. Every script that
+  names `exec_command` may have left a process running, however short
+  Codex timed it: a script need not await its command, and when it ends
+  the nested call is dropped after its process was stored, with nothing
+  killed (Codex source at 0.164.0), so `tools.exec_command({cmd: "npm
+  run dev"}); text("started")` completes in 0.0 s with the server
+  running. (An earlier bound let go of a script timed under 250 ms, the
+  least `exec_command` waits before it returns with its process
+  running; such a script's process went unrecorded.) So the watcher
+  keeps whole every turn with such a script, for its life, whatever work
+  the call already holds (nothing in a rollout says all of a script's
+  processes have ended, and no faithful way to release one is in a
+  rollout). The cost, on the largest rollout at hand (Codex 0.164, 1339
+  lines, 3.6 MB, 101 turns): 22 turns kept at the end, 1.07 MB of turn
+  JSON, 87% of what a whole read's turns come to (with the bound: 16
+  turns, 0.72 MB). A turn whose background work ended is held through
+  the round the end was read in, since Codex writes a process's
+  `exec_command_end` at its exit, which a `write_stdin` can report first
+  (before, the event could reach a whole read and not the watcher).
+  `process_id` is Codex's own handle and is never `BackgroundWork::pid`.
 - **`toolpath-gemini`**: a background shell command's `PID` is the
   operating-system process id of the shell the CLI spawned, so it is now
   the work's `BackgroundWork::pid` as well as its `id`; one too long for
@@ -433,13 +503,16 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `started` item, a new run by `followup_task`/`resume_agent`; ended by a
   `completed`/`interrupted` activity, a `FINAL_ANSWER`
   `inter_agent_communication` line, or v1 `wait_agent`/`close_agent`);
-  `reports_background_work()` is `true`. A cell's or process's end, and a
-  v1 agent's, is written only if the model asks again, so their
-  `end_recording` is `Unknown`; a v2 agent's is `Recorded`. A turn the
+  `reports_background_work()` is `true`. A cell's end, and a v1 agent's,
+  is written only if the model asks again, so their `end_recording` is
+  `Unknown`; a v2 agent's is `Recorded`; a process's is `Recorded` in a
+  rollout that keeps `CommandExecution` items and `Unknown` in any other
+  (see the section above). A turn the
   watcher let go of forgets its calls, so a command's or patch's end
   written after its round is over (Codex writes it within the round; no
   sampled rollout has one later) reaches a whole read only, a known gap
-  pinned by a test. While the
+  pinned by a test (narrowed in the section above: a turn is also held
+  through the round its work's end was read in). While the
   rollout does not exist yet, the watcher walks the session tree on its
   first poll and after that lists only the date buckets of today and the
   id's time (`PathResolver::find_recent_rollout_file`), where a new

@@ -173,6 +173,7 @@ pub fn native_name(category: ToolCategory, args: &Value) -> Option<&'static str>
 /// [`ConversationView`] shape.
 pub fn to_view(session: &Session) -> ConversationView {
     let mut builder = Builder::default();
+    builder.set_session(&session.id);
     let mut events = Vec::new();
     for line in &session.lines {
         if let Some(Pushed::Event { after, event }) = builder.line(line) {
@@ -234,14 +235,29 @@ pub(crate) struct Builder {
     /// background work.
     answered: std::collections::HashSet<String>,
     tracker: crate::background::Tracker,
-    /// Rounds begun or ended so far, and the round each turn was pushed in:
-    /// a turn of an earlier round gets no more exec or patch ends.
+    /// Rounds begun or ended so far, and the round each turn was pushed in
+    /// or last had background work end in: a turn of an earlier round gets
+    /// no more exec or patch ends.
     epoch: usize,
     turn_epoch: Vec<usize>,
     /// Turn indices of assistant turns, in order.
     assistants: Vec<usize>,
     /// Events pushed so far.
     event_count: usize,
+    /// Turns whose background work a line changed, since
+    /// [`Self::take_touched`] was last called.
+    touched: Vec<usize>,
+    /// The session's id, as [`crate::RolloutReader`] reads it: the first
+    /// line's `session_meta` id, else what the caller set from the file
+    /// name. Every turn carries it ([`Turn::session_id`]).
+    session: Option<String>,
+    /// Lines read so far.
+    lines: usize,
+    /// The ordinal the next piece of work each call launches under each
+    /// id gets ([`toolpath_convo::BackgroundWork::ordinal`]): counted at
+    /// launch, never lowered, so a piece taken back leaves its ordinal
+    /// spent.
+    ordinals: HashMap<(String, String), u32>,
 }
 
 /// The item a rollout line pushed, when it pushed one: at most one per
@@ -260,6 +276,15 @@ pub(crate) enum Pushed {
 }
 
 impl Builder {
+    /// Set the session's id as the file names it, for a rollout whose
+    /// first line is no `session_meta` naming it; the first line's id
+    /// wins.
+    pub(crate) fn set_session(&mut self, id: &str) {
+        if self.lines == 0 {
+            self.session = Some(id.to_string());
+        }
+    }
+
     /// Give an event its id and parent, as the next item.
     ///
     /// `<event_type>-<timestamp>` collides when codex emits two events of
@@ -280,9 +305,17 @@ impl Builder {
 
     /// Read one rollout line; what it pushed, if anything.
     pub(crate) fn line(&mut self, line: &crate::types::RolloutLine) -> Option<Pushed> {
+        self.lines += 1;
+        if self.lines == 1
+            && line.kind == "session_meta"
+            && let Some(id) = line.payload.get("id").and_then(|v| v.as_str())
+        {
+            self.session = Some(id.to_string());
+        }
         let pushed = match line.item() {
             RolloutItem::SessionMeta(m) => {
                 self.working_dir = Some(m.cwd.to_string_lossy().to_string());
+                self.tracker.session(&line.payload);
                 self.push_event(event_from_raw(
                     &line.timestamp,
                     "session_meta",
@@ -544,10 +577,8 @@ impl Builder {
                 self.push_event(event_from_raw(timestamp, ev.kind(), raw_payload))
             }
             EventMsg::Other { kind, payload } => {
-                if kind == "item_completed"
-                    && let Some(item) = payload.get("item")
-                {
-                    let effects = self.tracker.item_completed(item, timestamp);
+                if kind == "item_completed" {
+                    let effects = self.tracker.item_completed(&payload, timestamp);
                     self.apply(effects);
                 }
                 self.push_event(event_from_raw(timestamp, &kind, &payload))
@@ -555,12 +586,19 @@ impl Builder {
         }
     }
 
-    /// Set what the background fold says on the calls it names.
+    /// Set what the background fold says on the calls it names. A piece
+    /// of work is named by its call and its id; where a call holds two
+    /// under one id (Codex gives a spent process id to a new process),
+    /// an end is for the one launched last that has no end, and a taking
+    /// back for the one launched last that has an end or has none, as the
+    /// effect says.
     fn apply(&mut self, effects: Vec<crate::background::Effect>) {
         use crate::background::Effect;
         for effect in effects {
             let call = match &effect {
-                Effect::Launch { call, .. } | Effect::Finish { call, .. } => call,
+                Effect::Launch { call, .. }
+                | Effect::Finish { call, .. }
+                | Effect::Retract { call, .. } => call,
             };
             let Some((turn_idx, tool_idx)) = self.call_index.get(call).copied() else {
                 continue;
@@ -569,19 +607,39 @@ impl Builder {
                 continue;
             };
             match effect {
-                Effect::Launch { mut work, .. } => {
-                    if inv.background.is_empty() {
-                        work.label = work
-                            .label
-                            .or_else(|| crate::background::label_for(&inv.name, &inv.input));
-                        inv.background.push(work);
-                    }
+                Effect::Launch { call, mut work } => {
+                    let next = self.ordinals.entry((call, work.id.clone())).or_insert(0);
+                    work.ordinal = *next;
+                    *next += 1;
+                    work.label = work
+                        .label
+                        .or_else(|| crate::background::label_for(&inv.name, &inv.input));
+                    inv.background.push(work);
+                    self.touched.push(turn_idx);
                 }
-                Effect::Finish { finish, .. } => {
-                    if let Some(work) = inv.background.first_mut()
-                        && work.finished.is_none()
+                Effect::Finish { id, finish, .. } => {
+                    if let Some(work) = inv
+                        .background
+                        .iter_mut()
+                        .rev()
+                        .find(|work| work.id == id && work.finished.is_none())
                     {
                         work.finished = Some(finish);
+                        self.touched.push(turn_idx);
+                        // Codex writes a process's `exec_command_end` at
+                        // its exit, which the record read now may have
+                        // beaten: the turn is held through this round.
+                        self.turn_epoch[turn_idx] = self.epoch;
+                    }
+                }
+                Effect::Retract { id, ended, .. } => {
+                    if let Some(at) = inv
+                        .background
+                        .iter()
+                        .rposition(|work| work.id == id && work.finished.is_some() == ended)
+                    {
+                        inv.background.remove(at);
+                        self.touched.push(turn_idx);
                     }
                 }
             }
@@ -598,6 +656,13 @@ impl Builder {
         input: Value,
     ) -> Option<Pushed> {
         let category = tool_category(&name);
+        self.tracker.call(
+            &call_id,
+            &name,
+            &input,
+            self.current_round_id.as_deref(),
+            timestamp,
+        );
         let invocation = ToolInvocation::new(call_id.clone(), name, input).with_category(category);
 
         let (turn_idx, tool_idx, pushed) = match self.last_assistant_turn_index() {
@@ -717,6 +782,7 @@ impl Builder {
     /// later derive. Returns it as pushed when it is kept.
     fn push_turn(&mut self, mut turn: Turn) -> Option<Pushed> {
         self.drain_pending_onto(&mut turn);
+        turn.session_id = self.session.clone();
         if turn.role == Role::Assistant && turn.group_id.is_none() {
             turn.group_id = self.current_round_id.clone();
         }
@@ -799,8 +865,10 @@ impl Builder {
     /// Whether a line still to come can change the turn at `idx`: it is
     /// the last assistant turn (spend and calls land there) or the last
     /// turn, its round is still on (a command's or a patch's end comes
-    /// after its output), or a call on it has no output yet or background
-    /// work still running.
+    /// after its output) or background work of it ended in this round (a
+    /// process's `exec_command_end` comes at its exit, which a
+    /// `write_stdin` can report first), or a call on it has no output yet
+    /// or background work still running.
     pub(crate) fn can_change(&self, idx: usize) -> bool {
         if self.assistants.last() == Some(&idx)
             || idx + 1 == self.turns.len()
@@ -814,6 +882,23 @@ impl Builder {
             .any(|call| call.result.is_none() || call.may_have_running_background())
     }
 
+    /// Whether the turn at `idx`, which [`Self::can_change`] says is
+    /// settled, can still be given background work: a call on it is a
+    /// script that may have left a process running, which is read only
+    /// from the process's end (see the `background` module). Such a turn
+    /// is kept, not released.
+    pub(crate) fn may_gain_work(&self, idx: usize) -> bool {
+        self.turns[idx]
+            .tool_uses
+            .iter()
+            .any(|call| self.tracker.may_launch(&call.id))
+    }
+
+    /// The turns whose background work changed since the last call.
+    pub(crate) fn take_touched(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.touched)
+    }
+
     /// Let go of the turn at `idx`, which no line in its round or a later
     /// one is expected to change: keep only what the turns after it are
     /// folded with (its role, group and spend), and forget its calls, so a
@@ -824,6 +909,8 @@ impl Builder {
         let turn = &mut self.turns[idx];
         for call in turn.tool_uses.drain(..) {
             self.call_index.remove(&call.id);
+            self.ordinals
+                .retain(|(launched_by, _), _| *launched_by != call.id);
         }
         turn.text = String::new();
         turn.thinking = None;
@@ -1700,5 +1787,46 @@ mod tests {
         let (_t, mgr, id) = setup_session_fixture(&body);
         let view = to_view(&mgr.read_session(&id).unwrap());
         assert_eq!(view.turns().next().unwrap().role, Role::System);
+    }
+}
+
+#[cfg(test)]
+mod ordinal_tests {
+    use super::*;
+    use crate::background::Effect;
+    use toolpath_convo::{BackgroundKind, BackgroundWork};
+
+    /// An ordinal is given at launch and never again on that call: a
+    /// piece taken back leaves its ordinal spent, so the next piece under
+    /// the id has a key no piece had before.
+    #[test]
+    fn an_ordinal_taken_back_is_not_given_again() {
+        let mut b = Builder::default();
+        b.attach_tool_call(
+            "2026-01-01T00:00:00Z",
+            "c1".into(),
+            "exec".into(),
+            Value::Null,
+        );
+        let launch = || Effect::Launch {
+            call: "c1".into(),
+            work: BackgroundWork::new("4100", BackgroundKind::Task),
+        };
+        b.apply(vec![launch()]);
+        b.apply(vec![Effect::Retract {
+            call: "c1".into(),
+            id: "4100".into(),
+            ended: false,
+        }]);
+        b.apply(vec![launch(), launch()]);
+        let call = &b.turns[0].tool_uses[0];
+        let ordinals: Vec<u32> = call.background.iter().map(|w| w.ordinal).collect();
+        assert_eq!(ordinals, [1, 2]);
+        // Another call, or another id, counts from 0.
+        b.apply(vec![Effect::Launch {
+            call: "c1".into(),
+            work: BackgroundWork::new("4200", BackgroundKind::Task),
+        }]);
+        assert_eq!(b.turns[0].tool_uses[0].background[2].ordinal, 0);
     }
 }
