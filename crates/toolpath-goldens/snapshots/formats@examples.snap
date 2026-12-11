@@ -30,5 +30,13 @@ expression: rows
     "example": "path-04-exploration.path.jsonl",
     "json_graph_id": "graph-path-explore-cli-args",
     "sealed_graph_id": "path-explore-cli-args"
+  },
+  {
+    "differs_only_in": [
+      "graph.id"
+    ],
+    "example": "path-05-continuation.path.jsonl",
+    "json_graph_id": "graph-path-session-xyz-2",
+    "sealed_graph_id": "path-session-xyz-2"
   }
 ]
