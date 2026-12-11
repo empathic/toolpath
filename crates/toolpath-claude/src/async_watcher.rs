@@ -2,6 +2,10 @@
 //!
 //! Provides event-driven file watching for Claude conversation JSONL files.
 //! Uses the `notify` crate for filesystem events with a periodic fallback poll.
+//!
+//! It tails the one file it is given: it does not follow the session into
+//! another file (a rotation, a `/clear`).
+//! [`ConversationWatcher`](crate::watcher::ConversationWatcher) does.
 
 use crate::error::Result;
 use crate::reader::ConversationReader;

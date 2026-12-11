@@ -54,7 +54,22 @@ each poll reads only the complete lines appended since the last one, and
 a consumer that replaces turns by id on `TurnUpdated` holds what
 `to_view` gives. Work a call leaves running (a yielded `exec` cell, a
 unified-exec process, a subagent) is in `ToolInvocation.background`,
-with its end once the rollout records it.
+with its end once the rollout records it. A process a code-mode script
+left running is on the script's `exec` call; unless the script printed
+`exec_command`'s result, the rollout names it only when it ends, so it
+arrives with its end.
+
+`background` is a list, and a code-mode `exec` call is the one kind
+that can hold more than one piece of work: the cell of a script that
+yielded and, beside it, each process that outlived the cell; or every
+process a completed script left running. They are listed in the order
+their launches were read, and a piece is named by its call and its id
+together (`call.background_work(id)`; Codex gives a spent process id to
+a new process, so an id alone can recur). The list can also shrink: a
+launch read from what a script printed is taken back when the process's
+own record shows the script only polled another call's process, and the
+watcher then sends the turn again without that piece. Replace your copy
+of a turn whole on every `TurnUpdated`.
 
 ```rust,no_run
 use toolpath_codex::{CodexConvo, watcher::ConversationWatcher};

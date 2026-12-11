@@ -20,7 +20,7 @@ pub mod writer;
 
 #[cfg(feature = "watcher")]
 pub use async_watcher::{AsyncConversationWatcher, WatcherConfig, WatcherHandle};
-pub use chain::{build_succession_map, resolve_chain_with_map};
+pub use chain::{SessionLineage, build_succession_map, resolve_chain_with_map};
 pub use error::{ConvoError, Result};
 pub use io::ConvoIO;
 pub use paths::PathResolver;
@@ -192,7 +192,17 @@ impl ClaudeConvo {
         session_id: &str,
     ) -> Result<ConversationMetadata> {
         let chain = self.chain_for(project_path, session_id)?;
+        self.chain_metadata(project_path, session_id, chain)
+    }
 
+    /// The metadata of the conversation whose segments are `chain`,
+    /// resolved for `session_id`.
+    fn chain_metadata(
+        &self,
+        project_path: &str,
+        session_id: &str,
+        chain: Vec<String>,
+    ) -> Result<ConversationMetadata> {
         if chain.len() <= 1 {
             return self.io.read_conversation_metadata(project_path, session_id);
         }
@@ -251,11 +261,25 @@ impl ClaudeConvo {
         &self,
         project_path: &str,
     ) -> Result<Vec<ConversationMetadata>> {
-        let heads = self.chain_heads(project_path)?;
+        // One look at the directory for the whole listing, not one for
+        // each conversation.
+        let chains: Vec<Vec<String>> = {
+            let mut cache = self.chain_cache.borrow_mut();
+            let index = cache
+                .entry(project_path.to_string())
+                .or_insert_with(chain::ChainIndex::new);
+            index.refresh(self.resolver(), project_path)?;
+            index
+                .chain_heads()
+                .iter()
+                .map(|head| index.resolve_chain(head))
+                .collect()
+        };
         let mut metadata = Vec::new();
 
-        for session_id in heads {
-            match self.read_conversation_metadata(project_path, &session_id) {
+        for chain in chains {
+            let session_id = chain[0].clone();
+            match self.chain_metadata(project_path, &session_id, chain) {
                 Ok(meta) => metadata.push(meta),
                 Err(e) => {
                     eprintln!("Warning: Failed to read metadata for {}: {}", session_id, e);
@@ -368,6 +392,46 @@ impl ClaudeConvo {
     /// [`Self::list_conversations`] call it costs no extra IO.
     pub fn session_chain(&self, project_path: &str, session_id: &str) -> Result<Vec<String>> {
         self.chain_for(project_path, session_id)
+    }
+
+    /// Where the conversation `session_id` is in came from, and what came
+    /// from it, when it did not simply continue: a `/clear` starts a new
+    /// conversation in a new file, which names the old one. See
+    /// [`SessionLineage`].
+    ///
+    /// Such conversations stay separate: [`Self::read_conversation`]
+    /// reads one of them and [`Self::list_conversations`] lists each.
+    /// Uses the same cached index as the chain surfaces.
+    pub fn session_lineage(&self, project_path: &str, session_id: &str) -> Result<SessionLineage> {
+        let mut cache = self.chain_cache.borrow_mut();
+        let index = cache
+            .entry(project_path.to_string())
+            .or_insert_with(chain::ChainIndex::new);
+        index.refresh(self.resolver(), project_path)?;
+        Ok(index.lineage(session_id))
+    }
+
+    /// The links a [`toolpath_convo::ConversationMeta`] holds, as
+    /// `(predecessors, successors)`, from the index as it stands (no
+    /// refresh): every link of the conversation's [`SessionLineage`], in
+    /// its order.
+    pub(crate) fn lineage_links(
+        &self,
+        project_path: &str,
+        session_id: &str,
+    ) -> (
+        Vec<toolpath_convo::SessionLink>,
+        Vec<toolpath_convo::SessionLink>,
+    ) {
+        let cache = self.chain_cache.borrow();
+        let Some(index) = cache.get(project_path) else {
+            return (Vec::new(), Vec::new());
+        };
+        let lineage = index.lineage(session_id);
+        (
+            lineage.predecessor.into_iter().collect(),
+            lineage.successors,
+        )
     }
 
     /// Returns the chain head (earliest segment) for `session_id`.

@@ -320,14 +320,10 @@ impl Fold {
                 if let Some(fm) = file_mutation_for(&tool_id, &te.name, &te.args) {
                     cur.file_mutations.push(fm);
                 }
-                cur.tool_uses.push(ToolInvocation {
-                    id: tool_id,
-                    name: te.name.clone(),
-                    input: te.args,
-                    result: None,
-                    category: tool_category(&te.name),
-                    background: None,
-                });
+                cur.tool_uses.push(
+                    ToolInvocation::new(tool_id, te.name.clone(), te.args)
+                        .with_category(tool_category(&te.name)),
+                );
                 None
             }
             CopilotEvent::ToolComplete(te) => {
@@ -350,7 +346,7 @@ impl Fold {
                     (_, true) => te.error.clone().unwrap_or_default(),
                     (out, false) => out.unwrap_or_default(),
                 };
-                let result = ToolResult { content, is_error };
+                let result = ToolResult::new(content).with_is_error(is_error);
                 if !attach_tool_result(
                     &mut self.current,
                     &mut self.turns,
@@ -368,14 +364,11 @@ impl Fold {
                     if let Some(fm) = file_mutation_for(&tool_id, &te.name, &te.args) {
                         cur.file_mutations.push(fm);
                     }
-                    cur.tool_uses.push(ToolInvocation {
-                        id: tool_id,
-                        name: te.name.clone(),
-                        input: te.args,
-                        result: Some(result),
-                        category: tool_category(&te.name),
-                        background: None,
-                    });
+                    cur.tool_uses.push(
+                        ToolInvocation::new(tool_id, te.name.clone(), te.args)
+                            .with_category(tool_category(&te.name))
+                            .with_result(result),
+                    );
                 }
                 None
             }
@@ -660,20 +653,25 @@ impl Fold {
             .chain(events.into_iter().map(Item::Event))
             .collect();
 
-        ConversationView {
-            id: session.id.clone(),
-            started_at: session.started_at(),
-            last_activity: session.last_activity(),
-            items,
-            total_usage,
-            provider_id: Some(PROVIDER_ID.to_string()),
-            files_changed,
-            session_ids: Vec::new(),
-            base,
-            producer: Some(ProducerInfo {
-                name: PRODUCER_NAME.to_string(),
-                version: session.version(),
-            }),
+        {
+            let mut view = ConversationView {
+                id: session.id.clone(),
+                started_at: session.started_at(),
+                last_activity: session.last_activity(),
+                items,
+                total_usage,
+                provider_id: Some(PROVIDER_ID.to_string()),
+                files_changed,
+                session_ids: Vec::new(),
+                base,
+                producer: Some(ProducerInfo {
+                    name: PRODUCER_NAME.to_string(),
+                    version: session.version(),
+                }),
+            };
+            // Every turn names the session it was read from.
+            view.stamp_session_ids();
+            view
         }
     }
 }
@@ -686,25 +684,7 @@ pub(crate) fn turn_id(position: usize) -> String {
 // ── Helpers ──────────────────────────────────────────────────────────
 
 fn empty_turn(id: String, role: Role, timestamp: String) -> Turn {
-    Turn {
-        provider: None,
-        id,
-        parent_id: None,
-        group_id: None,
-        role,
-        timestamp,
-        text: String::new(),
-        thinking: None,
-        thinking_signature: None,
-        tool_uses: Vec::new(),
-        model: None,
-        stop_reason: None,
-        token_usage: None,
-        attributed_token_usage: None,
-        environment: None,
-        delegations: Vec::new(),
-        file_mutations: Vec::new(),
-    }
+    Turn::new(id, role, timestamp)
 }
 
 fn append_text(buf: &mut String, more: &str) {

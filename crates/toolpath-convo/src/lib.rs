@@ -312,7 +312,22 @@ pub enum ToolCategory {
 }
 
 /// A tool invocation within a turn.
+///
+/// `#[non_exhaustive]`: build it with [`ToolInvocation::new`] and the
+/// `with_*` setters, so a field added later breaks no caller. The fields
+/// are public to read and to change.
+///
+/// ```
+/// use toolpath_convo::{ToolCategory, ToolInvocation, ToolResult};
+///
+/// let call = ToolInvocation::new("call-1", "Bash", serde_json::json!({"command": "ls"}))
+///     .with_category(ToolCategory::Shell)
+///     .with_result(ToolResult::new("Cargo.toml"));
+/// assert!(call.background.is_empty());
+/// assert!(!call.has_running_background());
+/// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolInvocation {
     /// Provider-assigned identifier for this invocation.
     pub id: String,
@@ -326,24 +341,152 @@ pub struct ToolInvocation {
     /// crate; `None` for unrecognized tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<ToolCategory>,
-    /// Work this call started that goes on after the call returned: a
-    /// subagent launched in the background, a command left running.
-    /// Set once the transcript records the launch, which is usually the
-    /// call's result; its [`BackgroundWork::finished`] is filled in when
-    /// the transcript records the end.
+    /// Every piece of work this call started that goes on after the call
+    /// returned: a subagent launched in the background, a command left
+    /// running. In the order the transcript recorded their launches. Each
+    /// is added once the transcript records its launch, which is usually
+    /// the call's result; its [`BackgroundWork::finished`] is filled in
+    /// when the transcript records the end.
     ///
-    /// `None` when the call started nothing that outlives it, or when the
+    /// Most calls that leave anything running leave one thing. Some leave
+    /// several: a Codex code-mode script can yield as a cell and start
+    /// processes that outlive it, or complete with two processes running.
+    /// # Identity
+    ///
+    /// A piece of work is named for its whole life by a
+    /// [`BackgroundKey`]: this call's id, the work's
+    /// [`id`](BackgroundWork::id) and its
+    /// [`ordinal`](BackgroundWork::ordinal)
+    /// ([`background_key`](Self::background_key),
+    /// [`background_by_key`](Self::background_by_key)). Every provider
+    /// upholds it: a piece has the same key in every whole read of the
+    /// transcript and in every copy of its turn a watcher sends, from its
+    /// launch on, whatever is read later; no two pieces share one; and a
+    /// key whose piece was taken away is not given again. The call's id
+    /// and the work's id alone are not enough: the work id can recur on
+    /// other calls (an agent resumed by a later call) and, where a
+    /// provider gives a spent id to new work (Codex's process ids), on
+    /// this one, which is what the ordinal tells apart. Neither is the
+    /// position in this list, which a piece taken away shifts.
+    ///
+    /// Empty when the call started nothing that outlives it, or when the
     /// provider does not report background work at all, which
     /// [`ConversationProvider::reports_background_work`] tells apart. A
-    /// call with no result yet has `None` too: whether it launched
+    /// call with no result yet has none either: whether it launched
     /// anything is not known until its result is written, and until then
     /// the call itself is what runs.
     ///
-    /// A reading of the transcript, not part of the provenance record:
-    /// [`derive_path`] does not carry it into a `Path`, so a view
-    /// extracted from one has `None` here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background: Option<BackgroundWork>,
+    /// The list is a reading of the transcript so far, and a later line
+    /// can correct it: work can be added long after the call's result (a
+    /// process named only by the record of its end), and work read
+    /// earlier can be taken away again (`toolpath-codex` reads a launch
+    /// from what a script printed, and removes it when the process's own
+    /// record shows another call started it). A watcher then sends the
+    /// turn again as a [`WatcherEvent::TurnUpdated`] with the list as it
+    /// now reads, so a consumer replaces its copy of the list whole and
+    /// never merges two copies.
+    ///
+    /// Left out of the JSON when empty. JSON written when a call held at
+    /// most one piece of work (the key absent, `null`, or one object)
+    /// still reads, the object as a list of one.
+    ///
+    /// Not part of the provenance record: [`derive_path`] does not carry
+    /// it into a `Path`, so a view extracted from one has none here.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "background_list"
+    )]
+    pub background: Vec<BackgroundWork>,
+}
+
+/// The name of one piece of [`BackgroundWork`] for its whole life: the
+/// id of the call that started it, the work's own id, and its
+/// [`ordinal`](BackgroundWork::ordinal) among the pieces of that id on
+/// that call ([`ToolInvocation::background_key`]).
+///
+/// The same in every whole read and in every copy of the turn a watcher
+/// sends, from the launch on; no two pieces of one conversation share
+/// one, and a key whose piece was taken away is not given again. A
+/// consumer keeps what it knows of a piece by this, and finds the piece
+/// again with [`ToolInvocation::background_by_key`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BackgroundKey {
+    /// The id of the call that started the work ([`ToolInvocation::id`]).
+    pub call: String,
+    /// The work's own id ([`BackgroundWork::id`]).
+    pub work: String,
+    /// Which piece under that id on that call
+    /// ([`BackgroundWork::ordinal`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ordinal: u32,
+}
+
+impl BackgroundKey {
+    /// The key of the piece `ordinal` under `work` on the call `call`.
+    pub fn new(call: impl Into<String>, work: impl Into<String>, ordinal: u32) -> Self {
+        Self {
+            call: call.into(),
+            work: work.into(),
+            ordinal,
+        }
+    }
+}
+
+/// Reads [`ToolInvocation::background`]: a list, or what was written when
+/// a call held at most one piece of work (`null`, or one object). A piece
+/// that does not read fails the read with what is wrong with it.
+fn background_list<'de, D>(deserializer: D) -> std::result::Result<Vec<BackgroundWork>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct List;
+
+    impl<'de> serde::de::Visitor<'de> for List {
+        type Value = Vec<BackgroundWork>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of background work, one piece of it, or null")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> std::result::Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(List)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut works = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+            while let Some(work) = seq.next_element::<BackgroundWork>()? {
+                works.push(work);
+            }
+            Ok(works)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let work =
+                BackgroundWork::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            Ok(vec![work])
+        }
+    }
+
+    deserializer.deserialize_any(List)
 }
 
 /// Work a tool call started that goes on after the call has returned.
@@ -357,7 +500,10 @@ pub struct ToolInvocation {
 /// # Running
 ///
 /// Work is running, as far as the transcript tells, while
-/// [`finished`](Self::finished) is `None`. A transcript records what
+/// [`finished`](Self::finished) is `None` and the transcript records
+/// ends ([`EndRecording::Recorded`]); with no end and an end that may
+/// never be written ([`EndRecording::Unknown`]) nothing is known, and
+/// [`state`](Self::state) says which. A transcript records what
 /// happened, not what is alive: work whose harness process ended (a
 /// crash, a restart, a conversation resumed by a new process) never has
 /// its end written and reads as running for ever. A consumer that knows
@@ -370,12 +516,42 @@ pub struct ToolInvocation {
 /// finished subagent, under the same [`id`](Self::id), from a later call.
 /// Each run is recorded on the call that started it, so a finished run
 /// stays finished and the resumed one is running.
+///
+/// # Reports
+///
+/// Between its launch and its end, work may report: a monitor writes an
+/// event each time what it watches changes, a subagent says it has
+/// stopped to wait on background work of its own. A report is not an
+/// end. A monitor can write thousands, so this keeps the last one
+/// ([`last_report`](Self::last_report)) and how many there were
+/// ([`reports`](Self::reports)), not a list. A provider records one with
+/// [`BackgroundWork::report`], which keeps the two in step. They are two
+/// public fields all the same and nothing ties them: code that sets one
+/// by hand sets the other.
+///
+/// # Building
+///
+/// The struct is `#[non_exhaustive]`: build it with
+/// [`BackgroundWork::new`] and the `with_*` setters, so a field added
+/// later breaks no caller. The fields are public to read and to change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BackgroundWork {
     /// The provider's id for the work: an agent id, a task id. Distinct
     /// from the id of the call that started it; it is what the
     /// provider's own record of the end names.
     pub id: String,
+    /// Which piece of work under [`id`](Self::id) this is on its call:
+    /// 0 for the first the call launched under that id, 1 for the next,
+    /// and so on. Given at launch and never given again on that call,
+    /// even when a piece is taken away (`toolpath-codex` can take a
+    /// launch back), so the call's id, the work's id and this name one
+    /// piece for its whole life ([`ToolInvocation::background_key`]).
+    /// Only a provider that gives a spent id to new work on one call
+    /// (Codex's process ids) ever sets more than 0. Left out of the JSON
+    /// when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ordinal: u32,
     /// What kind of work it is.
     pub kind: BackgroundKind,
     /// What the work is, in a few words: a subagent's description, the
@@ -394,6 +570,122 @@ pub struct BackgroundWork {
     /// missing [`finished`](Self::finished) mean the work is running.
     #[serde(default, skip_serializing_if = "EndRecording::is_recorded")]
     pub end_recording: EndRecording,
+    /// The last report the transcript recorded of the work before its
+    /// end, if it recorded any. It stays once the work has ended: what
+    /// the work last said before it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report: Option<BackgroundReport>,
+    /// How many reports the transcript recorded. Only the last is kept
+    /// ([`last_report`](Self::last_report)): a monitor can write
+    /// thousands.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reports: u32,
+    /// The operating-system process id of the work, where the transcript
+    /// names one: Gemini's background shell commands, and nothing else
+    /// today. `None` for every other piece of work. It is not a
+    /// provider's own handle for the work: Codex's `process_id` is
+    /// Codex's own number for a process, not a pid, and goes in
+    /// [`id`](Self::id) only, so Codex work never has one.
+    ///
+    /// A consumer on the machine the work ran on can ask whether the
+    /// process is alive, which settles work whose end the transcript may
+    /// never record ([`EndRecording::Unknown`]). The system gives a pid
+    /// to a new process once the old one is gone, so check that the live
+    /// process is this one before trusting it:
+    ///
+    /// - its start time is no later than [`started_at`](Self::started_at)
+    ///   (the launch is written once the process is up) — compare with
+    ///   slack, since `ps -o lstart=`, the portable way to ask, gives
+    ///   whole seconds, and `started_at` is the transcript's clock: a
+    ///   process that started more than a second after `started_at` is
+    ///   another one with the same pid;
+    /// - and, where the consumer knows the harness session's process
+    ///   (Gemini CLI's), it sits under that process's tree.
+    ///
+    /// A process that passes is the work, as far as the system can say;
+    /// none with the pid, or one that fails, means the work has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Something a piece of [`BackgroundWork`] said between its launch and its
+/// end, as the transcript records it. Never an end: that is a
+/// [`BackgroundFinish`].
+///
+/// `#[non_exhaustive]`: build it with [`BackgroundReport::new`] and the
+/// `with_*` setters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BackgroundReport {
+    /// When the transcript recorded the report. `None` when it recorded
+    /// no time that reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<DateTime<Utc>>,
+    /// What the report says of the work.
+    #[serde(default)]
+    pub kind: BackgroundReportKind,
+    /// What the harness said, in a line, when it said anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// What a [`BackgroundReport`] says of the work that made it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BackgroundReportKind {
+    /// The work goes on and had something to say: a monitor's event, a
+    /// word of progress.
+    #[default]
+    Event,
+    /// The work stopped with background work of its own still running.
+    /// It has not ended: it may resume when that work ends or reports,
+    /// and then reports or ends under the same
+    /// [`id`](BackgroundWork::id). Any result written with the report is
+    /// interim.
+    Waiting,
+    /// A kind this version of toolpath has no name for: what a kind
+    /// written by a later version reads as, so that one new word does
+    /// not fail the read of a whole document. The word itself is not
+    /// kept (it is written back as `"other"`). Such a report says
+    /// nothing of whether the work goes on or waits, so it is not a
+    /// waiting one: work whose last report is this is
+    /// [`BackgroundState::Running`].
+    #[serde(other)]
+    Other,
+}
+
+impl BackgroundReport {
+    /// A report of the given kind, with no time and no summary.
+    pub fn new(kind: BackgroundReportKind) -> Self {
+        Self {
+            at: None,
+            kind,
+            summary: None,
+        }
+    }
+
+    /// Sets when the transcript recorded the report.
+    pub fn with_at(mut self, at: impl Into<Option<DateTime<Utc>>>) -> Self {
+        self.at = at.into();
+        self
+    }
+
+    /// Sets what the harness said. Takes a `String` or an
+    /// `Option<String>`; a `&str` needs `.to_string()`.
+    pub fn with_summary(mut self, summary: impl Into<Option<String>>) -> Self {
+        self.summary = summary.into();
+        self
+    }
+
+    /// Whether this is a [`BackgroundReportKind::Waiting`] report.
+    pub fn is_waiting(&self) -> bool {
+        self.kind == BackgroundReportKind::Waiting
+    }
 }
 
 /// Whether a transcript records the end of a piece of [`BackgroundWork`].
@@ -410,7 +702,12 @@ pub struct BackgroundWork {
 /// unknown ([`BackgroundState::Unknown`]): show it as such, scoped by
 /// [`BackgroundWork::started_at`], or not at all. Never read
 /// `is_running() == false` as "ended".
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Written as `"recorded"` or `"unknown"`. Any other word (one a later
+/// version writes) reads as [`Unknown`](Self::Unknown), the reading that
+/// claims nothing: read as `Recorded`, work with no end would read as
+/// running, which the transcript may never have said.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndRecording {
     /// The transcript records the end when the work ends (barring a
@@ -430,11 +727,122 @@ impl EndRecording {
     }
 }
 
+impl<'de> Deserialize<'de> for EndRecording {
+    /// `"recorded"` is [`Recorded`](EndRecording::Recorded), and every
+    /// other word [`Unknown`](EndRecording::Unknown): a word a later
+    /// version writes for how ends are recorded reads as the claim that
+    /// claims nothing. Read as `Recorded`, work with no end would read as
+    /// running, which the transcript may never have said.
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Word;
+
+        impl serde::de::Visitor<'_> for Word {
+            type Value = EndRecording;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a word for how ends are recorded")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                word: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(match word {
+                    "recorded" => EndRecording::Recorded,
+                    _ => EndRecording::Unknown,
+                })
+            }
+        }
+
+        deserializer.deserialize_str(Word)
+    }
+}
+
 impl BackgroundWork {
+    /// Work just launched: no label, no start time, no end, no report, no
+    /// pid, and an end the transcript records
+    /// ([`EndRecording::Recorded`]).
+    pub fn new(id: impl Into<String>, kind: BackgroundKind) -> Self {
+        Self {
+            id: id.into(),
+            ordinal: 0,
+            kind,
+            label: None,
+            started_at: None,
+            finished: None,
+            end_recording: EndRecording::Recorded,
+            last_report: None,
+            reports: 0,
+            pid: None,
+        }
+    }
+
+    /// Sets what the work is, in a few words. Takes a `String` or an
+    /// `Option<String>`; a `&str` needs `.to_string()`.
+    pub fn with_label(mut self, label: impl Into<Option<String>>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// Sets when the transcript recorded the launch.
+    pub fn with_started_at(mut self, at: impl Into<Option<DateTime<Utc>>>) -> Self {
+        self.started_at = at.into();
+        self
+    }
+
+    /// Sets how the work ended.
+    pub fn with_finished(mut self, finish: impl Into<Option<BackgroundFinish>>) -> Self {
+        self.finished = finish.into();
+        self
+    }
+
+    /// Sets whether the transcript records the work's end.
+    pub fn with_end_recording(mut self, end_recording: EndRecording) -> Self {
+        self.end_recording = end_recording;
+        self
+    }
+
+    /// Sets which piece under its id this is on its call
+    /// ([`BackgroundWork::ordinal`]).
+    pub fn with_ordinal(mut self, ordinal: u32) -> Self {
+        self.ordinal = ordinal;
+        self
+    }
+
+    /// Sets the operating-system process id. See [`pid`](Self::pid) for
+    /// what counts as one.
+    pub fn with_pid(mut self, pid: impl Into<Option<u32>>) -> Self {
+        self.pid = pid.into();
+        self
+    }
+
+    /// Records a report, as [`Self::report`] does.
+    pub fn with_report(mut self, report: BackgroundReport) -> Self {
+        self.report(report);
+        self
+    }
+
+    /// Records a report the transcript holds of the work: it becomes the
+    /// [`last_report`](Self::last_report) and [`reports`](Self::reports)
+    /// counts one more. Call it once for each report, in transcript
+    /// order. It leaves [`finished`](Self::finished) alone: a provider
+    /// that reads a report of work it had taken for ended clears the end
+    /// itself.
+    pub fn report(&mut self, report: BackgroundReport) {
+        self.reports = self.reports.saturating_add(1);
+        self.last_report = Some(report);
+    }
+
     /// Whether the work is running as far as the transcript tells: no end
     /// recorded yet, and the transcript records ends
     /// ([`EndRecording::Recorded`]). See [`BackgroundWork`] for what that
     /// can and cannot mean.
+    ///
+    /// Work that has stopped to wait on background work of its own
+    /// ([`Self::is_waiting`]) has not ended, so it is running here;
+    /// [`Self::state`] tells the two apart.
     pub fn is_running(&self) -> bool {
         self.finished.is_none() && self.end_recording.is_recorded()
     }
@@ -446,13 +854,34 @@ impl BackgroundWork {
         self.finished.is_none()
     }
 
-    /// What the transcript tells of the work: running, ended (and how), or
-    /// unknown. `is_running() == false` does not mean ended; this does.
+    /// Whether the work has stopped to wait on background work of its
+    /// own, as far as the transcript tells: it is running
+    /// ([`Self::is_running`]) and its last report is a
+    /// [`BackgroundReportKind::Waiting`] one.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.state(), BackgroundState::Waiting(_))
+    }
+
+    /// What the transcript tells of the work: running, waiting, ended
+    /// (and how), or unknown. `is_running() == false` does not mean
+    /// ended; this does.
+    ///
+    /// An end wins over everything: work that waited and then ended is
+    /// [`Ended`](BackgroundState::Ended). With no end, whether the
+    /// transcript records ends is asked next: work whose end may never
+    /// be recorded is [`Unknown`](BackgroundState::Unknown) even when its
+    /// last report says it was waiting, because it may have resumed and
+    /// ended unseen since (the report is still there to read in
+    /// [`last_report`](Self::last_report)). So
+    /// [`Running`](BackgroundState::Running) and
+    /// [`Waiting`](BackgroundState::Waiting) are exactly the states where
+    /// [`Self::is_running`] holds.
     pub fn state(&self) -> BackgroundState<'_> {
-        match &self.finished {
-            Some(finish) => BackgroundState::Ended(finish),
-            None if self.end_recording.is_recorded() => BackgroundState::Running,
-            None => BackgroundState::Unknown,
+        match (&self.finished, &self.last_report) {
+            (Some(finish), _) => BackgroundState::Ended(finish),
+            (None, _) if !self.end_recording.is_recorded() => BackgroundState::Unknown,
+            (None, Some(report)) if report.is_waiting() => BackgroundState::Waiting(report),
+            (None, _) => BackgroundState::Running,
         }
     }
 }
@@ -465,11 +894,28 @@ impl BackgroundWork {
 /// began), [`Ended`](Self::Ended) work as ended, and
 /// [`Unknown`](Self::Unknown) work as launched with its outcome unknown,
 /// also scoped by `started_at` (work launched long ago has most likely
-/// ended), or not at all.
+/// ended), or not at all. [`Waiting`](Self::Waiting) work has not ended
+/// and is doing nothing itself for now: show it as running, or as
+/// waiting where that is worth telling apart.
+///
+/// Prefer the predicates to a `match`: [`BackgroundWork::is_running`]
+/// (`Running` or `Waiting`), [`BackgroundWork::may_be_running`] (no end
+/// recorded: also `Unknown`), [`BackgroundWork::is_waiting`] and
+/// [`BackgroundWork::has_ended`]. The enum is `#[non_exhaustive]`, so a
+/// `match` outside this crate needs a `_` arm, and that arm has to guess
+/// what a state added later means; each predicate answers one question
+/// and will keep answering it for a new state. Match where the state's
+/// payload is wanted (the end, the waiting report).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BackgroundState<'a> {
     /// No end recorded, and the transcript records ends.
     Running,
+    /// No end recorded, the transcript records ends, and the last report
+    /// says the work stopped with background work of its own still
+    /// running ([`BackgroundReportKind::Waiting`]). It may resume and
+    /// report again, or end.
+    Waiting(&'a BackgroundReport),
     /// The transcript recorded the end.
     Ended(&'a BackgroundFinish),
     /// No end recorded, and the transcript may never record one.
@@ -489,20 +935,36 @@ impl BackgroundWork {
     }
 }
 
-/// What kind of [`BackgroundWork`] a call started. Exhaustive, like
-/// [`ToolCategory`].
+/// What kind of [`BackgroundWork`] a call started.
+///
+/// `#[non_exhaustive]`, like [`BackgroundReportKind`]: a `match` outside
+/// this crate ends in a `_` arm. No provider sets
+/// [`Other`](Self::Other); it is what a kind written by a later version
+/// of toolpath reads as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum BackgroundKind {
     /// A subagent: another model working on a task it was handed.
     Delegation,
     /// Anything else left running: a shell command, a watch on a stream
     /// of events, a slow tool moved out of the way.
     Task,
+    /// A kind this version of toolpath has no name for: what a kind
+    /// written by a later version reads as, so that one new word does not
+    /// fail the read of a whole document. The word itself is not kept (it
+    /// is written back as `"other"`): a consumer can show the work, not
+    /// say what it is.
+    #[serde(other)]
+    Other,
 }
 
 /// The end of a piece of [`BackgroundWork`], as the transcript records it.
+///
+/// `#[non_exhaustive]`: build it with [`BackgroundFinish::new`] and the
+/// `with_*` setters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BackgroundFinish {
     /// When the transcript recorded the end: no earlier than the end
     /// itself, and later when the harness held the news back (a harness
@@ -518,13 +980,45 @@ pub struct BackgroundFinish {
     pub summary: Option<String>,
 }
 
+impl BackgroundFinish {
+    /// An end with the given status, no time and no summary.
+    pub fn new(status: BackgroundStatus) -> Self {
+        Self {
+            at: None,
+            status,
+            summary: None,
+        }
+    }
+
+    /// Sets when the transcript recorded the end.
+    pub fn with_at(mut self, at: impl Into<Option<DateTime<Utc>>>) -> Self {
+        self.at = at.into();
+        self
+    }
+
+    /// Sets what the harness said of the end. Takes a `String` or an
+    /// `Option<String>`; a `&str` needs `.to_string()`.
+    pub fn with_summary(mut self, summary: impl Into<Option<String>>) -> Self {
+        self.summary = summary.into();
+        self
+    }
+}
+
 /// How a piece of [`BackgroundWork`] ended.
 ///
 /// Exhaustive, like [`ToolCategory`] and [`Role`]: a provider's word for
 /// an end that none of these names goes in [`Other`](Self::Other), so a
 /// new provider adds no variant.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// Written as a snake_case word (`"completed"`, ...), and an
+/// [`Other`](Self::Other) as its own word, as [`SessionVia`] is. Read
+/// from a word, so a status a later version names reads as `Other` with
+/// that word, and from the `{"other": word}` an earlier version wrote for
+/// `Other`. Build one from a word with [`BackgroundStatus::from`], which
+/// gives the named variant when there is one. An `Other` holding a named
+/// word equals that variant and hashes alike, so it does no harm; a
+/// `match` still sees it as `Other`.
+#[derive(Debug, Clone)]
 pub enum BackgroundStatus {
     /// It ran to its end.
     Completed,
@@ -543,8 +1037,126 @@ pub enum BackgroundStatus {
     Other(String),
 }
 
+impl BackgroundStatus {
+    /// The word this is written as: the snake_case name, or the
+    /// provider's own word for [`Other`](Self::Other).
+    pub fn as_str(&self) -> &str {
+        match self {
+            BackgroundStatus::Completed => "completed",
+            BackgroundStatus::Failed => "failed",
+            BackgroundStatus::Stopped => "stopped",
+            BackgroundStatus::Expired => "expired",
+            BackgroundStatus::Ended => "ended",
+            BackgroundStatus::Other(word) => word,
+        }
+    }
+}
+
+impl From<&str> for BackgroundStatus {
+    /// Reads a word as written by [`BackgroundStatus::as_str`]; any other
+    /// word is kept in [`BackgroundStatus::Other`].
+    fn from(word: &str) -> Self {
+        match word {
+            "completed" => BackgroundStatus::Completed,
+            "failed" => BackgroundStatus::Failed,
+            "stopped" => BackgroundStatus::Stopped,
+            "expired" => BackgroundStatus::Expired,
+            "ended" => BackgroundStatus::Ended,
+            other => BackgroundStatus::Other(other.to_string()),
+        }
+    }
+}
+
+impl From<String> for BackgroundStatus {
+    fn from(word: String) -> Self {
+        BackgroundStatus::from(word.as_str())
+    }
+}
+
+impl PartialEq for BackgroundStatus {
+    /// Two statuses are equal when they are written the same
+    /// ([`BackgroundStatus::as_str`]), so `Other("completed")` equals
+    /// `Completed`.
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for BackgroundStatus {}
+
+impl std::hash::Hash for BackgroundStatus {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl Serialize for BackgroundStatus {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for BackgroundStatus {
+    /// A word, as [`BackgroundStatus::from`] reads it; or the
+    /// `{"other": word}` an earlier version wrote for
+    /// [`Other`](BackgroundStatus::Other).
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Word;
+
+        impl<'de> serde::de::Visitor<'de> for Word {
+            type Value = BackgroundStatus;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(r#"a status word, or {"other": word}"#)
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                word: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(BackgroundStatus::from(word))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(serde::de::Error::invalid_length(0, &self));
+                };
+                if key != "other" {
+                    return Err(serde::de::Error::unknown_field(&key, &["other"]));
+                }
+                let word: String = map.next_value()?;
+                if let Some(extra) = map.next_key::<String>()? {
+                    return Err(serde::de::Error::unknown_field(&extra, &["other"]));
+                }
+                Ok(BackgroundStatus::from(word))
+            }
+        }
+
+        deserializer.deserialize_any(Word)
+    }
+}
+
+impl std::fmt::Display for BackgroundStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The result of a tool invocation.
+///
+/// `#[non_exhaustive]`: build it with [`ToolResult::new`] (a result that
+/// is no error) or [`ToolResult::error`], so a field added later breaks
+/// no caller. The fields are public to read and to change.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolResult {
     /// The text content returned by the tool — what the model saw.
     pub content: String,
@@ -552,11 +1164,65 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
+impl ToolResult {
+    /// A result the tool did not report as an error.
+    pub fn new(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+        }
+    }
+
+    /// A result the tool reported as an error.
+    pub fn error(content: impl Into<String>) -> Self {
+        Self::new(content).with_is_error(true)
+    }
+
+    /// Sets whether the tool reported an error, for a reader that has
+    /// the flag as a value.
+    pub fn with_is_error(mut self, is_error: bool) -> Self {
+        self.is_error = is_error;
+        self
+    }
+}
+
 /// A single turn in a conversation, from any provider.
+///
+/// `#[non_exhaustive]`: build it with [`Turn::new`] and the `with_*`
+/// setters, so a field added later breaks no caller. The fields are
+/// public to read and to change.
+///
+/// ```
+/// use toolpath_convo::{Role, Turn};
+///
+/// let turn = Turn::new("t1", Role::User, "2026-01-01T00:00:00Z")
+///     .with_text("Rename the column.")
+///     .with_session_id("s1".to_string());
+/// assert_eq!(turn.session_id.as_deref(), Some("s1"));
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Turn {
     /// Unique identifier within the conversation.
     pub id: String,
+
+    /// The conversation this turn was read from, by the id the provider
+    /// loads it by: [`ConversationView::id`] of a whole read that holds
+    /// the turn, and for a watcher, the conversation it was on when it
+    /// read the turn. Every provider sets it. For a provider whose
+    /// conversation spans several files (Claude Code's session chain)
+    /// it names the conversation, not the file: the chain's first
+    /// session, the id `load_conversation` takes. So after a
+    /// [`WatcherEvent::SessionChanged`] that is not
+    /// [`SessionChange::is_same_conversation`], a turn whose
+    /// `session_id` is the change's [`from`](SessionChange::from)
+    /// conversation is one of the conversation left behind (a watcher can
+    /// still update one: work launched there may end later), and one
+    /// whose `session_id` is its [`to`](SessionChange::to) is of the new
+    /// one. `None` in a view read before this field existed, or built
+    /// by hand without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 
     /// Parent turn ID (for branching conversations).
     pub parent_id: Option<String>,
@@ -645,6 +1311,106 @@ pub struct Turn {
 }
 
 impl ToolInvocation {
+    /// A call just made: no result, no category, no background work.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, input: serde_json::Value) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            input,
+            result: None,
+            category: None,
+            background: Vec::new(),
+        }
+    }
+
+    /// Sets the call's result. Takes a [`ToolResult`] or an `Option` of
+    /// one.
+    pub fn with_result(mut self, result: impl Into<Option<ToolResult>>) -> Self {
+        self.result = result.into();
+        self
+    }
+
+    /// Sets toolpath's classification of the call. Takes a
+    /// [`ToolCategory`] or an `Option` of one.
+    pub fn with_category(mut self, category: impl Into<Option<ToolCategory>>) -> Self {
+        self.category = category.into();
+        self
+    }
+
+    /// Adds a piece of work the call left running, after any it holds
+    /// already. Call it once for each, in the order the transcript
+    /// recorded their launches. The work's
+    /// [`ordinal`](BackgroundWork::ordinal) is kept as given: a second
+    /// piece under an id the call holds needs `with_ordinal`.
+    pub fn with_background(mut self, work: BackgroundWork) -> Self {
+        self.background.push(work);
+        self
+    }
+
+    /// The work this call started under the provider's id `id`, if it
+    /// started any. Where the call holds more than one piece of work
+    /// under the id (a provider that gives a spent id to new work), the
+    /// one launched last: to name one piece for good, use its
+    /// [`BackgroundKey`] ([`Self::background_by_key`]).
+    pub fn background_work(&self, id: &str) -> Option<&BackgroundWork> {
+        self.background.iter().rev().find(|work| work.id == id)
+    }
+
+    /// The name of `work`, a piece of this call's work, for its whole
+    /// life: the call's id, the work's id and its
+    /// [`ordinal`](BackgroundWork::ordinal). See
+    /// [`background`](Self::background).
+    pub fn background_key(&self, work: &BackgroundWork) -> BackgroundKey {
+        BackgroundKey::new(self.id.clone(), work.id.clone(), work.ordinal)
+    }
+
+    /// The piece of this call's work `key` names, if the call holds it
+    /// (`None` too for a key of another call).
+    pub fn background_by_key(&self, key: &BackgroundKey) -> Option<&BackgroundWork> {
+        if key.call != self.id {
+            return None;
+        }
+        self.background
+            .iter()
+            .find(|work| work.id == key.work && work.ordinal == key.ordinal)
+    }
+
+    /// [`Self::background_by_key`], to change it.
+    pub fn background_by_key_mut(&mut self, key: &BackgroundKey) -> Option<&mut BackgroundWork> {
+        if key.call != self.id {
+            return None;
+        }
+        self.background
+            .iter_mut()
+            .find(|work| work.id == key.work && work.ordinal == key.ordinal)
+    }
+
+    /// [`Self::background_work`], to change it: what a provider's fold
+    /// sets an end or a report through.
+    pub fn background_work_mut(&mut self, id: &str) -> Option<&mut BackgroundWork> {
+        self.background.iter_mut().rev().find(|work| work.id == id)
+    }
+
+    /// The work this call started that is running as far as the
+    /// transcript tells ([`BackgroundWork::is_running`]), in launch
+    /// order.
+    pub fn running_background(&self) -> impl Iterator<Item = &BackgroundWork> {
+        self.background.iter().filter(|work| work.is_running())
+    }
+
+    /// Whether any work this call started is running as far as the
+    /// transcript tells ([`BackgroundWork::is_running`]).
+    pub fn has_running_background(&self) -> bool {
+        self.running_background().next().is_some()
+    }
+
+    /// Whether any work this call started may be running: no end
+    /// recorded, whether or not the transcript will record one
+    /// ([`BackgroundWork::may_be_running`]).
+    pub fn may_have_running_background(&self) -> bool {
+        self.background.iter().any(BackgroundWork::may_be_running)
+    }
+
     /// The delegation this call stands for, when it is a delegation-type tool call
     /// (`category == Some(ToolCategory::Delegation)`): the call's id is the agent id,
     /// its `prompt` input is the prompt, and its result, when the same turn has one, is the
@@ -674,6 +1440,142 @@ impl ToolInvocation {
 }
 
 impl Turn {
+    /// A turn with the given id, role and timestamp, and nothing else: no
+    /// text, parent, group, thinking, calls, model, usage, environment,
+    /// delegations, file mutations or session.
+    pub fn new(id: impl Into<String>, role: Role, timestamp: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            session_id: None,
+            parent_id: None,
+            group_id: None,
+            role,
+            timestamp: timestamp.into(),
+            text: String::new(),
+            thinking: None,
+            thinking_signature: None,
+            tool_uses: Vec::new(),
+            model: None,
+            provider: None,
+            stop_reason: None,
+            token_usage: None,
+            attributed_token_usage: None,
+            environment: None,
+            delegations: Vec::new(),
+            file_mutations: Vec::new(),
+        }
+    }
+
+    /// Sets the conversation the turn was read from
+    /// ([`Turn::session_id`]). Takes a `String` or an `Option<String>`.
+    pub fn with_session_id(mut self, session_id: impl Into<Option<String>>) -> Self {
+        self.session_id = session_id.into();
+        self
+    }
+
+    /// Sets the parent turn's id. Takes a `String` or an `Option<String>`.
+    pub fn with_parent_id(mut self, parent_id: impl Into<Option<String>>) -> Self {
+        self.parent_id = parent_id.into();
+        self
+    }
+
+    /// Sets the group (source accounting unit) the turn belongs to.
+    pub fn with_group_id(mut self, group_id: impl Into<Option<String>>) -> Self {
+        self.group_id = group_id.into();
+        self
+    }
+
+    /// Sets the visible text.
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.text = text.into();
+        self
+    }
+
+    /// Sets the reasoning text.
+    pub fn with_thinking(mut self, thinking: impl Into<Option<String>>) -> Self {
+        self.thinking = thinking.into();
+        self
+    }
+
+    /// Sets the provider's signature over the thinking.
+    pub fn with_thinking_signature(
+        mut self,
+        signature: impl Into<Option<ThinkingSignature>>,
+    ) -> Self {
+        self.thinking_signature = signature.into();
+        self
+    }
+
+    /// Sets the turn's tool calls.
+    pub fn with_tool_uses(mut self, tool_uses: Vec<ToolInvocation>) -> Self {
+        self.tool_uses = tool_uses;
+        self
+    }
+
+    /// Adds one tool call after those the turn holds.
+    pub fn with_tool_use(mut self, tool_use: ToolInvocation) -> Self {
+        self.tool_uses.push(tool_use);
+        self
+    }
+
+    /// Sets the model identifier.
+    pub fn with_model(mut self, model: impl Into<Option<String>>) -> Self {
+        self.model = model.into();
+        self
+    }
+
+    /// Sets who served the model.
+    pub fn with_provider(mut self, provider: impl Into<Option<String>>) -> Self {
+        self.provider = provider.into();
+        self
+    }
+
+    /// Sets why the turn ended.
+    pub fn with_stop_reason(mut self, stop_reason: impl Into<Option<String>>) -> Self {
+        self.stop_reason = stop_reason.into();
+        self
+    }
+
+    /// Sets the message's total token usage ([`Turn::token_usage`]).
+    pub fn with_token_usage(mut self, usage: impl Into<Option<TokenUsage>>) -> Self {
+        self.token_usage = usage.into();
+        self
+    }
+
+    /// Sets the turn's own attributed spend
+    /// ([`Turn::attributed_token_usage`]).
+    pub fn with_attributed_token_usage(mut self, usage: impl Into<Option<TokenUsage>>) -> Self {
+        self.attributed_token_usage = usage.into();
+        self
+    }
+
+    /// Sets the environment at the time of the turn.
+    pub fn with_environment(mut self, environment: impl Into<Option<EnvironmentSnapshot>>) -> Self {
+        self.environment = environment.into();
+        self
+    }
+
+    /// Sets the sub-agent work delegated from the turn.
+    pub fn with_delegations(mut self, delegations: Vec<DelegatedWork>) -> Self {
+        self.delegations = delegations;
+        self
+    }
+
+    /// Sets the file mutations the turn produced.
+    pub fn with_file_mutations(mut self, file_mutations: Vec<FileMutation>) -> Self {
+        self.file_mutations = file_mutations;
+        self
+    }
+
+    /// Every piece of [`BackgroundWork`] the turn's calls started, with
+    /// the call that started each, in the order of those calls and, for a
+    /// call that started several, of their launches.
+    pub fn background_work(&self) -> impl Iterator<Item = (&ToolInvocation, &BackgroundWork)> {
+        self.tool_uses
+            .iter()
+            .flat_map(|call| call.background.iter().map(move |work| (call, work)))
+    }
+
     /// True when the turn carries no renderable content of its own — no
     /// visible text (ignoring whitespace), thinking, tool uses,
     /// delegations, or file mutations. Such turns are streaming "seeds"
@@ -739,6 +1641,19 @@ pub struct ConversationView {
 }
 
 impl ConversationView {
+    /// Sets [`Turn::session_id`] to the view's [`id`](Self::id) on every
+    /// turn of [`items`](Self::items) that has none (not on turns nested
+    /// in a [`DelegatedWork`]): what a provider's whole read does.
+    pub fn stamp_session_ids(&mut self) {
+        for item in &mut self.items {
+            if let Item::Turn(turn) = item
+                && turn.session_id.is_none()
+            {
+                turn.session_id = Some(self.id.clone());
+            }
+        }
+    }
+
     /// All turns, in order, skipping events.
     pub fn turns(&self) -> impl Iterator<Item = &Turn> {
         self.items.iter().filter_map(Item::as_turn)
@@ -770,11 +1685,11 @@ impl ConversationView {
     }
 
     /// Every piece of [`BackgroundWork`] the conversation's calls started,
-    /// with the call that started each, in the order of those calls.
+    /// with the call that started each, in the order of those calls and,
+    /// for a call that started several, of their launches. A call that
+    /// started several is given once for each.
     pub fn background_work(&self) -> impl Iterator<Item = (&ToolInvocation, &BackgroundWork)> {
-        self.turns()
-            .flat_map(|t| &t.tool_uses)
-            .filter_map(|call| Some((call, call.background.as_ref()?)))
+        self.turns().flat_map(Turn::background_work)
     }
 
     /// The [`BackgroundWork`] running as far as the transcript tells
@@ -797,7 +1712,12 @@ impl ConversationView {
 /// Returned by [`ConversationProvider::load_metadata`] and
 /// [`ConversationProvider::list_metadata`] for listing conversations
 /// without the cost of loading all turns.
+///
+/// `#[non_exhaustive]`: build it with [`ConversationMeta::new`] and the
+/// `with_*` setters. The fields are public to read and to change.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "ConversationMetaWire")]
+#[non_exhaustive]
 pub struct ConversationMeta {
     /// Unique session/conversation identifier.
     pub id: String,
@@ -809,30 +1729,404 @@ pub struct ConversationMeta {
     pub message_count: usize,
     /// Path to the backing file, if file-based.
     pub file_path: Option<PathBuf>,
-    /// Link to the preceding session segment (if this is a continuation).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub predecessor: Option<SessionLink>,
-    /// Link to the following session segment (if this was continued).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub successor: Option<SessionLink>,
+    /// The sessions this one came from, each with how
+    /// ([`SessionLink::via`]). Empty when it came from none, or the
+    /// provider does not say. Which links a provider gives, and whether
+    /// one names a session or a whole conversation, is the provider's to
+    /// document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub predecessors: Vec<SessionLink>,
+    /// The sessions that came from this one, each with how. Empty when
+    /// none did, or the provider does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub successors: Vec<SessionLink>,
 }
 
-// ── Session chaining ─────────────────────────────────────────────────
-
-/// Why two session files are linked.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SessionLinkKind {
-    /// The provider rotated to a new file (plan-mode exit, context overflow, etc.).
-    Rotation,
+/// What a [`ConversationMeta`] is read from: its own fields, and the
+/// `predecessor` and `successor` keys that held one link each before
+/// there could be several. A link under an old key is read as a list of
+/// one, added after the links of the new key unless it is among them.
+#[derive(Deserialize)]
+struct ConversationMetaWire {
+    id: String,
+    started_at: Option<DateTime<Utc>>,
+    last_activity: Option<DateTime<Utc>>,
+    message_count: usize,
+    file_path: Option<PathBuf>,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    predecessors: Vec<SessionLink>,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    successors: Vec<SessionLink>,
+    #[serde(default)]
+    predecessor: Option<SessionLink>,
+    #[serde(default)]
+    successor: Option<SessionLink>,
 }
 
-/// A link between two session segments.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A list that reads `null` as empty, as it reads an absent key.
+fn null_as_empty<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+impl From<ConversationMetaWire> for ConversationMeta {
+    fn from(wire: ConversationMetaWire) -> Self {
+        let with_old = |mut links: Vec<SessionLink>, old: Option<SessionLink>| {
+            links.extend(old.filter(|link| !links.contains(link)));
+            links
+        };
+        Self {
+            id: wire.id,
+            started_at: wire.started_at,
+            last_activity: wire.last_activity,
+            message_count: wire.message_count,
+            file_path: wire.file_path,
+            predecessors: with_old(wire.predecessors, wire.predecessor),
+            successors: with_old(wire.successors, wire.successor),
+        }
+    }
+}
+
+impl ConversationMeta {
+    /// Metadata for the conversation `id`: no times, no messages, no
+    /// file and no links.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            started_at: None,
+            last_activity: None,
+            message_count: 0,
+            file_path: None,
+            predecessors: Vec::new(),
+            successors: Vec::new(),
+        }
+    }
+
+    /// Sets when the conversation started.
+    pub fn with_started_at(mut self, at: impl Into<Option<DateTime<Utc>>>) -> Self {
+        self.started_at = at.into();
+        self
+    }
+
+    /// Sets when the conversation was last active.
+    pub fn with_last_activity(mut self, at: impl Into<Option<DateTime<Utc>>>) -> Self {
+        self.last_activity = at.into();
+        self
+    }
+
+    /// Sets the number of messages (entries).
+    pub fn with_message_count(mut self, count: usize) -> Self {
+        self.message_count = count;
+        self
+    }
+
+    /// Sets the path to the backing file.
+    pub fn with_file_path(mut self, path: impl Into<Option<PathBuf>>) -> Self {
+        self.file_path = path.into();
+        self
+    }
+
+    /// Sets the sessions this one came from.
+    pub fn with_predecessors(mut self, links: Vec<SessionLink>) -> Self {
+        self.predecessors = links;
+        self
+    }
+
+    /// Sets the sessions that came from this one.
+    pub fn with_successors(mut self, links: Vec<SessionLink>) -> Self {
+        self.successors = links;
+        self
+    }
+}
+
+// ── Session lineage ──────────────────────────────────────────────────
+
+/// How one session came from another.
+///
+/// This is a property of the relation between two sessions, not of the
+/// process that wrote them. Only [`Continuation`](Self::Continuation)
+/// means the same conversation goes on
+/// ([`Self::is_same_conversation`]); every other way is a new
+/// conversation that names where it came from. Whether the two were
+/// written by one process is a different question, answered variant by
+/// variant below.
+///
+/// Written as a snake_case string (`"continuation"`, `"clear"`, ...). A
+/// provider's word that none of these names is kept verbatim in
+/// [`Other`](Self::Other) and written back as it was read, so a new way
+/// needs no new variant to pass through; the enum is `#[non_exhaustive]`
+/// all the same, so one can be named later.
+///
+/// Build one from a provider's word with [`SessionVia::from`], which
+/// gives the named variant when there is one. Words are matched as
+/// written, case and all: `"clear"` is [`Clear`](Self::Clear) and
+/// `"Clear"` is `Other("Clear")`. An `Other` holding a named word
+/// (`Other("clear")`, built by hand) is equal to the named variant, has
+/// the same hash, is written the same and reads back as the named
+/// variant, so it does no harm; a `match` still sees it as `Other`,
+/// which is why `from` is the way to build one.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub enum SessionVia {
+    /// The same conversation, carried on in the next file: the harness
+    /// began a new session file and went on. A reader merges the two.
+    ///
+    /// Claude Code: a new file whose first entry carries the old file's
+    /// `sessionId` (a bridge entry), written when it leaves plan mode,
+    /// runs out of context, or is started again with `claude --resume`.
+    #[default]
+    Continuation,
+    /// The person cleared the conversation: a new conversation with none
+    /// of the old one in it, begun by the process that held the old one.
+    ///
+    /// Claude Code: `/clear` begins a new file whose opening
+    /// `derived-from` record names the old one; the old file is not
+    /// written again. Work the process left running runs on, and its
+    /// reports and end are written in the new file.
+    Clear,
+    /// The conversation was compacted: it goes on from a summary of
+    /// what came before.
+    ///
+    /// Claude Code today compacts inside one file and records it there,
+    /// naming the file's own id, so this is rarely a link between two
+    /// sessions at all.
+    Compact,
+    /// A session was resumed.
+    ///
+    /// Claude Code today records a resume inside the resumed file,
+    /// naming the file's own id; when `claude --resume` does begin a new
+    /// file it is a bridge-entry [`Continuation`](Self::Continuation),
+    /// not this.
+    Resume,
+    /// A session another session started, in a process of its own. The
+    /// parent goes on being written by its own process.
+    ///
+    /// Claude Code: the child's opening `derived-from` record names the
+    /// parent, whose file may be in another project directory.
+    Subprocess,
+    /// The provider's word for a way toolpath has no name for, verbatim.
+    /// Build it with [`SessionVia::from`].
+    Other(String),
+}
+
+impl PartialEq for SessionVia {
+    /// Two ways are equal when they are written the same
+    /// ([`SessionVia::as_str`]), so `Other("clear")` equals `Clear`.
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SessionVia {}
+
+impl std::hash::Hash for SessionVia {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl SessionVia {
+    /// The word this is written as: the snake_case name, or the
+    /// provider's own word for [`Other`](Self::Other).
+    pub fn as_str(&self) -> &str {
+        match self {
+            SessionVia::Continuation => "continuation",
+            SessionVia::Clear => "clear",
+            SessionVia::Compact => "compact",
+            SessionVia::Resume => "resume",
+            SessionVia::Subprocess => "subprocess",
+            SessionVia::Other(word) => word,
+        }
+    }
+
+    /// Whether the linked sessions are one conversation: only for
+    /// [`Continuation`](Self::Continuation). A reader merges sessions
+    /// linked this way into one conversation and keeps the rest apart.
+    /// It says nothing of whether one process wrote both.
+    pub fn is_same_conversation(&self) -> bool {
+        *self == SessionVia::Continuation
+    }
+
+    fn is_continuation(&self) -> bool {
+        self.is_same_conversation()
+    }
+}
+
+impl From<&str> for SessionVia {
+    /// Reads a word as written by [`SessionVia::as_str`]; any other word
+    /// is kept in [`SessionVia::Other`].
+    fn from(word: &str) -> Self {
+        match word {
+            "continuation" => SessionVia::Continuation,
+            "clear" => SessionVia::Clear,
+            "compact" => SessionVia::Compact,
+            "resume" => SessionVia::Resume,
+            "subprocess" => SessionVia::Subprocess,
+            other => SessionVia::Other(other.to_string()),
+        }
+    }
+}
+
+impl From<String> for SessionVia {
+    fn from(word: String) -> Self {
+        SessionVia::from(word.as_str())
+    }
+}
+
+impl std::fmt::Display for SessionVia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for SessionVia {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionVia {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Ok(SessionVia::from(String::deserialize(deserializer)?))
+    }
+}
+
+/// A link from one session to another: which session, and how the two
+/// are related ([`SessionVia`]).
+///
+/// Sessions relate many to many: the model lets one session come from
+/// several, and several from one (a session cleared, resumed later by
+/// another process, and cleared again). A link is one edge of that
+/// graph, read from the session that holds it:
+/// [`ConversationMeta::predecessors`] link back to where a session came
+/// from, [`ConversationMeta::successors`] forward to those that came
+/// from it.
+///
+/// `#[non_exhaustive]`: build it with [`SessionLink::new`] or
+/// [`SessionLink::continuation`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SessionLink {
-    /// Session ID of the linked segment.
+    /// Session ID of the linked session.
     pub session_id: String,
-    /// Why the link exists.
-    pub kind: SessionLinkKind,
+    /// How the two are related. Left out when written if it is
+    /// [`SessionVia::Continuation`], which is also what a link with none
+    /// reads as.
+    #[serde(default, skip_serializing_if = "SessionVia::is_continuation")]
+    pub via: SessionVia,
+}
+
+impl SessionLink {
+    /// A link to `session_id`, related the given way.
+    pub fn new(session_id: impl Into<String>, via: SessionVia) -> Self {
+        Self {
+            session_id: session_id.into(),
+            via,
+        }
+    }
+
+    /// A link to the session file the same conversation goes on in, or
+    /// came from ([`SessionVia::Continuation`]).
+    pub fn continuation(session_id: impl Into<String>) -> Self {
+        Self::new(session_id, SessionVia::Continuation)
+    }
+
+    /// Whether the linked session is the same conversation
+    /// ([`SessionVia::is_same_conversation`]).
+    pub fn is_same_conversation(&self) -> bool {
+        self.via.is_same_conversation()
+    }
+}
+
+/// A watcher's move from one session to another
+/// ([`WatcherEvent::SessionChanged`]): both ends, how the one came from
+/// the other, and when.
+///
+/// A [`SessionLink`] is one end of an edge, read from the session that
+/// holds it; this is the whole edge. `#[non_exhaustive]`: build it with
+/// [`SessionChange::new`] and [`with_at`](Self::with_at).
+///
+/// # Which id names the conversation
+///
+/// `from` and `to` name session files. Which id names the
+/// *conversation* after the move turns on `via`:
+///
+/// - A continuation ([`SessionVia::Continuation`]): `to` is the next
+///   file of the same conversation, which keeps the id it had. For
+///   Claude Code that is its first file's id, the one
+///   `load_conversation` takes and every turn's [`Turn::session_id`]
+///   carries, so `to` names no conversation of its own.
+/// - Any other way: `to` is a new conversation and the id it is loaded
+///   by (its first file), and the turns that follow carry it as their
+///   `session_id`.
+///
+/// [`new_conversation`](Self::new_conversation) gives `to` for a move to
+/// a new conversation and `None` for a continuation, and
+/// [`WatcherEvent::conversation_moved_to`] the conversation the last such
+/// move in a batch of events went to.
+///
+/// Serialized as `{"from", "to", "via", "at"}`: `via` is left out for a
+/// continuation (and reads as one when absent), as on a
+/// [`SessionLink`], and `at` when not known.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionChange {
+    /// The session the watcher was following.
+    pub from: String,
+    /// The session it follows now.
+    pub to: String,
+    /// How `to` came from `from`.
+    #[serde(default, skip_serializing_if = "SessionVia::is_continuation")]
+    pub via: SessionVia,
+    /// When the transcript recorded the move, where it says: for Claude
+    /// Code, the first `timestamp` written in `to` (for a `/clear`, when
+    /// the new conversation began; for a rotation, the new file's first
+    /// entry, a copy of the old file's last). `None` when `to` has no
+    /// timestamped line yet, or the provider does not say. Two changes
+    /// are equal only if their times are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<DateTime<Utc>>,
+}
+
+impl SessionChange {
+    /// A move from `from` to `to`, which came from it the given way, at
+    /// no known time.
+    pub fn new(from: impl Into<String>, to: impl Into<String>, via: SessionVia) -> Self {
+        Self {
+            from: from.into(),
+            to: to.into(),
+            via,
+            at: None,
+        }
+    }
+
+    /// Sets when the transcript recorded the move. Takes a time or an
+    /// `Option` of one.
+    pub fn with_at(mut self, at: impl Into<Option<DateTime<Utc>>>) -> Self {
+        self.at = at.into();
+        self
+    }
+
+    /// Whether `to` is the same conversation as `from`
+    /// ([`SessionVia::is_same_conversation`]).
+    pub fn is_same_conversation(&self) -> bool {
+        self.via.is_same_conversation()
+    }
+
+    /// The id of the conversation the watcher is in after the move, when
+    /// it moved to a new one: `to` for any way but a continuation,
+    /// `None` for a continuation (the conversation keeps its id).
+    pub fn new_conversation(&self) -> Option<&str> {
+        (!self.is_same_conversation()).then_some(self.to.as_str())
+    }
 }
 
 // ── Events ───────────────────────────────────────────────────────────
@@ -841,7 +2135,9 @@ pub struct SessionLink {
 ///
 /// # Dispatch
 ///
-/// Use `match` for exhaustive dispatch — the compiler catches new variants:
+/// The enum is `#[non_exhaustive]`: a `match` outside this crate ends in
+/// a `_` arm, so an event added later breaks no consumer. An event a
+/// consumer has no arm for is safe to ignore.
 ///
 /// ```
 /// use toolpath_convo::WatcherEvent;
@@ -858,9 +2154,13 @@ pub struct SessionLink {
 ///             WatcherEvent::TurnRemoved(id) => {
 ///                 println!("removed turn {id}");
 ///             }
+///             WatcherEvent::SessionChanged(change) => {
+///                 println!("session {} -> {} ({})", change.from, change.to, change.via);
+///             }
 ///             WatcherEvent::Progress { kind, data } => {
 ///                 println!("progress ({}): {}", kind, data);
 ///             }
+///             _ => {}
 ///         }
 ///     }
 /// }
@@ -868,28 +2168,47 @@ pub struct SessionLink {
 ///
 /// Convenience methods ([`as_turn`](WatcherEvent::as_turn),
 /// [`turn_id`](WatcherEvent::turn_id), [`is_update`](WatcherEvent::is_update),
-/// [`as_progress`](WatcherEvent::as_progress)) are useful when `Turn` and
-/// `TurnUpdated` collapse into the same code path or for quick field access.
+/// [`as_progress`](WatcherEvent::as_progress),
+/// [`as_session_change`](WatcherEvent::as_session_change)) are useful when
+/// `Turn` and `TurnUpdated` collapse into the same code path or for quick
+/// field access.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum WatcherEvent {
     /// A turn seen for the first time.
     Turn(Box<Turn>),
 
-    /// A previously-emitted turn with additional data filled in: a tool
-    /// result that arrived in a later log entry, or in a later poll; a
-    /// call's [`BackgroundWork`] launched or finished.
+    /// A previously-emitted turn as it now reads: a tool result that
+    /// arrived in a later log entry, or in a later poll; a piece of a
+    /// call's [`BackgroundWork`] launched, reporting or finished; a
+    /// launch taken back.
     ///
     /// Consumers should replace their stored copy of the turn with this
-    /// updated version. The turn's `id` field identifies which turn to
-    /// replace. A watcher that emits these keeps the turns that can still
-    /// change, so a consumer that replaces its copies ends up with the
-    /// turns a whole read would give, without one.
+    /// updated version, whole. The turn's `id` field identifies which
+    /// turn to replace. A watcher that emits these keeps the turns that
+    /// can still change, so a consumer that replaces its copies ends up
+    /// with the turns a whole read would give, without one.
+    ///
+    /// An update is the whole turn, not a change to add to the copy held,
+    /// and it can hold less than the copy before it. A piece of
+    /// background work on a call in an earlier copy can be absent from a
+    /// later one: `toolpath-codex` takes a launch back when the record of
+    /// a process's end shows the call that seemed to start it only polled
+    /// another call's process, and the work then appears on that other
+    /// call's turn, in an update of its own. A consumer that keeps
+    /// anything by a piece of work (a row, a timer, a notification) keys
+    /// it by the call's id and the work's id together, and after each
+    /// update drops what the turn's calls no longer list
+    /// ([`ToolInvocation::background`]).
     ///
     /// It can arrive any number of polls after the turn's own
     /// [`Turn`](Self::Turn) (a subagent's end, minutes later), and for a
     /// turn this watcher never sent as a `Turn` at all: one written before
     /// the watcher was told to skip what was already there. A consumer
-    /// that has no copy of the turn takes the update as the turn.
+    /// that has no copy of the turn takes the update as the turn, with
+    /// one exception: after a [`SessionChanged`](Self::SessionChanged) to
+    /// a new conversation, an update can be for a turn of the
+    /// conversation left, which is no turn of the new one. See there.
     TurnUpdated(Box<Turn>),
 
     /// A turn sent before is gone: the source no longer has it (a message
@@ -899,6 +2218,47 @@ pub enum WatcherEvent {
     /// for a turn it sent (or skipped) before, and may send it for a turn
     /// the consumer never held, which the consumer ignores.
     TurnRemoved(String),
+
+    /// The watcher moved from one session to another and goes on from
+    /// there: the events after this one in the poll, and in later polls,
+    /// come from [`to`](SessionChange::to), except as said below.
+    ///
+    /// [`via`](SessionChange::via) says how `to` came from `from`. A
+    /// watcher sends this only for the links it follows, and which those
+    /// are is the provider's to say: `toolpath-claude` follows a
+    /// [`Continuation`](SessionVia::Continuation) and a
+    /// [`Clear`](SessionVia::Clear), and no other (a
+    /// [`Subprocess`](SessionVia::Subprocess) is another process, which
+    /// it does not follow; it is there to read as lineage). What a
+    /// consumer does turns on [`SessionChange::is_same_conversation`]:
+    ///
+    /// - The same conversation (a continuation), in a new file. Keep
+    ///   everything; the turns that follow add to the ones already held.
+    ///   A whole read gives both files as one conversation.
+    /// - A new conversation (any other way the watcher follows). A
+    ///   consumer may reset what it summarises (its turn list, its
+    ///   counts) and must not stop following: the watcher has not.
+    ///
+    /// After a change to a new conversation a watcher may still send
+    /// [`TurnUpdated`](Self::TurnUpdated) for a turn of the conversation
+    /// it left: `toolpath-claude` does, when background work launched
+    /// before a `/clear` reports or ends in the new file. That turn is
+    /// not a turn of the new conversation, and a whole read of `to` does
+    /// not give it: a consumer must not add it to the turns of `to`. It
+    /// tells one from the other by the turn's [`Turn::session_id`], which
+    /// names the conversation the turn was read from: the new
+    /// conversation's turns carry
+    /// [`SessionChange::new_conversation`] (`to`), and a turn left
+    /// behind carries the id of the conversation it came from. A
+    /// consumer that resets at the change either keeps the turns left
+    /// behind apart and replaces them on update (their background work
+    /// is the same process's and may still run), or drops any update
+    /// whose `session_id` is not the conversation it now shows.
+    ///
+    /// Which id names the conversation after a move, and when it was
+    /// made, is on [`SessionChange`]. A consumer that keeps everything
+    /// across the change replaces by id as always.
+    SessionChanged(SessionChange),
 
     /// A non-conversational progress/status event.
     Progress {
@@ -913,7 +2273,41 @@ impl WatcherEvent {
     pub fn as_turn(&self) -> Option<&Turn> {
         match self {
             WatcherEvent::Turn(t) | WatcherEvent::TurnUpdated(t) => Some(t),
-            WatcherEvent::TurnRemoved(_) | WatcherEvent::Progress { .. } => None,
+            WatcherEvent::TurnRemoved(_)
+            | WatcherEvent::SessionChanged(_)
+            | WatcherEvent::Progress { .. } => None,
+        }
+    }
+
+    /// Returns the [`SessionChange`] of a
+    /// [`SessionChanged`](WatcherEvent::SessionChanged) event.
+    pub fn as_session_change(&self) -> Option<&SessionChange> {
+        match self {
+            WatcherEvent::SessionChanged(change) => Some(change),
+            _ => None,
+        }
+    }
+
+    /// The conversation the last move to a new conversation in `events`
+    /// went to ([`SessionChange::new_conversation`]), or `None` when they
+    /// hold none (only continuations, or no move): the id a consumer
+    /// that loads or names the conversation by id switches to.
+    pub fn conversation_moved_to(events: &[WatcherEvent]) -> Option<&str> {
+        events
+            .iter()
+            .filter_map(WatcherEvent::as_session_change)
+            .filter_map(SessionChange::new_conversation)
+            .next_back()
+    }
+
+    /// Sets [`Turn::session_id`] to `session_id` on the turn this event
+    /// carries, if it has none: for a watcher that knows its
+    /// conversation only where it sends the event.
+    pub fn stamp_session_id(&mut self, session_id: &str) {
+        if let WatcherEvent::Turn(turn) | WatcherEvent::TurnUpdated(turn) = self
+            && turn.session_id.is_none()
+        {
+            turn.session_id = Some(session_id.to_string());
         }
     }
 
@@ -971,12 +2365,14 @@ pub trait ConversationProvider {
     /// Whether this provider fills in [`ToolInvocation::background`].
     ///
     /// When it does, a call with a result and no background work started
-    /// none, and work with no end recorded is running as far as the
-    /// transcript tells, if its [`BackgroundWork::end_recording`] says the
-    /// transcript records ends. When it does not, `background` is `None` on
-    /// every call and says nothing: a call whose result was only a
-    /// receipt cannot be told from one that did all its work. `false`
-    /// unless the provider says otherwise.
+    /// none as far as the transcript tells (a provider says where a later
+    /// line can still add work to such a call), and work with no end
+    /// recorded is running as far as the transcript tells, if its
+    /// [`BackgroundWork::end_recording`] says the transcript records
+    /// ends. When it does not, `background` is empty on every call and
+    /// says nothing: a call whose result was only a receipt cannot be
+    /// told from one that did all its work. `false` unless the provider
+    /// says otherwise.
     fn reports_background_work(&self) -> bool {
         false
     }
@@ -993,9 +2389,15 @@ pub trait ConversationProvider {
 ///   holds a turn with that id, replace that turn in place. A watcher that
 ///   reads its source again from the start (a file rewritten or replaced,
 ///   a store migrated) sends every turn again as `Turn`.
-/// - [`WatcherEvent::TurnUpdated`]: replace the turn with that id in place;
-///   add it at the end when it holds none (one sent before the consumer
-///   started, or skipped by the watcher).
+/// - [`WatcherEvent::TurnUpdated`]: replace the turn with that id in place,
+///   whole (the update can hold less than the copy it replaces: a piece
+///   of background work read earlier can be gone from it); add it at the
+///   end when it holds none (one sent before the consumer started, or
+///   skipped by the watcher). Not so for a turn the consumer
+///   itself let go of at a [`WatcherEvent::SessionChanged`] to a new
+///   conversation: that update is for the conversation left, and is
+///   applied to a copy kept apart or dropped, never added to the new
+///   one's turns.
 /// - [`WatcherEvent::TurnRemoved`]: drop the turn with that id, if held.
 ///
 /// Within one poll no id is both removed and sent (`Turn` or
@@ -1013,9 +2415,10 @@ pub trait ConversationWatcher {
     fn seen_count(&self) -> usize;
 
     /// Whether this watcher fills in [`ToolInvocation::background`], and
-    /// reports a launch and an end as a [`WatcherEvent::TurnUpdated`]: the
-    /// watcher-side [`ConversationProvider::reports_background_work`].
-    /// `false` unless the watcher says otherwise.
+    /// reports a launch, a report, an end, and a launch taken back, as a
+    /// [`WatcherEvent::TurnUpdated`]: the watcher-side
+    /// [`ConversationProvider::reports_background_work`]. `false` unless
+    /// the watcher says otherwise.
     fn reports_background_work(&self) -> bool {
         false
     }
@@ -1032,28 +2435,22 @@ mod tests {
 
     #[test]
     fn a_delegation_tool_call_is_a_delegation_and_no_other_tool_is() {
-        let call = ToolInvocation {
-            id: "call-1".into(),
-            name: "task_v2".into(),
-            input: serde_json::json!({"prompt": "count the words"}),
-            result: Some(ToolResult {
-                content: "42".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::Delegation),
-            background: None,
-        };
+        let call = ToolInvocation::new(
+            "call-1",
+            "task_v2",
+            serde_json::json!({"prompt": "count the words"}),
+        )
+        .with_category(ToolCategory::Delegation)
+        .with_result(ToolResult::new("42"));
         let d = call.as_delegation().expect("a delegation");
         assert_eq!(d.agent_id, "call-1");
         assert_eq!(d.prompt, "count the words");
         assert_eq!(d.result.as_deref(), Some("42"));
         assert!(d.turns.is_empty());
 
-        let no_prompt = ToolInvocation {
-            input: serde_json::json!({}),
-            result: None,
-            ..call.clone()
-        };
+        let mut no_prompt = call.clone();
+        no_prompt.input = serde_json::json!({});
+        no_prompt.result = None;
         let d = no_prompt.as_delegation().expect("a delegation");
         assert_eq!(d.prompt, "");
         assert_eq!(d.result, None);
@@ -1063,10 +2460,7 @@ mod tests {
             Some(ToolCategory::Shell),
             Some(ToolCategory::FileRead),
         ] {
-            let other = ToolInvocation {
-                category,
-                ..call.clone()
-            };
+            let other = call.clone().with_category(category);
             assert!(other.as_delegation().is_none(), "{category:?}");
         }
     }
@@ -1077,79 +2471,39 @@ mod tests {
             started_at: None,
             last_activity: None,
             items: vec![
-                Item::Turn(Turn {
-                    provider: None,
-                    id: "t1".into(),
-                    parent_id: None,
-                    group_id: None,
-                    role: Role::User,
-                    timestamp: "2026-01-01T00:00:00Z".into(),
-                    text: "Fix the authentication bug in login.rs".into(),
-                    thinking: None,
-                    thinking_signature: None,
-                    tool_uses: vec![],
-                    model: None,
-                    stop_reason: None,
-                    token_usage: None,
-                    attributed_token_usage: None,
-                    environment: None,
-                    delegations: vec![],
-                    file_mutations: Vec::new(),
-                }),
-                Item::Turn(Turn {
-                    provider: None,
-                    id: "t2".into(),
-                    parent_id: Some("t1".into()),
-                    group_id: None,
-                    role: Role::Assistant,
-                    timestamp: "2026-01-01T00:00:01Z".into(),
-                    text: "I'll fix that for you.".into(),
-                    thinking: Some("The bug is in the token validation".into()),
-                    thinking_signature: None,
-                    tool_uses: vec![ToolInvocation {
-                        id: "tool-1".into(),
-                        name: "Read".into(),
-                        input: serde_json::json!({"file": "src/login.rs"}),
-                        result: Some(ToolResult {
-                            content: "fn login() { ... }".into(),
-                            is_error: false,
+                Item::Turn(
+                    Turn::new("t1", Role::User, "2026-01-01T00:00:00Z")
+                        .with_text("Fix the authentication bug in login.rs"),
+                ),
+                Item::Turn(
+                    Turn::new("t2", Role::Assistant, "2026-01-01T00:00:01Z")
+                        .with_parent_id("t1".to_string())
+                        .with_text("I'll fix that for you.")
+                        .with_thinking("The bug is in the token validation".to_string())
+                        .with_tool_uses(vec![
+                            ToolInvocation::new(
+                                "tool-1",
+                                "Read",
+                                serde_json::json!({"file": "src/login.rs"}),
+                            )
+                            .with_category(ToolCategory::FileRead)
+                            .with_result(ToolResult::new("fn login() { ... }")),
+                        ])
+                        .with_model("claude-opus-4-6".to_string())
+                        .with_stop_reason("end_turn".to_string())
+                        .with_token_usage(TokenUsage {
+                            input_tokens: Some(100),
+                            output_tokens: Some(50),
+                            cache_read_tokens: None,
+                            cache_write_tokens: None,
+                            ..Default::default()
                         }),
-                        category: Some(ToolCategory::FileRead),
-                        background: None,
-                    }],
-                    model: Some("claude-opus-4-6".into()),
-                    stop_reason: Some("end_turn".into()),
-                    token_usage: Some(TokenUsage {
-                        input_tokens: Some(100),
-                        output_tokens: Some(50),
-                        cache_read_tokens: None,
-                        cache_write_tokens: None,
-                        ..Default::default()
-                    }),
-                    attributed_token_usage: None,
-                    environment: None,
-                    delegations: vec![],
-                    file_mutations: Vec::new(),
-                }),
-                Item::Turn(Turn {
-                    provider: None,
-                    id: "t3".into(),
-                    parent_id: Some("t2".into()),
-                    group_id: None,
-                    role: Role::User,
-                    timestamp: "2026-01-01T00:00:02Z".into(),
-                    text: "Thanks!".into(),
-                    thinking: None,
-                    thinking_signature: None,
-                    tool_uses: vec![],
-                    model: None,
-                    stop_reason: None,
-                    token_usage: None,
-                    attributed_token_usage: None,
-                    environment: None,
-                    delegations: vec![],
-                    file_mutations: Vec::new(),
-                }),
+                ),
+                Item::Turn(
+                    Turn::new("t3", Role::User, "2026-01-01T00:00:02Z")
+                        .with_parent_id("t2".to_string())
+                        .with_text("Thanks!"),
+                ),
             ],
             total_usage: None,
             provider_id: None,
@@ -1401,14 +2755,8 @@ mod tests {
 
     #[test]
     fn test_tool_category_serde() {
-        let ti = ToolInvocation {
-            id: "t1".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({"command": "ls"}),
-            result: None,
-            category: Some(ToolCategory::Shell),
-            background: None,
-        };
+        let ti = ToolInvocation::new("t1", "Bash", serde_json::json!({"command": "ls"}))
+            .with_category(ToolCategory::Shell);
         let json = serde_json::to_string(&ti).unwrap();
         assert!(json.contains("\"shell\""));
         let back: ToolInvocation = serde_json::from_str(&json).unwrap();
@@ -1417,30 +2765,17 @@ mod tests {
 
     #[test]
     fn test_tool_category_none_skipped() {
-        let ti = ToolInvocation {
-            id: "t1".into(),
-            name: "CustomTool".into(),
-            input: serde_json::json!({}),
-            result: None,
-            category: None,
-            background: None,
-        };
+        let ti = ToolInvocation::new("t1", "CustomTool", serde_json::json!({}));
         let json = serde_json::to_string(&ti).unwrap();
         assert!(!json.contains("category"));
     }
 
     fn background_call(id: &str, work: Option<BackgroundWork>) -> ToolInvocation {
-        ToolInvocation {
-            id: id.into(),
-            name: "Agent".into(),
-            input: serde_json::json!({"prompt": "look"}),
-            result: Some(ToolResult {
-                content: "launched".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::Delegation),
-            background: work,
-        }
+        let mut call = ToolInvocation::new(id, "Agent", serde_json::json!({"prompt": "look"}))
+            .with_category(ToolCategory::Delegation)
+            .with_result(ToolResult::new("launched"));
+        call.background.extend(work);
+        call
     }
 
     fn at(s: &str) -> DateTime<Utc> {
@@ -1449,54 +2784,411 @@ mod tests {
 
     #[test]
     fn background_work_round_trips_and_is_omitted_when_absent() {
-        let work = BackgroundWork {
-            id: "a1".into(),
-            kind: BackgroundKind::Delegation,
-            label: Some("Review the parser".into()),
-            started_at: Some(at("2026-01-01T00:00:01Z")),
-            finished: Some(BackgroundFinish {
-                at: Some(at("2026-01-01T00:05:00Z")),
-                status: BackgroundStatus::Other("vanished".into()),
-                summary: Some("Agent finished".into()),
-            }),
-            end_recording: EndRecording::Unknown,
-        };
+        let work = BackgroundWork::new("a1", BackgroundKind::Delegation)
+            .with_label("Review the parser".to_string())
+            .with_started_at(at("2026-01-01T00:00:01Z"))
+            .with_finished(
+                BackgroundFinish::new(BackgroundStatus::Other("vanished".into()))
+                    .with_at(at("2026-01-01T00:05:00Z"))
+                    .with_summary("Agent finished".to_string()),
+            )
+            .with_end_recording(EndRecording::Unknown);
         let call = background_call("c1", Some(work.clone()));
         let json = serde_json::to_value(&call).unwrap();
-        assert_eq!(json["background"]["kind"], "delegation");
-        assert_eq!(json["background"]["end_recording"], "unknown");
-        assert_eq!(
-            json["background"]["finished"]["status"]["other"],
-            "vanished"
-        );
+        assert!(json["background"].is_array(), "{json}");
+        assert_eq!(json["background"][0]["kind"], "delegation");
+        assert_eq!(json["background"][0]["end_recording"], "unknown");
+        assert_eq!(json["background"][0]["finished"]["status"], "vanished");
         let back: ToolInvocation = serde_json::from_value(json).unwrap();
-        assert_eq!(back.background, Some(work));
+        assert_eq!(back.background, [work]);
 
         let none = serde_json::to_string(&background_call("c2", None)).unwrap();
         assert!(!none.contains("background"));
         let old = r#"{"id":"t1","name":"Bash","input":{},"result":null}"#;
         let old: ToolInvocation = serde_json::from_str(old).unwrap();
-        assert!(old.background.is_none());
+        assert!(old.background.is_empty());
+    }
+
+    /// The four shapes `background` has been written in: left out, `null`,
+    /// one object (when a call held at most one piece of work), a list.
+    #[test]
+    fn background_reads_absent_null_one_object_and_a_list() {
+        let read = |background: Option<serde_json::Value>| -> Vec<String> {
+            let mut call = serde_json::json!({
+                "id": "t1", "name": "exec", "input": {}, "result": null
+            });
+            if let Some(background) = background {
+                call["background"] = background;
+            }
+            let call: ToolInvocation = serde_json::from_value(call).unwrap();
+            call.background.into_iter().map(|w| w.id).collect()
+        };
+        let work = |id: &str| serde_json::json!({"id": id, "kind": "task"});
+        assert!(read(None).is_empty());
+        assert!(read(Some(serde_json::Value::Null)).is_empty());
+        assert_eq!(read(Some(work("p1"))), ["p1"]);
+        assert_eq!(read(Some(serde_json::json!([]))), [] as [&str; 0]);
+        assert_eq!(
+            read(Some(serde_json::json!([work("cell"), work("p1")]))),
+            ["cell", "p1"],
+            "in the order written"
+        );
+        // One object keeps every field it was written with.
+        let old = serde_json::json!({
+            "id": "t1", "name": "Agent", "input": {}, "result": null,
+            "background": {
+                "id": "a1", "kind": "delegation", "label": "look",
+                "finished": {"status": "completed"}, "end_recording": "unknown"
+            }
+        });
+        let old: ToolInvocation = serde_json::from_value(old).unwrap();
+        let [work] = old.background.as_slice() else {
+            panic!("one piece of work: {:?}", old.background);
+        };
+        assert_eq!(work.kind, BackgroundKind::Delegation);
+        assert_eq!(work.label.as_deref(), Some("look"));
+        assert!(work.has_ended());
+        assert_eq!(work.end_recording, EndRecording::Unknown);
+        // Neither an object nor a list is an error, not an empty list.
+        let bad = serde_json::json!({
+            "id": "t1", "name": "exec", "input": {}, "result": null, "background": "p1"
+        });
+        assert!(serde_json::from_value::<ToolInvocation>(bad).is_err());
+    }
+
+    /// A piece of work that does not read fails the read with what is
+    /// wrong with it, not with a word about the shapes tried.
+    #[test]
+    fn a_background_that_does_not_read_says_why() {
+        let read = |background: &str| {
+            let text = format!(
+                r#"{{"id":"c","name":"n","input":{{}},"result":null,"background":{background}}}"#
+            );
+            serde_json::from_str::<ToolInvocation>(&text)
+                .map(|c| c.background.len())
+                .map_err(|e| e.to_string())
+        };
+        let w = r#"{"id":"w","kind":"task"}"#;
+        for (bad, says) in [
+            ("7", "invalid type: integer `7`"),
+            ("\"x\"", "invalid type: string \"x\""),
+            (&format!("[{w},7]") as &str, "invalid type: integer `7`"),
+            (r#"[{"kind":"task"}]"#, "missing field `id`"),
+            (
+                r#"{"id":7,"kind":"task"}"#,
+                "invalid type: integer `7`, expected a string",
+            ),
+        ] {
+            let err = read(bad).expect_err(bad);
+            assert!(err.contains(says), "{bad}: {err}");
+            assert!(!err.contains("untagged"), "{bad}: {err}");
+        }
+        assert_eq!(read("null"), Ok(0));
+        assert_eq!(read(w), Ok(1));
+        assert_eq!(read(&format!("[{w},{w}]")), Ok(2));
+    }
+
+    /// A word a later version writes for a kind, a status or how ends are
+    /// recorded reads, so one new word does not fail a whole read.
+    #[test]
+    fn a_word_from_a_later_version_reads_without_failing_the_read() {
+        let work: BackgroundWork = serde_json::from_str(
+            r#"{"id":"w","kind":"timer","finished":{"status":"timed_out"},"end_recording":"maybe"}"#,
+        )
+        .unwrap();
+        assert_eq!(work.kind, BackgroundKind::Other);
+        assert_eq!(
+            work.finished.as_ref().unwrap().status,
+            BackgroundStatus::Other("timed_out".into())
+        );
+        assert_eq!(work.end_recording, EndRecording::Unknown);
+        // Each is written back as this version names it.
+        let json = serde_json::to_value(&work).unwrap();
+        assert_eq!(json["kind"], "other");
+        assert_eq!(json["finished"]["status"], "timed_out");
+        assert_eq!(json["end_recording"], "unknown");
+        for (word, recording) in [
+            ("recorded", EndRecording::Recorded),
+            ("unknown", EndRecording::Unknown),
+        ] {
+            let read: EndRecording = serde_json::from_value(serde_json::json!(word)).unwrap();
+            assert_eq!(read, recording);
+            assert_eq!(serde_json::to_value(recording).unwrap(), word);
+        }
+        for (word, kind) in [
+            ("delegation", BackgroundKind::Delegation),
+            ("task", BackgroundKind::Task),
+            ("other", BackgroundKind::Other),
+        ] {
+            let read: BackgroundKind = serde_json::from_value(serde_json::json!(word)).unwrap();
+            assert_eq!(read, kind);
+            assert_eq!(serde_json::to_value(kind).unwrap(), word);
+        }
+    }
+
+    /// A status is written as a bare word, its provider's own word for
+    /// [`BackgroundStatus::Other`]; the `{"other": word}` form written
+    /// before still reads.
+    #[test]
+    fn a_status_is_a_bare_word_both_ways() {
+        let named = [
+            ("completed", BackgroundStatus::Completed),
+            ("failed", BackgroundStatus::Failed),
+            ("stopped", BackgroundStatus::Stopped),
+            ("expired", BackgroundStatus::Expired),
+            ("ended", BackgroundStatus::Ended),
+            ("not_found", BackgroundStatus::Other("not_found".into())),
+        ];
+        for (word, status) in named {
+            assert_eq!(serde_json::to_value(&status).unwrap(), word);
+            let read: BackgroundStatus = serde_json::from_value(serde_json::json!(word)).unwrap();
+            assert_eq!(read, status);
+            assert_eq!(BackgroundStatus::from(word), status);
+            assert_eq!(status.as_str(), word);
+        }
+        let old: BackgroundStatus =
+            serde_json::from_value(serde_json::json!({"other": "vanished"})).unwrap();
+        assert_eq!(old, BackgroundStatus::Other("vanished".into()));
+        let old: BackgroundStatus =
+            serde_json::from_value(serde_json::json!({"other": "failed"})).unwrap();
+        assert_eq!(old, BackgroundStatus::Failed, "a named word is the variant");
+        // An `Other` holding a named word is that variant, as for
+        // `SessionVia`.
+        assert_eq!(
+            BackgroundStatus::Other("completed".into()),
+            BackgroundStatus::Completed
+        );
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(BackgroundStatus::Other("completed".into()));
+        assert!(seen.contains(&BackgroundStatus::Completed));
+        for bad in [serde_json::json!(7), serde_json::json!({"else": "x"})] {
+            assert!(serde_json::from_value::<BackgroundStatus>(bad).is_err());
+        }
+    }
+
+    /// `null` for a list of links reads as no links, as an absent key
+    /// does.
+    #[test]
+    fn null_links_read_as_none() {
+        let meta: ConversationMeta = serde_json::from_str(
+            r#"{"id":"x","started_at":null,"last_activity":null,"message_count":0,"file_path":null,"predecessors":null,"successors":null}"#,
+        )
+        .unwrap();
+        assert!(meta.predecessors.is_empty() && meta.successors.is_empty());
+    }
+
+    /// A piece of work is named for good by its call, its id and its
+    /// ordinal: two pieces under one id on one call are two keys.
+    #[test]
+    fn a_piece_of_work_is_found_by_its_key() {
+        let first = BackgroundWork::new("4100", BackgroundKind::Task);
+        let second = BackgroundWork::new("4100", BackgroundKind::Task).with_ordinal(1);
+        let call = ToolInvocation::new("c1", "exec", serde_json::json!({}))
+            .with_background(first.clone())
+            .with_background(second.clone());
+        let keys: Vec<BackgroundKey> = call
+            .background
+            .iter()
+            .map(|w| call.background_key(w))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                BackgroundKey::new("c1", "4100", 0),
+                BackgroundKey::new("c1", "4100", 1)
+            ]
+        );
+        assert_eq!(call.background_by_key(&keys[0]), Some(&first));
+        assert_eq!(call.background_by_key(&keys[1]), Some(&second));
+        assert_eq!(
+            call.background_by_key(&BackgroundKey::new("c2", "4100", 0)),
+            None
+        );
+        assert_eq!(call.background_work("4100"), Some(&second), "the latest");
+        // The ordinal is left out of the JSON when 0, and reads back.
+        let json = serde_json::to_value(&call).unwrap();
+        assert!(json["background"][0].get("ordinal").is_none());
+        assert_eq!(json["background"][1]["ordinal"], 1);
+        let back: ToolInvocation = serde_json::from_value(json).unwrap();
+        assert_eq!(back.background, call.background);
+        let key = serde_json::to_value(&keys[0]).unwrap();
+        assert_eq!(key, serde_json::json!({"call": "c1", "work": "4100"}));
+        assert_eq!(
+            serde_json::from_value::<BackgroundKey>(key).unwrap(),
+            keys[0]
+        );
+    }
+
+    /// A turn is built with `new` and the setters, and names the session
+    /// it was read from; a view and an event can stamp it.
+    #[test]
+    fn a_turn_is_built_and_names_its_session() {
+        let turn = Turn::new("t1", Role::Assistant, "2026-01-01T00:00:00Z")
+            .with_text("Done.")
+            .with_parent_id("t0".to_string())
+            .with_model("m".to_string())
+            .with_tool_use(ToolInvocation::new("c1", "Bash", serde_json::json!({})));
+        assert_eq!(turn.session_id, None);
+        assert_eq!(turn.parent_id.as_deref(), Some("t0"));
+        assert_eq!(turn.tool_uses.len(), 1);
+        let json = serde_json::to_value(&turn).unwrap();
+        assert!(json.get("session_id").is_none(), "left out when unknown");
+        let named = turn.clone().with_session_id("s1".to_string());
+        let json = serde_json::to_value(&named).unwrap();
+        assert_eq!(json["session_id"], "s1");
+        let back: Turn = serde_json::from_value(json).unwrap();
+        assert_eq!(back.session_id.as_deref(), Some("s1"));
+
+        let mut view = ConversationView {
+            id: "s2".into(),
+            items: vec![Item::Turn(turn.clone()), Item::Turn(named.clone())],
+            ..Default::default()
+        };
+        view.stamp_session_ids();
+        let sessions: Vec<_> = view
+            .turns()
+            .map(|t| t.session_id.clone().unwrap())
+            .collect();
+        assert_eq!(sessions, ["s2", "s1"], "a turn that names one keeps it");
+        let mut event = WatcherEvent::TurnUpdated(Box::new(turn));
+        event.stamp_session_id("s3");
+        assert_eq!(event.as_turn().unwrap().session_id.as_deref(), Some("s3"));
+    }
+
+    /// A session change travels as JSON shaped like a link, says when,
+    /// and names the conversation it moved to.
+    #[test]
+    fn a_session_change_is_serde_dated_and_names_the_conversation() {
+        let at: DateTime<Utc> = "2026-12-01T10:05:00Z".parse().unwrap();
+        let clear = SessionChange::new("a", "b", SessionVia::Clear).with_at(at);
+        let json = serde_json::to_value(&clear).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"from": "a", "to": "b", "via": "clear", "at": "2026-12-01T10:05:00Z"})
+        );
+        assert_eq!(
+            serde_json::from_value::<SessionChange>(json).unwrap(),
+            clear
+        );
+        let rotation = SessionChange::new("b", "b2", SessionVia::Continuation);
+        let json = serde_json::to_value(&rotation).unwrap();
+        assert_eq!(json, serde_json::json!({"from": "b", "to": "b2"}));
+        assert_eq!(
+            serde_json::from_value::<SessionChange>(json).unwrap(),
+            rotation
+        );
+
+        assert_eq!(clear.new_conversation(), Some("b"));
+        assert_eq!(rotation.new_conversation(), None);
+        let events = vec![
+            WatcherEvent::SessionChanged(clear.clone()),
+            WatcherEvent::SessionChanged(SessionChange::new("b", "c", SessionVia::Clear)),
+            WatcherEvent::SessionChanged(SessionChange::new("c", "c2", SessionVia::Continuation)),
+        ];
+        assert_eq!(WatcherEvent::conversation_moved_to(&events), Some("c"));
+        assert_eq!(WatcherEvent::conversation_moved_to(&events[2..]), None);
+        assert_eq!(WatcherEvent::conversation_moved_to(&[]), None);
+    }
+
+    #[test]
+    fn a_call_can_hold_several_pieces_of_work() {
+        let cell = BackgroundWork::new("5", BackgroundKind::Task)
+            .with_end_recording(EndRecording::Unknown)
+            .with_finished(BackgroundFinish::new(BackgroundStatus::Completed));
+        let first = BackgroundWork::new("4100", BackgroundKind::Task)
+            .with_label("first".to_string())
+            .with_finished(BackgroundFinish::new(BackgroundStatus::Completed));
+        let again =
+            BackgroundWork::new("4100", BackgroundKind::Task).with_label("again".to_string());
+        let unknown = BackgroundWork::new("4200", BackgroundKind::Task)
+            .with_end_recording(EndRecording::Unknown);
+        let mut call = ToolInvocation::new("c1", "exec", serde_json::json!("script"))
+            .with_background(cell)
+            .with_background(first)
+            .with_background(again)
+            .with_background(unknown);
+        let ids: Vec<&str> = call.background.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, ["5", "4100", "4100", "4200"], "in launch order");
+
+        // By id: the one launched last under it.
+        assert_eq!(
+            call.background_work("4100")
+                .and_then(|w| w.label.as_deref()),
+            Some("again")
+        );
+        assert!(call.background_work("5").is_some_and(|w| w.has_ended()));
+        assert!(call.background_work("nope").is_none());
+        let running: Vec<&str> = call
+            .running_background()
+            .map(|w| w.label.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(running, ["again"]);
+        assert!(call.has_running_background());
+        assert!(call.may_have_running_background());
+
+        call.background_work_mut("4100").unwrap().finished =
+            Some(BackgroundFinish::new(BackgroundStatus::Failed));
+        assert!(!call.has_running_background());
+        assert!(
+            call.may_have_running_background(),
+            "4200 has no end, and may never have one written"
+        );
+        assert_eq!(
+            call.background[1].finished.as_ref().map(|f| &f.status),
+            Some(&BackgroundStatus::Completed),
+            "the earlier run under the id is left alone"
+        );
+
+        // A view gives the call once for each piece of work.
+        let mut view = sample_view();
+        if let Item::Turn(turn) = &mut view.items[1] {
+            turn.tool_uses.push(call);
+            assert_eq!(turn.background_work().count(), 4);
+        }
+        let all: Vec<(&str, &str)> = view
+            .background_work()
+            .map(|(c, w)| (c.id.as_str(), w.id.as_str()))
+            .collect();
+        assert_eq!(
+            all,
+            [("c1", "5"), ("c1", "4100"), ("c1", "4100"), ("c1", "4200")]
+        );
+        assert_eq!(view.running_background_work().count(), 0);
+
+        // And the list round-trips as a list.
+        let json = serde_json::to_value(view.turns().nth(1).unwrap()).unwrap();
+        let written = &json["tool_uses"].as_array().unwrap().last().unwrap()["background"];
+        assert_eq!(written.as_array().map(Vec::len), Some(4), "{written}");
+    }
+
+    #[test]
+    fn a_new_call_is_bare_and_the_setters_fill_it() {
+        let call = ToolInvocation::new("c1", "Bash", serde_json::json!({"command": "ls"}));
+        assert_eq!((call.id.as_str(), call.name.as_str()), ("c1", "Bash"));
+        assert!(call.result.is_none() && call.category.is_none() && call.background.is_empty());
+        let call = call
+            .with_category(ToolCategory::Shell)
+            .with_result(ToolResult::error("no such file"));
+        assert_eq!(call.category, Some(ToolCategory::Shell));
+        let result = call.result.as_ref().unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.content, "no such file");
+        // An `Option` passes through, as for the other builders.
+        let call = call.with_result(None).with_category(None);
+        assert!(call.result.is_none() && call.category.is_none());
+        let ok = ToolResult::new("done");
+        assert!(!ok.is_error);
+        assert!(ToolResult::new("x").with_is_error(true).is_error);
     }
 
     #[test]
     fn background_work_is_running_until_finished_and_placed_by_its_start() {
-        let mut work = BackgroundWork {
-            id: "b1".into(),
-            kind: BackgroundKind::Task,
-            label: None,
-            started_at: Some(at("2026-01-01T00:00:10Z")),
-            finished: None,
-            end_recording: EndRecording::Recorded,
-        };
+        let mut work = BackgroundWork::new("b1", BackgroundKind::Task)
+            .with_started_at(at("2026-01-01T00:00:10Z"));
         assert!(work.is_running());
         assert!(work.started_before(at("2026-01-01T00:00:11Z")));
         assert!(!work.started_before(at("2026-01-01T00:00:10Z")));
-        work.finished = Some(BackgroundFinish {
-            at: None,
-            status: BackgroundStatus::Stopped,
-            summary: None,
-        });
+        work.finished = Some(BackgroundFinish::new(BackgroundStatus::Stopped));
         assert!(!work.is_running());
         work.started_at = None;
         assert!(!work.started_before(at("2030-01-01T00:00:00Z")));
@@ -1504,24 +3196,14 @@ mod tests {
 
     #[test]
     fn work_whose_end_may_not_be_recorded_is_never_running_only_maybe() {
-        let mut work = BackgroundWork {
-            id: "b1".into(),
-            kind: BackgroundKind::Task,
-            label: None,
-            started_at: None,
-            finished: None,
-            end_recording: EndRecording::Unknown,
-        };
+        let mut work = BackgroundWork::new("b1", BackgroundKind::Task)
+            .with_end_recording(EndRecording::Unknown);
         assert!(!work.is_running() && work.may_be_running() && !work.has_ended());
         assert_eq!(work.state(), BackgroundState::Unknown);
         work.end_recording = EndRecording::Recorded;
         assert!(work.is_running() && work.may_be_running());
         assert_eq!(work.state(), BackgroundState::Running);
-        let finish = BackgroundFinish {
-            at: None,
-            status: BackgroundStatus::Completed,
-            summary: None,
-        };
+        let finish = BackgroundFinish::new(BackgroundStatus::Completed);
         let mut ended = work.clone();
         ended.finished = Some(finish.clone());
         ended.end_recording = EndRecording::Unknown;
@@ -1542,6 +3224,420 @@ mod tests {
     }
 
     #[test]
+    fn new_background_work_is_bare_and_the_setters_fill_it() {
+        let bare = BackgroundWork::new("b1", BackgroundKind::Task);
+        assert_eq!(bare.id, "b1");
+        assert_eq!(bare.kind, BackgroundKind::Task);
+        assert_eq!(
+            (&bare.label, bare.started_at, &bare.finished, bare.pid),
+            (&None, None, &None, None)
+        );
+        assert_eq!(bare.end_recording, EndRecording::Recorded);
+        assert_eq!((&bare.last_report, bare.reports), (&None, 0));
+        assert_eq!(bare.state(), BackgroundState::Running);
+
+        let t = at("2026-01-01T00:00:01Z");
+        // A setter takes the value or an `Option` of it.
+        let full = BackgroundWork::new(String::from("b2"), BackgroundKind::Delegation)
+            .with_label(Some("sleep 40".to_string()))
+            .with_started_at(Some(t))
+            .with_end_recording(EndRecording::Unknown)
+            .with_pid(4812)
+            .with_report(BackgroundReport::new(BackgroundReportKind::Event))
+            .with_finished(BackgroundFinish::new(BackgroundStatus::Failed));
+        assert_eq!(full.label.as_deref(), Some("sleep 40"));
+        assert_eq!(full.started_at, Some(t));
+        assert_eq!(full.end_recording, EndRecording::Unknown);
+        assert_eq!(full.pid, Some(4812));
+        assert_eq!(full.reports, 1);
+        assert_eq!(
+            full.finished.as_ref().map(|f| &f.status),
+            Some(&BackgroundStatus::Failed)
+        );
+        assert_eq!(full.clone().with_pid(None).pid, None);
+
+        let finish = BackgroundFinish::new(BackgroundStatus::Expired);
+        assert_eq!((finish.at, &finish.summary), (None, &None));
+        let finish = finish.with_at(t).with_summary("timed out".to_string());
+        assert_eq!(
+            (finish.at, finish.summary.as_deref()),
+            (Some(t), Some("timed out"))
+        );
+
+        let report = BackgroundReport::new(BackgroundReportKind::Waiting);
+        assert_eq!((report.at, &report.summary), (None, &None));
+        assert!(report.is_waiting());
+        let report = report.with_at(t).with_summary("waiting".to_string());
+        assert_eq!(
+            (report.at, report.summary.as_deref()),
+            (Some(t), Some("waiting"))
+        );
+        assert!(!BackgroundReport::new(BackgroundReportKind::Event).is_waiting());
+    }
+
+    #[test]
+    fn a_report_is_counted_and_only_the_last_is_kept() {
+        let mut work = BackgroundWork::new("m1", BackgroundKind::Task);
+        for n in 0..3 {
+            work.report(
+                BackgroundReport::new(BackgroundReportKind::Event)
+                    .with_summary(format!("event {n}")),
+            );
+        }
+        assert_eq!(work.reports, 3);
+        assert_eq!(
+            work.last_report.as_ref().and_then(|r| r.summary.as_deref()),
+            Some("event 2")
+        );
+        // A report is not an end, and does not undo one.
+        assert_eq!(work.state(), BackgroundState::Running);
+        work.finished = Some(BackgroundFinish::new(BackgroundStatus::Completed));
+        work.report(BackgroundReport::new(BackgroundReportKind::Event));
+        assert!(work.has_ended());
+        // The count stops at the top of its range.
+        work.reports = u32::MAX;
+        work.report(BackgroundReport::new(BackgroundReportKind::Event));
+        assert_eq!(work.reports, u32::MAX);
+    }
+
+    #[test]
+    fn the_state_of_work_for_every_end_report_and_recording() {
+        let waiting = BackgroundReport::new(BackgroundReportKind::Waiting)
+            .with_summary("Agent \"nap\" is waiting on its own background work".to_string());
+        let event = BackgroundReport::new(BackgroundReportKind::Event);
+        let finish = BackgroundFinish::new(BackgroundStatus::Completed);
+        let work = |report: Option<&BackgroundReport>, ended: bool, recording| {
+            let mut w = BackgroundWork::new("a1", BackgroundKind::Delegation)
+                .with_end_recording(recording)
+                .with_finished(ended.then(|| finish.clone()));
+            if let Some(report) = report {
+                w.report(report.clone());
+            }
+            w
+        };
+        use EndRecording::{Recorded, Unknown};
+
+        // No end, ends recorded: running, and waiting when the last report says so.
+        let w = work(None, false, Recorded);
+        assert_eq!(w.state(), BackgroundState::Running);
+        assert!(w.is_running() && w.may_be_running() && !w.is_waiting());
+        let w = work(Some(&event), false, Recorded);
+        assert_eq!(w.state(), BackgroundState::Running);
+        assert!(w.is_running() && !w.is_waiting());
+        let w = work(Some(&waiting), false, Recorded);
+        assert_eq!(w.state(), BackgroundState::Waiting(&waiting));
+        assert!(w.is_running() && w.may_be_running() && w.is_waiting() && !w.has_ended());
+
+        // Waiting, then a later event: it resumed, so it runs.
+        let mut w = work(Some(&waiting), false, Recorded);
+        w.report(event.clone());
+        assert_eq!(w.state(), BackgroundState::Running);
+        assert_eq!(w.reports, 2);
+
+        // No end, ends maybe never recorded: unknown, whatever it last said.
+        for report in [None, Some(&event), Some(&waiting)] {
+            let w = work(report, false, Unknown);
+            assert_eq!(w.state(), BackgroundState::Unknown);
+            assert!(!w.is_running() && w.may_be_running() && !w.is_waiting());
+        }
+        assert_eq!(
+            work(Some(&waiting), false, Unknown).last_report,
+            Some(waiting.clone())
+        );
+
+        // An end wins: waiting-then-ended is ended, and keeps the report.
+        for recording in [Recorded, Unknown] {
+            for report in [None, Some(&event), Some(&waiting)] {
+                let w = work(report, true, recording);
+                assert_eq!(w.state(), BackgroundState::Ended(&finish));
+                assert!(!w.is_running() && !w.may_be_running() && !w.is_waiting());
+                assert!(w.has_ended());
+                assert_eq!(w.last_report.as_ref(), report);
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_work_is_listed_as_running() {
+        let waiting = BackgroundWork::new("a1", BackgroundKind::Delegation)
+            .with_report(BackgroundReport::new(BackgroundReportKind::Waiting));
+        let mut view = sample_view();
+        if let Item::Turn(turn) = &mut view.items[1] {
+            turn.tool_uses.push(background_call("c1", Some(waiting)));
+        }
+        assert_eq!(view.running_background_work().count(), 1);
+    }
+
+    #[test]
+    fn reports_and_pid_round_trip_and_are_left_out_when_empty() {
+        let bare = BackgroundWork::new("b1", BackgroundKind::Task);
+        let json = serde_json::to_value(&bare).unwrap();
+        assert_eq!(json, serde_json::json!({"id": "b1", "kind": "task"}));
+        // What was written before reports and pid still reads.
+        let old: BackgroundWork = serde_json::from_value(serde_json::json!({
+            "id": "b1", "kind": "task",
+            "finished": {"status": "completed"},
+            "end_recording": "unknown",
+        }))
+        .unwrap();
+        assert_eq!((&old.last_report, old.reports, old.pid), (&None, 0, None));
+        assert!(old.has_ended());
+        assert_eq!(
+            serde_json::from_value::<BackgroundWork>(json).unwrap(),
+            bare
+        );
+
+        let work = BackgroundWork::new("4812", BackgroundKind::Task)
+            .with_pid(4812)
+            .with_report(BackgroundReport::new(BackgroundReportKind::Event))
+            .with_report(
+                BackgroundReport::new(BackgroundReportKind::Waiting)
+                    .with_at(at("2026-01-01T00:00:06Z"))
+                    .with_summary("waiting".to_string()),
+            );
+        let json = serde_json::to_value(&work).unwrap();
+        assert_eq!(json["pid"], 4812);
+        assert_eq!(json["reports"], 2);
+        assert_eq!(
+            json["last_report"],
+            serde_json::json!({
+                "at": "2026-01-01T00:00:06Z", "kind": "waiting", "summary": "waiting",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<BackgroundWork>(json).unwrap(),
+            work
+        );
+
+        // A report with no kind is an event; one with nothing else writes only its kind.
+        let report: BackgroundReport = serde_json::from_str("{}").unwrap();
+        assert_eq!(report, BackgroundReport::new(BackgroundReportKind::Event));
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            serde_json::json!({"kind": "event"})
+        );
+    }
+
+    #[test]
+    fn a_session_link_says_how_and_only_a_continuation_is_the_same_conversation() {
+        let link = SessionLink::continuation("s1");
+        assert_eq!(link, SessionLink::new("s1", SessionVia::Continuation));
+        assert!(link.is_same_conversation());
+        assert_eq!(SessionVia::default(), SessionVia::Continuation);
+        for via in [
+            SessionVia::Clear,
+            SessionVia::Compact,
+            SessionVia::Resume,
+            SessionVia::Subprocess,
+            SessionVia::Other("fork".into()),
+        ] {
+            assert!(!via.is_same_conversation(), "{via}");
+            assert!(!SessionLink::new("s1", via).is_same_conversation());
+        }
+    }
+
+    #[test]
+    fn a_session_link_round_trips_and_leaves_out_a_continuation() {
+        // A continuation is left out, and a link with no `via` is one.
+        let json = serde_json::to_value(SessionLink::continuation("s1")).unwrap();
+        assert_eq!(json, serde_json::json!({"session_id": "s1"}));
+        let back: SessionLink = serde_json::from_value(json).unwrap();
+        assert_eq!(back, SessionLink::continuation("s1"));
+        // What earlier versions wrote (`kind: "Rotation"`) reads as a continuation.
+        let old: SessionLink =
+            serde_json::from_str(r#"{"session_id":"s1","kind":"Rotation"}"#).unwrap();
+        assert_eq!(old, SessionLink::continuation("s1"));
+
+        for (via, word) in [
+            (SessionVia::Continuation, "continuation"),
+            (SessionVia::Clear, "clear"),
+            (SessionVia::Compact, "compact"),
+            (SessionVia::Resume, "resume"),
+            (SessionVia::Subprocess, "subprocess"),
+            (SessionVia::Other("teleport".into()), "teleport"),
+        ] {
+            assert_eq!(via.as_str(), word);
+            assert_eq!(via.to_string(), word);
+            assert_eq!(serde_json::to_value(&via).unwrap(), serde_json::json!(word));
+            assert_eq!(
+                serde_json::from_value::<SessionVia>(serde_json::json!(word)).unwrap(),
+                via
+            );
+            assert_eq!(SessionVia::from(word), via);
+            assert_eq!(SessionVia::from(word.to_string()), via);
+        }
+        let link = SessionLink::new("s2", SessionVia::Other("teleport".into()));
+        let json = serde_json::to_value(&link).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"session_id": "s2", "via": "teleport"})
+        );
+        assert_eq!(serde_json::from_value::<SessionLink>(json).unwrap(), link);
+
+        let meta = ConversationMeta::new("s2")
+            .with_predecessors(vec![SessionLink::new("s1", SessionVia::Clear)]);
+        let json = serde_json::to_value(&meta).unwrap();
+        assert_eq!(json["predecessors"][0]["via"], "clear");
+        assert!(json.get("successors").is_none());
+        let back: ConversationMeta = serde_json::from_value(json).unwrap();
+        assert_eq!(back.predecessors, meta.predecessors);
+    }
+
+    #[test]
+    fn a_named_word_in_other_is_the_named_variant() {
+        use std::collections::HashSet;
+        for (named, word) in [
+            (SessionVia::Continuation, "continuation"),
+            (SessionVia::Clear, "clear"),
+            (SessionVia::Compact, "compact"),
+            (SessionVia::Resume, "resume"),
+            (SessionVia::Subprocess, "subprocess"),
+        ] {
+            let by_hand = SessionVia::Other(word.into());
+            assert_eq!(by_hand, named);
+            assert_eq!(
+                HashSet::from([by_hand.clone(), named.clone()]).len(),
+                1,
+                "{word}"
+            );
+            assert_eq!(by_hand.is_same_conversation(), named.is_same_conversation());
+            // Written the same, and read back as the named variant.
+            let json = serde_json::to_value(&by_hand).unwrap();
+            assert_eq!(json, serde_json::json!(word));
+            let back: SessionVia = serde_json::from_value(json).unwrap();
+            assert!(!matches!(back, SessionVia::Other(_)));
+            assert_eq!(back, by_hand);
+            assert_eq!(SessionLink::new("s", by_hand), SessionLink::new("s", named));
+        }
+        assert!(SessionVia::Other("continuation".into()).is_same_conversation());
+        let link = SessionLink::new("s1", SessionVia::Other("continuation".into()));
+        assert_eq!(
+            serde_json::to_value(&link).unwrap(),
+            serde_json::json!({"session_id": "s1"})
+        );
+        // Words are matched as written.
+        assert_eq!(SessionVia::from("Clear"), SessionVia::Other("Clear".into()));
+        assert_ne!(SessionVia::from("Clear"), SessionVia::Clear);
+        assert_ne!(SessionVia::Other("a".into()), SessionVia::Other("b".into()));
+    }
+
+    #[test]
+    fn conversation_meta_is_built_bare_and_holds_several_links() {
+        let bare = ConversationMeta::new("s1");
+        assert_eq!(bare.id, "s1");
+        assert_eq!(
+            (bare.started_at, bare.last_activity, bare.message_count),
+            (None, None, 0)
+        );
+        assert!(bare.file_path.is_none());
+        assert!(bare.predecessors.is_empty() && bare.successors.is_empty());
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(json.get("predecessors").is_none() && json.get("successors").is_none());
+
+        let t = at("2026-01-01T00:00:01Z");
+        let meta = ConversationMeta::new("s1")
+            .with_started_at(t)
+            .with_last_activity(Some(t))
+            .with_message_count(5)
+            .with_file_path(PathBuf::from("/tmp/s1.jsonl"))
+            .with_predecessors(vec![SessionLink::new("s0", SessionVia::Subprocess)])
+            .with_successors(vec![
+                SessionLink::new("s2", SessionVia::Clear),
+                SessionLink::new("s3", SessionVia::Clear),
+            ]);
+        assert_eq!((meta.started_at, meta.last_activity), (Some(t), Some(t)));
+        assert_eq!(meta.message_count, 5);
+        assert_eq!(
+            meta.file_path.as_deref(),
+            Some(std::path::Path::new("/tmp/s1.jsonl"))
+        );
+        let json = serde_json::to_value(&meta).unwrap();
+        assert_eq!(json["successors"].as_array().unwrap().len(), 2);
+        let back: ConversationMeta = serde_json::from_value(json).unwrap();
+        assert_eq!(back.predecessors, meta.predecessors);
+        assert_eq!(back.successors, meta.successors);
+    }
+
+    #[test]
+    fn conversation_meta_reads_the_old_single_link_keys() {
+        let base = r#""id":"s2","started_at":null,"last_activity":null,"message_count":3,"file_path":null"#;
+        // No link keys at all.
+        let none: ConversationMeta = serde_json::from_str(&format!("{{{base}}}")).unwrap();
+        assert!(none.predecessors.is_empty() && none.successors.is_empty());
+        assert_eq!(none.message_count, 3);
+        // One link each way, under the old keys and with the old `kind`.
+        let old: ConversationMeta = serde_json::from_str(&format!(
+            r#"{{{base},"predecessor":{{"session_id":"s1","kind":"Rotation"}},"successor":{{"session_id":"s3","via":"clear"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(old.predecessors, [SessionLink::continuation("s1")]);
+        assert_eq!(old.successors, [SessionLink::new("s3", SessionVia::Clear)]);
+        // Written back under the new keys only.
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(json.get("predecessor").is_none() && json.get("successor").is_none());
+        assert_eq!(json["successors"][0]["session_id"], "s3");
+        // Both keys: the old link is added once, after the new ones.
+        let both: ConversationMeta = serde_json::from_str(&format!(
+            r#"{{{base},"successors":[{{"session_id":"s3","via":"clear"}},{{"session_id":"s4","via":"clear"}}],"successor":{{"session_id":"s3","via":"clear"}},"predecessors":[{{"session_id":"s0"}}],"predecessor":{{"session_id":"s1"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(both.successors.len(), 2);
+        assert_eq!(
+            both.predecessors,
+            [
+                SessionLink::continuation("s0"),
+                SessionLink::continuation("s1")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_report_kind_from_a_later_version_reads_as_other_and_is_not_waiting() {
+        let report: BackgroundReport =
+            serde_json::from_str(r#"{"kind":"heartbeat","summary":"still here"}"#).unwrap();
+        assert_eq!(report.kind, BackgroundReportKind::Other);
+        assert!(!report.is_waiting());
+        assert_eq!(serde_json::to_value(report.kind).unwrap(), "other");
+        // The whole piece of work still reads, and runs.
+        let work: BackgroundWork = serde_json::from_value(serde_json::json!({
+            "id": "a1", "kind": "delegation", "reports": 4,
+            "last_report": {"kind": "heartbeat"},
+        }))
+        .unwrap();
+        assert_eq!(work.reports, 4);
+        assert_eq!(work.state(), BackgroundState::Running);
+        assert!(work.is_running() && !work.is_waiting());
+        for (word, kind) in [
+            ("event", BackgroundReportKind::Event),
+            ("waiting", BackgroundReportKind::Waiting),
+            ("other", BackgroundReportKind::Other),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<BackgroundReportKind>(word.into()).unwrap(),
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_change_names_both_sessions_and_how() {
+        let change = SessionChange::new("s1", "s2", SessionVia::Clear);
+        assert_eq!(
+            (change.from.as_str(), change.to.as_str(), &change.via),
+            ("s1", "s2", &SessionVia::Clear)
+        );
+        assert!(!change.is_same_conversation());
+        assert!(SessionChange::new("s1", "s2", SessionVia::Continuation).is_same_conversation());
+        let changed = WatcherEvent::SessionChanged(change.clone());
+        assert_eq!(changed.as_session_change(), Some(&change));
+        assert!(changed.as_turn().is_none() && changed.as_progress().is_none());
+        assert!(changed.turn_id().is_none() && changed.removed().is_none());
+        assert!(!changed.is_update());
+        let removed = WatcherEvent::TurnRemoved("t9".into());
+        assert!(removed.as_session_change().is_none());
+    }
+
+    #[test]
     fn a_removal_names_its_turn() {
         let removed = WatcherEvent::TurnRemoved("t9".into());
         assert_eq!(removed.removed(), Some("t9"));
@@ -1551,24 +3647,9 @@ mod tests {
 
     #[test]
     fn a_view_lists_the_background_work_its_calls_started() {
-        let running = BackgroundWork {
-            id: "a1".into(),
-            kind: BackgroundKind::Delegation,
-            label: None,
-            started_at: None,
-            finished: None,
-            end_recording: EndRecording::Recorded,
-        };
-        let done = BackgroundWork {
-            id: "b1".into(),
-            kind: BackgroundKind::Task,
-            finished: Some(BackgroundFinish {
-                at: None,
-                status: BackgroundStatus::Completed,
-                summary: None,
-            }),
-            ..running.clone()
-        };
+        let running = BackgroundWork::new("a1", BackgroundKind::Delegation);
+        let done = BackgroundWork::new("b1", BackgroundKind::Task)
+            .with_finished(BackgroundFinish::new(BackgroundStatus::Completed));
         let mut view = sample_view();
         if let Item::Turn(turn) = &mut view.items[1] {
             turn.tool_uses.push(background_call("c1", Some(running)));
@@ -1590,14 +3671,11 @@ mod tests {
         if let Item::Turn(turn) = &mut view.items[1] {
             turn.tool_uses.push(background_call(
                 "c1",
-                Some(BackgroundWork {
-                    id: "a1".into(),
-                    kind: BackgroundKind::Delegation,
-                    label: Some("look".into()),
-                    started_at: Some(at("2026-01-01T00:00:01Z")),
-                    finished: None,
-                    end_recording: EndRecording::Recorded,
-                }),
+                Some(
+                    BackgroundWork::new("a1", BackgroundKind::Delegation)
+                        .with_label("look".to_string())
+                        .with_started_at(at("2026-01-01T00:00:01Z")),
+                ),
             ));
         }
         let path = derive_path(&view, &DeriveConfig::default());
@@ -1606,7 +3684,7 @@ mod tests {
         let back = extract_conversation(&path);
         let calls: Vec<&ToolInvocation> = back.turns().flat_map(|t| &t.tool_uses).collect();
         assert!(calls.iter().any(|c| c.id == "c1"));
-        assert!(calls.iter().all(|c| c.background.is_none()));
+        assert!(calls.iter().all(|c| c.background.is_empty()));
     }
 
     #[test]
@@ -1656,34 +3734,19 @@ mod tests {
 
     #[test]
     fn test_turn_with_environment_and_delegations() {
-        let turn = Turn {
-            provider: None,
-            id: "t1".into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2026-01-01T00:00:00Z".into(),
-            text: "Delegating...".into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: Some(EnvironmentSnapshot {
+        let turn = Turn::new("t1", Role::Assistant, "2026-01-01T00:00:00Z")
+            .with_text("Delegating...")
+            .with_environment(EnvironmentSnapshot {
                 working_dir: Some("/project".into()),
                 vcs_branch: Some("feat/auth".into()),
                 vcs_revision: None,
-            }),
-            delegations: vec![DelegatedWork {
+            })
+            .with_delegations(vec![DelegatedWork {
                 agent_id: "sub-1".into(),
                 prompt: "Find the bug".into(),
                 turns: vec![],
                 result: None,
-            }],
-            file_mutations: Vec::new(),
-        };
+            }]);
         let json = serde_json::to_string(&turn).unwrap();
         let back: Turn = serde_json::from_str(&json).unwrap();
         assert_eq!(
@@ -1745,15 +3808,9 @@ mod tests {
 
     #[test]
     fn test_conversation_meta() {
-        let meta = ConversationMeta {
-            id: "sess-1".into(),
-            started_at: None,
-            last_activity: None,
-            message_count: 5,
-            file_path: Some("/tmp/test.jsonl".into()),
-            predecessor: None,
-            successor: None,
-        };
+        let meta = ConversationMeta::new("sess-1")
+            .with_message_count(5)
+            .with_file_path(PathBuf::from("/tmp/test.jsonl"));
         let json = serde_json::to_string(&meta).unwrap();
         let back: ConversationMeta = serde_json::from_str(&json).unwrap();
         assert_eq!(back.message_count, 5);
@@ -1849,25 +3906,7 @@ mod tests {
     #[test]
     fn test_turn_is_content_empty() {
         // Turn has no Default; build a whitespace-only base and clone it.
-        let base = Turn {
-            provider: None,
-            id: "t1".into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2026-01-01T00:00:00Z".into(),
-            text: "   ".into(), // whitespace-only counts as empty
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: vec![],
-        };
+        let base = Turn::new("t1", Role::Assistant, "2026-01-01T00:00:00Z").with_text("   ");
         assert!(base.is_content_empty());
 
         // Any one kind of content makes it non-empty.

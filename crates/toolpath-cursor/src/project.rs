@@ -1061,61 +1061,31 @@ mod tests {
     };
 
     fn user_turn(id: &str, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::User,
-            timestamp: "2026-06-01T00:00:00.000Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: Some(EnvironmentSnapshot {
+        Turn::new(id, Role::User, "2026-06-01T00:00:00.000Z")
+            .with_text(text)
+            .with_environment(EnvironmentSnapshot {
                 working_dir: Some("/proj".into()),
                 vcs_branch: None,
                 vcs_revision: None,
-            }),
-            delegations: vec![],
-            file_mutations: vec![],
-        }
+            })
     }
 
     fn assistant_turn(id: &str, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2026-06-01T00:00:01.000Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: Some("claude-opus-4-7".into()),
-            stop_reason: None,
-            token_usage: Some(TokenUsage {
+        Turn::new(id, Role::Assistant, "2026-06-01T00:00:01.000Z")
+            .with_text(text)
+            .with_model("claude-opus-4-7".to_string())
+            .with_token_usage(TokenUsage {
                 input_tokens: Some(10),
                 output_tokens: Some(5),
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 ..Default::default()
-            }),
-            attributed_token_usage: None,
-            environment: Some(EnvironmentSnapshot {
+            })
+            .with_environment(EnvironmentSnapshot {
                 working_dir: Some("/proj".into()),
                 vcs_branch: None,
                 vcs_revision: None,
-            }),
-            delegations: vec![],
-            file_mutations: vec![],
-        }
+            })
     }
 
     fn view_with(turns: Vec<Turn>) -> ConversationView {
@@ -1195,17 +1165,11 @@ mod tests {
     #[test]
     fn shell_tool_use_round_trips_via_native_id() {
         let mut t = assistant_turn("a1", "");
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc1".into(),
-            name: "Bash".into(),
-            input: json!({"command": "ls"}),
-            result: Some(ToolResult {
-                content: "a\nb\n".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::Shell),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new("tc1", "Bash", json!({"command": "ls"}))
+                .with_category(ToolCategory::Shell)
+                .with_result(ToolResult::new("a\nb\n")),
+        ];
         let s = CursorProjector::new().project(&view_with(vec![t])).unwrap();
         let b = &s.bubbles[0];
         assert_eq!(b.capability_type, Some(CAPABILITY_TOOL));
@@ -1223,17 +1187,15 @@ mod tests {
     #[test]
     fn file_write_tool_registers_blobs_and_emits_result() {
         let mut t = assistant_turn("a1", "");
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc2".into(),
-            name: "edit_file_v2".into(),
-            input: json!({"relativeWorkspacePath": "/proj/x.rs"}),
-            result: Some(ToolResult {
-                content: "edited /proj/x.rs".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::FileWrite),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new(
+                "tc2",
+                "edit_file_v2",
+                json!({"relativeWorkspacePath": "/proj/x.rs"}),
+            )
+            .with_category(ToolCategory::FileWrite)
+            .with_result(ToolResult::new("edited /proj/x.rs")),
+        ];
         t.file_mutations = vec![FileMutation {
             path: "/proj/x.rs".into(),
             tool_id: Some("tc2".into()),
@@ -1270,17 +1232,15 @@ mod tests {
     #[test]
     fn errored_tool_emits_null_result_and_status_error() {
         let mut t = assistant_turn("a1", "");
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc3".into(),
-            name: "edit_file_v2".into(),
-            input: json!({"relativeWorkspacePath": "/proj/x.rs"}),
-            result: Some(ToolResult {
-                content: "boom".into(),
-                is_error: true,
-            }),
-            category: Some(ToolCategory::FileWrite),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new(
+                "tc3",
+                "edit_file_v2",
+                json!({"relativeWorkspacePath": "/proj/x.rs"}),
+            )
+            .with_category(ToolCategory::FileWrite)
+            .with_result(ToolResult::error("boom")),
+        ];
         let s = CursorProjector::new().project(&view_with(vec![t])).unwrap();
         let tf = s.bubbles[0].tool_former_data.as_ref().unwrap();
         assert_eq!(tf.status, "error");
@@ -1290,14 +1250,10 @@ mod tests {
     #[test]
     fn no_result_yet_emits_completed_status_not_running() {
         let mut t = assistant_turn("a1", "");
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc4".into(),
-            name: "read_file_v2".into(),
-            input: json!({"target_file": "/proj/x.rs"}),
-            result: None,
-            category: Some(ToolCategory::FileRead),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new("tc4", "read_file_v2", json!({"target_file": "/proj/x.rs"}))
+                .with_category(ToolCategory::FileRead),
+        ];
         let s = CursorProjector::new().project(&view_with(vec![t])).unwrap();
         let tf = s.bubbles[0].tool_former_data.as_ref().unwrap();
         assert_eq!(tf.status, "completed");
@@ -1409,14 +1365,7 @@ mod tests {
     fn every_canonical_tool_name_resolves_to_its_canonical_id() {
         use crate::types::{TOOL_TABLE, TOOL_UNSPECIFIED};
         for &(id, name) in TOOL_TABLE {
-            let tu = ToolInvocation {
-                id: "test".into(),
-                name: name.to_string(),
-                input: json!({}),
-                result: None,
-                category: None,
-                background: None,
-            };
+            let tu = ToolInvocation::new("test", name.to_string(), json!({}));
             let (resolved_id, resolved_name) = super::tool_id_and_name(&tu);
             assert_eq!(
                 resolved_id, id,
@@ -1441,14 +1390,8 @@ mod tests {
             (ToolCategory::Delegation, 48, "task_v2"),
         ];
         for (cat, want_id, want_name) in cases {
-            let tu = ToolInvocation {
-                id: "test".into(),
-                name: "Foreign_Name_Not_In_Cursor".into(),
-                input: json!({}),
-                result: None,
-                category: Some(cat),
-                background: None,
-            };
+            let tu = ToolInvocation::new("test", "Foreign_Name_Not_In_Cursor", json!({}))
+                .with_category(cat);
             let (id, name) = super::tool_id_and_name(&tu);
             assert_eq!(id, want_id, "{cat:?}");
             assert_eq!(name, want_name);
@@ -1457,14 +1400,7 @@ mod tests {
 
     #[test]
     fn foreign_name_without_category_falls_back_to_unspecified() {
-        let tu = ToolInvocation {
-            id: "test".into(),
-            name: "weird_thing_v9".into(),
-            input: json!({}),
-            result: None,
-            category: None,
-            background: None,
-        };
+        let tu = ToolInvocation::new("test", "weird_thing_v9", json!({}));
         let (id, name) = super::tool_id_and_name(&tu);
         assert_eq!(id, crate::types::TOOL_UNSPECIFIED);
         assert_eq!(name, "weird_thing_v9");
@@ -1519,17 +1455,15 @@ mod tests {
     #[test]
     fn edit_tool_with_raw_diff_emits_content_blobs() {
         let mut t = assistant_turn("a1", "");
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc1".into(),
-            name: "edit_file_v2".into(),
-            input: json!({"relativeWorkspacePath": "/proj/x.rs"}),
-            result: Some(ToolResult {
-                content: "ok".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::FileWrite),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new(
+                "tc1",
+                "edit_file_v2",
+                json!({"relativeWorkspacePath": "/proj/x.rs"}),
+            )
+            .with_category(ToolCategory::FileWrite)
+            .with_result(ToolResult::new("ok")),
+        ];
         t.file_mutations = vec![FileMutation {
             path: "/proj/x.rs".into(),
             tool_id: Some("tc1".into()),
@@ -1562,17 +1496,15 @@ mod tests {
     #[test]
     fn edit_tool_with_full_content_prefers_blob_over_reconstruction() {
         let mut t = assistant_turn("a1", "");
-        t.tool_uses = vec![ToolInvocation {
-            id: "tc1".into(),
-            name: "edit_file_v2".into(),
-            input: json!({"relativeWorkspacePath": "/proj/x.rs"}),
-            result: Some(ToolResult {
-                content: "ok".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::FileWrite),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new(
+                "tc1",
+                "edit_file_v2",
+                json!({"relativeWorkspacePath": "/proj/x.rs"}),
+            )
+            .with_category(ToolCategory::FileWrite)
+            .with_result(ToolResult::new("ok")),
+        ];
         t.file_mutations = vec![FileMutation {
             path: "/proj/x.rs".into(),
             tool_id: Some("tc1".into()),
@@ -1611,17 +1543,10 @@ mod tests {
         let mut a = user_turn("a1", "");
         a.role = Role::Assistant;
         a.text = "running it".into();
-        a.tool_uses = vec![ToolInvocation {
-            id: "call-1".into(),
-            name: "Bash".into(),
-            input: serde_json::json!({"command": "ls"}),
-            result: Some(toolpath_convo::ToolResult {
-                content: "notes.txt".into(),
-                is_error: false,
-            }),
-            category: None,
-            background: None,
-        }];
+        a.tool_uses = vec![
+            ToolInvocation::new("call-1", "Bash", serde_json::json!({"command": "ls"}))
+                .with_result(toolpath_convo::ToolResult::new("notes.txt")),
+        ];
         let s = CursorProjector::new()
             .project(&view_with(vec![user_turn("u1", "list the files"), a]))
             .unwrap();

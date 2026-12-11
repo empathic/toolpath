@@ -36,6 +36,7 @@ impl Consumer {
                 }
                 WatcherEvent::TurnRemoved(id) => self.turns.retain(|t| t.id != id),
                 WatcherEvent::Progress { .. } => {}
+                _ => {}
             }
         }
     }

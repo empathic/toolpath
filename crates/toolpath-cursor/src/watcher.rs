@@ -120,6 +120,7 @@ use crate::types::{Bubble, ComposerHead, CursorSession};
 ///         WatcherEvent::TurnUpdated(t) => println!("updated: {}", t.id),
 ///         WatcherEvent::TurnRemoved(id) => println!("removed: {id}"),
 ///         WatcherEvent::Progress { .. } => {}
+///         _ => {}
 ///     }
 /// }
 /// ```
@@ -230,6 +231,11 @@ impl ConversationWatcher {
     pub fn poll(&mut self) -> Result<Vec<WatcherEvent>> {
         let mut events = Vec::new();
         self.read(Some(&mut events))?;
+        // Every turn names the session it was read from, as a whole read
+        // names it (the composer's id).
+        for event in &mut events {
+            event.stamp_session_id(&self.composer_id);
+        }
         Ok(events)
     }
 

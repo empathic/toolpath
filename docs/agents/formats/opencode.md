@@ -800,7 +800,9 @@ A background task that is cancelled gets no such message
 call.
 
 `toolpath-opencode` reads a receipt as `ToolInvocation.background`
-(`kind: Delegation`, `id` = the child session id, `label` = the
+(a list in `toolpath-convo`; a tool part is one task, one shell command
+or one job, in either schema, so an opencode call holds one piece of
+work or none) (`kind: Delegation`, `id` = the child session id, `label` = the
 description, `started_at` = the call's `time.end`) and a synthetic
 `<task …state="completed|error">` part as the end (`Completed` /
 `Failed`, `at` = the message's `time_created`, `summary` = the

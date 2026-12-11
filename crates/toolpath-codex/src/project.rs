@@ -887,53 +887,21 @@ mod tests {
     use toolpath_convo::{TokenUsage, ToolCategory, ToolInvocation, ToolResult};
 
     fn user_turn(id: &str, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::User,
-            timestamp: "2026-04-20T16:00:00.000Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+        Turn::new(id, Role::User, "2026-04-20T16:00:00.000Z").with_text(text)
     }
 
     fn assistant_turn(id: &str, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2026-04-20T16:00:01.000Z".into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: Some("gpt-5.4".into()),
-            stop_reason: Some("stop".into()),
-            token_usage: Some(TokenUsage {
+        Turn::new(id, Role::Assistant, "2026-04-20T16:00:01.000Z")
+            .with_text(text)
+            .with_model("gpt-5.4".to_string())
+            .with_stop_reason("stop".to_string())
+            .with_token_usage(TokenUsage {
                 input_tokens: Some(100),
                 output_tokens: Some(50),
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 ..Default::default()
-            }),
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+            })
     }
 
     fn view_with(turns: Vec<Turn>) -> ConversationView {
@@ -1327,17 +1295,11 @@ mod tests {
     #[test]
     fn assistant_turn_with_function_call_and_output() {
         let mut t = assistant_turn("a1", "Let me check.");
-        t.tool_uses = vec![ToolInvocation {
-            id: "call_001".into(),
-            name: "exec_command".into(),
-            input: json!({"cmd": "pwd"}),
-            result: Some(ToolResult {
-                content: "/tmp\n".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::Shell),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new("call_001", "exec_command", json!({"cmd": "pwd"}))
+                .with_category(ToolCategory::Shell)
+                .with_result(ToolResult::new("/tmp\n")),
+        ];
         let s = CodexProjector::default()
             .project(&view_with(vec![t]))
             .unwrap();
@@ -1388,14 +1350,10 @@ mod tests {
         // Claude's `Bash` should land as Codex's `exec_command` because
         // category routes it through `native_name(Shell, _)`.
         let mut t = assistant_turn("a1", "");
-        t.tool_uses = vec![ToolInvocation {
-            id: "call_x".into(),
-            name: "Bash".into(),
-            input: json!({"command": "ls"}),
-            result: None,
-            category: Some(ToolCategory::Shell),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new("call_x", "Bash", json!({"command": "ls"}))
+                .with_category(ToolCategory::Shell),
+        ];
         let s = CodexProjector::default()
             .project(&view_with(vec![t]))
             .unwrap();
@@ -1416,17 +1374,11 @@ mod tests {
         let patch_body =
             "*** Begin Patch\n*** Add File: hello.rs\n+fn main(){}\n*** End Patch".to_string();
         let mut t = assistant_turn("a1", "");
-        t.tool_uses = vec![ToolInvocation {
-            id: "call_p".into(),
-            name: "apply_patch".into(),
-            input: Value::String(patch_body.clone()),
-            result: Some(ToolResult {
-                content: "ok".into(),
-                is_error: false,
-            }),
-            category: Some(ToolCategory::FileWrite),
-            background: None,
-        }];
+        t.tool_uses = vec![
+            ToolInvocation::new("call_p", "apply_patch", Value::String(patch_body.clone()))
+                .with_category(ToolCategory::FileWrite)
+                .with_result(ToolResult::new("ok")),
+        ];
         let s = CodexProjector::default()
             .project(&view_with(vec![t]))
             .unwrap();

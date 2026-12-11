@@ -135,8 +135,8 @@ note, all `[inferred]` pending a sample):
 | `session.start` | `ConversationView.base` (cwd), `producer`, first turn `model` |
 | `user.message` | `Turn { role: User }` |
 | `assistant.turn_start`/`message`/`turn_end` | `Turn { role: Assistant }`, `group_id` = the turn span |
-| `tool.execution_start` | open a `ToolInvocation { name, input: args }` |
-| `tool.execution_complete` | back-fill `ToolInvocation.result { is_error: !success }` |
+| `tool.execution_start` | open a `ToolInvocation` (`name`, `input` = the args) |
+| `tool.execution_complete` | back-fill `ToolInvocation.result` (`is_error` = `!success`) |
 | `subagent.started`/`completed` | `Turn.delegations` (`DelegatedWork`) |
 | `skill.invoked` | a `Delegation`-category `ToolInvocation`, or a `ConversationEvent` |
 | `hook.*`, `abort` | `ConversationView.events` |

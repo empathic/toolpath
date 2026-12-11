@@ -1169,47 +1169,21 @@ mod tests {
     }
 
     fn user_turn(id: &str, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.to_string(),
-            parent_id: None,
-            group_id: None,
-            role: Role::User,
-            timestamp: "2024-01-01T00:00:00Z".to_string(),
-            text: text.to_string(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+        Turn::new(
+            id.to_string(),
+            Role::User,
+            "2024-01-01T00:00:00Z".to_string(),
+        )
+        .with_text(text.to_string())
     }
 
     fn assistant_turn(id: &str, text: &str) -> Turn {
-        Turn {
-            provider: None,
-            id: id.to_string(),
-            parent_id: None,
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: "2024-01-01T00:00:01Z".to_string(),
-            text: text.to_string(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: vec![],
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: Vec::new(),
-        }
+        Turn::new(
+            id.to_string(),
+            Role::Assistant,
+            "2024-01-01T00:00:01Z".to_string(),
+        )
+        .with_text(text.to_string())
     }
 
     /// Helper: return all conversation entries (headerless lines are separate).
@@ -1492,14 +1466,11 @@ mod tests {
     fn test_assistant_thinking_text_tool_use_produces_parts() {
         let mut turn = assistant_turn("a1", "I'll read the file.");
         turn.thinking = Some("Hmm, need to read the file first.".to_string());
-        turn.tool_uses = vec![ToolInvocation {
-            id: "t1".to_string(),
-            name: "Read".to_string(),
-            input: serde_json::json!({"file_path": "src/main.rs"}),
-            result: None,
-            category: None,
-            background: None,
-        }];
+        turn.tool_uses = vec![ToolInvocation::new(
+            "t1",
+            "Read",
+            serde_json::json!({"file_path": "src/main.rs"}),
+        )];
 
         let view = make_view("sess-1", vec![turn]);
         let convo = ClaudeProjector.project(&view).unwrap();
@@ -1604,17 +1575,14 @@ mod tests {
     #[test]
     fn test_tool_results_emitted_as_separate_user_entries() {
         let mut turn = assistant_turn("a1", "Reading file.");
-        turn.tool_uses = vec![ToolInvocation {
-            id: "t1".to_string(),
-            name: "Read".to_string(),
-            input: serde_json::json!({"file_path": "src/main.rs"}),
-            result: Some(ToolResult {
-                content: "fn main() {}".to_string(),
-                is_error: false,
-            }),
-            category: None,
-            background: None,
-        }];
+        turn.tool_uses = vec![
+            ToolInvocation::new(
+                "t1",
+                "Read",
+                serde_json::json!({"file_path": "src/main.rs"}),
+            )
+            .with_result(ToolResult::new("fn main() {}")),
+        ];
 
         let view = make_view("sess-1", vec![user_turn("u1", "Go"), turn]);
         let convo = ClaudeProjector.project(&view).unwrap();
@@ -1662,17 +1630,10 @@ mod tests {
         // (measured: `400 … tool_result: content cannot be empty if
         // is_error is true`).
         let mut turn = assistant_turn("a1", "Reading a missing file.");
-        turn.tool_uses = vec![ToolInvocation {
-            id: "t1".to_string(),
-            name: "Read".to_string(),
-            input: serde_json::json!({"file_path": "nope.txt"}),
-            result: Some(ToolResult {
-                content: String::new(),
-                is_error: true,
-            }),
-            category: None,
-            background: None,
-        }];
+        turn.tool_uses = vec![
+            ToolInvocation::new("t1", "Read", serde_json::json!({"file_path": "nope.txt"}))
+                .with_result(ToolResult::error("")),
+        ];
         let view = make_view("sess-1", vec![user_turn("u1", "Go"), turn]);
         let convo = ClaudeProjector.project(&view).unwrap();
         let entries = content_entries(&convo);
@@ -1695,14 +1656,8 @@ mod tests {
     #[test]
     fn test_no_tool_result_entry_when_no_results() {
         let mut turn = assistant_turn("a1", "Reading...");
-        turn.tool_uses = vec![ToolInvocation {
-            id: "t1".to_string(),
-            name: "Read".to_string(),
-            input: serde_json::json!({}),
-            result: None, // no result
-            category: None,
-            background: None,
-        }];
+        // No result.
+        turn.tool_uses = vec![ToolInvocation::new("t1", "Read", serde_json::json!({}))];
 
         let view = make_view("sess-1", vec![turn]);
         let convo = ClaudeProjector.project(&view).unwrap();
@@ -1797,14 +1752,11 @@ mod tests {
     #[test]
     fn test_assistant_no_text_only_tool_use_produces_parts() {
         let mut turn = assistant_turn("a1", "");
-        turn.tool_uses = vec![ToolInvocation {
-            id: "t1".to_string(),
-            name: "Bash".to_string(),
-            input: serde_json::json!({"command": "ls"}),
-            result: None,
-            category: None,
-            background: None,
-        }];
+        turn.tool_uses = vec![ToolInvocation::new(
+            "t1",
+            "Bash",
+            serde_json::json!({"command": "ls"}),
+        )];
 
         let view = make_view("sess-1", vec![turn]);
         let convo = ClaudeProjector.project(&view).unwrap();
@@ -1826,28 +1778,10 @@ mod tests {
     fn test_multiple_tool_uses_all_with_results() {
         let mut turn = assistant_turn("a1", "Reading two files.");
         turn.tool_uses = vec![
-            ToolInvocation {
-                id: "t1".to_string(),
-                name: "Read".to_string(),
-                input: serde_json::json!({}),
-                result: Some(ToolResult {
-                    content: "file a".to_string(),
-                    is_error: false,
-                }),
-                category: None,
-                background: None,
-            },
-            ToolInvocation {
-                id: "t2".to_string(),
-                name: "Read".to_string(),
-                input: serde_json::json!({}),
-                result: Some(ToolResult {
-                    content: "file b".to_string(),
-                    is_error: true,
-                }),
-                category: None,
-                background: None,
-            },
+            ToolInvocation::new("t1", "Read", serde_json::json!({}))
+                .with_result(ToolResult::new("file a")),
+            ToolInvocation::new("t2", "Read", serde_json::json!({}))
+                .with_result(ToolResult::error("file b")),
         ];
 
         let view = make_view("sess-1", vec![turn]);
@@ -1904,25 +1838,10 @@ mod tests {
     fn test_partial_tool_results_only_emits_those_with_results() {
         let mut turn = assistant_turn("a1", "Using tools.");
         turn.tool_uses = vec![
-            ToolInvocation {
-                id: "t1".to_string(),
-                name: "Read".to_string(),
-                input: serde_json::json!({}),
-                result: Some(ToolResult {
-                    content: "file content".to_string(),
-                    is_error: false,
-                }),
-                category: None,
-                background: None,
-            },
-            ToolInvocation {
-                id: "t2".to_string(),
-                name: "Write".to_string(),
-                input: serde_json::json!({}),
-                result: None, // no result for this one
-                category: None,
-                background: None,
-            },
+            ToolInvocation::new("t1", "Read", serde_json::json!({}))
+                .with_result(ToolResult::new("file content")),
+            // No result for this one.
+            ToolInvocation::new("t2", "Write", serde_json::json!({})),
         ];
 
         let view = make_view("sess-1", vec![turn]);
@@ -1957,17 +1876,10 @@ mod tests {
             vcs_branch: Some("dev".to_string()),
             vcs_revision: None,
         });
-        turn.tool_uses = vec![ToolInvocation {
-            id: "t1".to_string(),
-            name: "Read".to_string(),
-            input: serde_json::json!({}),
-            result: Some(ToolResult {
-                content: "contents".to_string(),
-                is_error: false,
-            }),
-            category: None,
-            background: None,
-        }];
+        turn.tool_uses = vec![
+            ToolInvocation::new("t1", "Read", serde_json::json!({}))
+                .with_result(ToolResult::new("contents")),
+        ];
 
         let view = make_view("sess-1", vec![turn]);
         let convo = ClaudeProjector.project(&view).unwrap();

@@ -252,45 +252,30 @@ fn view_from_jsonl(
                     .to_string();
                 let input = c.get("input").cloned().unwrap_or(Value::Null);
                 // The JSONL transcript has no tool result (that's why
-                // it's the lossy view); leave `result: None` and let
+                // it's the lossy view); leave the result unset and let
                 // the projector emit a `running` status downstream.
-                ToolInvocation {
-                    id: format!("tool_{tool_counter:04}"),
-                    // Pass the agent-side name through; the projector
-                    // remaps to native via category.
-                    name: name.clone(),
-                    input,
-                    result: None,
-                    // We *can* set category here from the name —
-                    // cursor's `tool_category` handles agent-side
-                    // names (Shell, Write, Read, Glob, …) directly.
-                    category: tool_category(0, &name),
-                    background: None,
-                }
+                //
+                // Pass the agent-side name through; the projector
+                // remaps to native via category. We *can* set category
+                // here from the name — cursor's `tool_category` handles
+                // agent-side names (Shell, Write, Read, Glob, …)
+                // directly.
+                ToolInvocation::new(format!("tool_{tool_counter:04}"), name.clone(), input)
+                    .with_category(tool_category(0, &name))
             })
             .collect();
 
-        turns.push(Turn {
-            provider: None,
-            id: turn_id.clone(),
-            parent_id: prev_id.clone(),
-            group_id: None,
-            role,
-            // Synthesize plausible monotonic timestamps; the
-            // transcript carries no real ones.
-            timestamp: format!("2026-06-01T{:02}:{:02}:00Z", line_no / 60, line_no % 60),
-            text,
-            thinking: None,
-            thinking_signature: None,
-            tool_uses,
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: env_for(),
-            delegations: Vec::new(),
-            file_mutations: Vec::new(),
-        });
+        turns.push(
+            Turn::new(
+                turn_id.clone(),
+                role,
+                format!("2026-06-01T{:02}:{:02}:00Z", line_no / 60, line_no % 60),
+            )
+            .with_parent_id(prev_id.clone())
+            .with_text(text)
+            .with_tool_uses(tool_uses)
+            .with_environment(env_for()),
+        );
         prev_id = Some(turn_id);
     }
 

@@ -2,13 +2,537 @@
 
 All notable changes to the Toolpath workspace are documented here.
 
+## Session lineage, and background work that reports — unreleased
+
+Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
+0.14.0, `toolpath-codex` 0.7.0, `toolpath-gemini` 0.7.0,
+`toolpath-opencode` 0.6.0, `toolpath-cursor` 0.3.0, `toolpath-pi` 0.7.0
+and `toolpath-copilot` 0.2.0, with the section below: none of these
+versions has been published (crates.io has `toolpath-convo` 0.11.1,
+`toolpath-claude` 0.13.3, `toolpath-codex` 0.6.1 and `toolpath-gemini`
+0.6.1), and each is already a breaking minor bump, so the numbers do not
+move again. The last four change only in how they build turns, calls,
+results, background work and metadata, and in setting
+`Turn::session_id` (the last entries below).
+
+These are meant to be the last breaking changes to the types named here.
+`#[non_exhaustive]` now: the structs `Turn`, `ToolInvocation`,
+`ToolResult`, `BackgroundWork`, `BackgroundFinish`, `BackgroundReport`,
+`BackgroundKey`, `SessionLink`, `SessionChange` and `ConversationMeta`
+(built with `new` and `with_*` setters; `ToolResult` with `new` or
+`error`), and the enums
+`WatcherEvent`, `BackgroundState`, `BackgroundReportKind` and
+`SessionVia`, and `BackgroundKind` (a `match` outside the crate ends in
+a `_` arm). Not
+changed: every other struct of `toolpath-convo` with public fields is
+still built with a struct literal, so a field added to one of them is
+still a breaking change. That is `ConversationView` (built with
+`..Default::default()` nearly everywhere, consumers included, so closing
+it would buy little and cost every one of them a rewrite) and
+`DelegatedWork`, and the plain records `TokenUsage`, `FileMutation`,
+`ConversationEvent`, `EnvironmentSnapshot`, `SessionBase`,
+`ProducerInfo`, `ThinkingSignature` and `DeriveConfig`.
+`BackgroundStatus`, `EndRecording`, `ToolCategory`, `Role`, `Item` and
+`ConvoError` stay exhaustive enums (a provider's unnamed status goes in
+`BackgroundStatus::Other`).
+
+- **`toolpath-convo`**: **Breaking** — `Turn` is `#[non_exhaustive]`
+  and gains `session_id: Option<String>`: the conversation the turn was
+  read from, by the id the provider loads it by (`ConversationView::id`
+  of a whole read; for a watcher, the conversation it was on when it read
+  the turn). Every provider sets it: Claude Code the chain head (the
+  conversation, not the file: a rotation keeps it, a `/clear` begins a
+  new one), Codex the rollout's session id, Gemini the chat's session
+  uuid, opencode the session's id, Cursor the composer's (or agent's)
+  id, Pi the header's id, Copilot the session directory's id. A turn
+  nested in a `DelegatedWork` carries what its provider gives it. So
+  after a `SessionChanged` to a new conversation, a `TurnUpdated` for a
+  turn left behind is told by its `session_id`: no set of the ids held
+  at the change is needed. New: `Turn::new(id, role, timestamp)` and a
+  `with_*` setter for every other field (`with_tool_use` adds one call);
+  `ConversationView::stamp_session_ids()` and
+  `WatcherEvent::stamp_session_id(id)` fill it where it is missing;
+  `extract_conversation` stamps every turn it extracts with the path's
+  session id (`None` when the path names no session), as a provider's
+  own whole read does.
+  Left out of the JSON when `None`. Every struct literal in the
+  workspace outside `toolpath-convo` (55, converted by script) now
+  builds through the constructor. Migration:
+
+  ```rust
+  // Before
+  Turn {
+      id: id.into(), parent_id: None, group_id: None, role: Role::User,
+      timestamp: ts.into(), text: text.into(), thinking: None,
+      thinking_signature: None, tool_uses: vec![], model: None,
+      provider: None, stop_reason: None, token_usage: None,
+      attributed_token_usage: None, environment: None,
+      delegations: vec![], file_mutations: vec![],
+  }
+
+  // After
+  Turn::new(id, Role::User, ts).with_text(text)
+
+  // A consumer that reset on a /clear:
+  if turn.session_id.as_deref() != Some(showing.as_str()) {
+      // a turn of the conversation left behind
+  }
+  ```
+- **`toolpath-convo`**: **Breaking** (field) — `BackgroundWork::ordinal:
+  u32` and `BackgroundKey { call, work, ordinal }`: a piece of background
+  work has a name for its whole life. Codex can give a call a second
+  piece under a process id the call already held, so the call's id and
+  the work's id were not unique, and `background_work(id)` ("the latest
+  launched") was ambiguous. The ordinal is the n-th piece under that id
+  on that call, given at launch and never given again on that call,
+  even after a piece is taken back; it is the same in every whole read
+  and every copy of the turn a watcher sends. `ToolInvocation::
+  background_key(&work)`, `background_by_key(&key)` and
+  `background_by_key_mut`; `BackgroundWork::with_ordinal`. Left out of
+  the JSON when 0 (every piece of every provider but such a Codex
+  call). `ToolInvocation::background` documents the guarantee. Migration:
+
+  ```rust
+  // Before: keyed by (call, work id, started_at millis), which can be None
+  let key = (call.id.clone(), work.id.clone(), work.started_at.map(|t| t.timestamp_millis()));
+
+  // After
+  let key = call.background_key(work);          // Hash + Eq + Ord + serde
+  let again = call.background_by_key(&key);
+  ```
+- **`toolpath-convo`**: `SessionChange` is `Serialize`/`Deserialize`
+  (`{"from", "to", "via", "at"}`; `via` left out for a continuation and
+  read as one when absent, as on `SessionLink`), and gains
+  **`at: Option<DateTime<Utc>>`**, when the transcript recorded the move
+  (`with_at`; `toolpath-claude`: the new file's first timestamp, for a
+  `/clear` when the new conversation began, for a rotation the bridge
+  entry's). Two changes are equal only if their times are. Its docs now
+  say which id names the conversation after a move: for a continuation
+  `to` is a file of the same conversation, which keeps its id; for any
+  other way `to` is the new conversation. New:
+  `SessionChange::new_conversation() -> Option<&str>` and
+  `WatcherEvent::conversation_moved_to(&events) -> Option<&str>` (the last
+  move to a new conversation in a batch). Migration:
+
+  ```rust
+  // Before: a mirror struct to put a change on the wire, and a helper
+  struct Wire { from: String, to: String, via: SessionVia }
+  fn moved_to(events: &[WatcherEvent]) -> Option<&str> { /* … */ }
+
+  // After
+  let json = serde_json::to_string(&change)?;
+  let back: SessionChange = serde_json::from_str(&json)?;
+  let to = WatcherEvent::conversation_moved_to(&events);
+  let when = change.at;                       // Option<DateTime<Utc>>
+  ```
+- **`toolpath-convo`**: docs — `BackgroundState` says to prefer the
+  predicates (`is_running`, `may_be_running`, `is_waiting`,
+  `has_ended`) to a match, whose `_` arm has to guess; `pid` says how to
+  guard against reuse (the process's start no later than `started_at`,
+  with a second of slack since `ps -o lstart=` gives whole seconds, and
+  under the harness's process tree where known).
+- **`toolpath-claude`**: a file reached by a move arrives whole in the
+  poll that moves, as the first file does on the first poll: no poll is
+  bounded, so a move bypasses nothing, and is left so.
+- **`toolpath-convo`**: **Breaking** — `ToolInvocation::background` is
+  a list: `Vec<BackgroundWork>` where it was `Option<BackgroundWork>`.
+  It holds every piece of work the call left running, in the order the
+  transcript recorded their launches. One call can leave more than one
+  thing running, and `toolpath-codex` reads such calls (below): a
+  code-mode script that yields as a cell and starts a process that
+  outlives it, or completes with two processes running. With one slot
+  the second was dropped. A piece of work is named by its call's id and
+  its own id together; the id alone can recur on a later call (an agent
+  resumed) and, where a provider gives a spent id to new work (Codex's
+  process ids), on the same call. In JSON the key is left out when the
+  list is empty and is a list otherwise; JSON written before (the key
+  absent, `null`, or one object) still reads, the object as a list of
+  one. New on `ToolInvocation`: `background_work(id) ->
+  Option<&BackgroundWork>` (the piece under that id; the one launched
+  last where there are two), `background_work_mut(id)`,
+  `running_background()` (an iterator over the pieces that
+  `is_running()`), `has_running_background()`,
+  `may_have_running_background()` (any piece with no end recorded,
+  whether or not the transcript will record one). New on `Turn`:
+  `background_work()`, the turn's `(call, work)` pairs.
+  `ConversationView::background_work()` and `running_background_work()`
+  keep their signatures and now give a call once for each piece of its
+  work. Migration, for a consumer that read the one slot:
+
+  ```rust
+  // Before
+  if let Some(work) = call.background.as_ref() {
+      show(&call.id, work);
+  }
+  let running = call.background.as_ref().is_some_and(|w| w.is_running());
+  let none = call.background.is_none();
+
+  // After
+  for work in &call.background {
+      show(&call.id, work);                   // key what you keep by call.background_key(work)
+  }
+  let running = call.has_running_background();
+  let none = call.background.is_empty();
+  let one = call.background_work("61895");    // a piece you know the id of
+  ```
+
+  A consumer that only walked `view.background_work()` or
+  `view.running_background_work()` changes nothing. A provider that set
+  the slot (`call.background = Some(work)`) pushes
+  (`call.background.push(work)`, or `.with_background(work)` when
+  building), and finds the piece to end by id
+  (`call.background_work_mut(id)`), never as "the call's work".
+- **`toolpath-convo`**: **Breaking** — `ToolInvocation` and `ToolResult`
+  are `#[non_exhaustive]`: code outside the crate can no longer build
+  them with a struct literal (or `..Default::default()`), and a pattern
+  that names their fields ends in `..`. Build a call with
+  `ToolInvocation::new(id, name, input)` (no result, no category, no
+  background work) and `with_result`, `with_category` (each takes the
+  value or an `Option` of it) and `with_background(work)` (adds one
+  piece; call it once for each). Build a result with
+  `ToolResult::new(content)` (no error) or `ToolResult::error(content)`;
+  `with_is_error(flag)` is for a reader that has the flag as a value.
+  `id`, `name` and `content` take a `&str` or a `String`. The fields
+  stay public to read and to change. Migration:
+
+  ```rust
+  // Before
+  ToolInvocation {
+      id: id.clone(),
+      name: "Bash".into(),
+      input,
+      result: Some(ToolResult { content: out, is_error: false }),
+      category: Some(ToolCategory::Shell),
+      background: None,
+  }
+
+  // After
+  ToolInvocation::new(id.clone(), "Bash", input)
+      .with_category(ToolCategory::Shell)
+      .with_result(ToolResult::new(out))
+  ```
+
+  `ToolResult { content, is_error: true }` becomes
+  `ToolResult::error(content)`, and `ToolResult { content, is_error }`
+  becomes `ToolResult::new(content).with_is_error(is_error)`. An
+  `"x".into()` passed for `id`, `name` or `content` no longer infers
+  its type: pass the `&str`. `ToolResult` is two fields today; it is
+  closed off with `ToolInvocation` because a result is the likeliest of
+  the small records to grow (when it was written, an exit code, content
+  that is not text), and every provider builds one.
+- **`toolpath-convo`**: a `TurnUpdated` replaces the turn whole, and can
+  hold less than the copy it replaces. `toolpath-codex` takes a launch
+  back (below): a piece of background work that was on a call in an
+  earlier copy of the turn can be absent from a later one, and appears
+  on another call's turn in an update of its own. `WatcherEvent::
+  TurnUpdated`, the `ConversationWatcher` trait and
+  `ToolInvocation::background` now say so. A consumer that keeps
+  anything by a piece of work keys it by its `BackgroundKey` (below), and after
+  each update drops what the turn's calls no longer list. No other
+  provider removes work.
+- **`toolpath-convo`**: one word a later version writes no longer fails
+  a whole read. **Breaking** — `BackgroundKind` is `#[non_exhaustive]`
+  and gains `Other`, what a kind it has no name for reads as (written
+  back as `"other"`, the word not kept, as for `BackgroundReportKind`; no
+  provider sets it); a `match` on it needs a `_` arm.
+  **Breaking** (JSON) — `BackgroundStatus` is written as a bare word, its
+  `Other` as the provider's own word (`"not_found"`, where it was
+  `{"other": "not_found"}`), as `SessionVia` is; any word reads, an
+  unknown one as `Other(word)`, and the `{"other": word}` form still
+  reads. New: `BackgroundStatus::as_str()`, `From<&str>`/`From<String>`
+  (the named variant when the word names one) and `Display`; two statuses
+  are equal (and hash alike) when they are written the same, so
+  `Other("completed")` equals `Completed`. `EndRecording` reads any word
+  but `"recorded"` as `Unknown`: the reading that claims nothing, where
+  `Recorded` would make work with no end read as running. A
+  `ToolInvocation::background` that does not read fails with what is
+  wrong with it (`invalid type: integer`, `missing field`), where the
+  shim that read the old one-object form said only "data did not match
+  any variant of untagged enum". `ConversationMeta` reads
+  `"predecessors": null` / `"successors": null` as no links.
+- **`toolpath-convo`**: **Breaking** — `BackgroundWork`,
+  `BackgroundFinish` and `SessionLink` are `#[non_exhaustive]`, with the
+  new `BackgroundReport`: code outside the crate can no longer build
+  them with a struct literal. Build them with `BackgroundWork::new(id,
+  kind)` and `with_label`, `with_started_at`, `with_finished`,
+  `with_end_recording`, `with_pid`, `with_report`;
+  `BackgroundFinish::new(status)` and `with_at`, `with_summary`;
+  `BackgroundReport::new(kind)` and `with_at`, `with_summary`;
+  `SessionLink::new(session_id, via)` or `SessionLink::continuation(id)`.
+  A setter for an optional field takes the value or an `Option` of it
+  (`with_label` and `with_summary` a `String`, not a `&str`). The fields
+  stay public to read and to change. Migration:
+  `BackgroundWork { id, kind, label, started_at, finished, end_recording }`
+  becomes `BackgroundWork::new(id, kind).with_label(label)
+  .with_started_at(started_at).with_finished(finished)
+  .with_end_recording(end_recording)`, and
+  `BackgroundFinish { at, status, summary }` becomes
+  `BackgroundFinish::new(status).with_at(at).with_summary(summary)`.
+- **`toolpath-convo`**: background work has a lifecycle of launch,
+  reports, end. `BackgroundReport { at, kind, summary }` is something the
+  work said before its end; `BackgroundReportKind` (`#[non_exhaustive]`)
+  is `Event` (a monitor's event, a word of progress), `Waiting` (the
+  work stopped with background work of its own still running; it may
+  resume and report or end under the same id, and any result so far is
+  interim) or `Other` (what a kind written by a later version reads as,
+  so one new word does not fail a whole read; not a waiting report).
+  `BackgroundWork::report(report)` records one:
+  `last_report: Option<BackgroundReport>` keeps the last and
+  `reports: u32` counts them (a monitor can write thousands, so there is
+  no list; the two are separate public fields that `report` keeps in
+  step). Both are left out of the JSON when empty, and JSON without
+  them reads as before. **Breaking** — `BackgroundState` gains
+  `Waiting(&BackgroundReport)` and is `#[non_exhaustive]`: a `match` on
+  it needs a `_` arm. `state()` gives `Running`, `Waiting(&report)`,
+  `Ended(&finish)` or `Unknown`: `Waiting` when no end is recorded, ends
+  are recorded, and the last report is a `Waiting` one. Waiting work has
+  not ended, so `is_running()` stays `true` for it and
+  `running_background_work()` lists it; `is_waiting()` tells it apart.
+  An end wins over a report, and work whose end may never be recorded
+  (`EndRecording::Unknown`) is `Unknown` whatever it last said.
+- **`toolpath-convo`**: `BackgroundWork::pid: Option<u32>`, the
+  operating-system process id where the transcript names one:
+  `toolpath-gemini` sets it (below), and no other provider. It is never
+  a provider's own handle (Codex's `process_id` is Codex's number for a
+  process, not a pid). A consumer on the same machine can check whether
+  the process is alive, guarding against a reused pid by the session's
+  process tree or `started_at`.
+- **`toolpath-convo`**: **Breaking** — `SessionLink` says how one
+  session came from another. `SessionLinkKind` (one variant, `Rotation`)
+  is replaced by `SessionVia` (`#[non_exhaustive]`): `Continuation` (the
+  same conversation carried on in the next file; the old `Rotation`, and
+  the default), `Clear`, `Compact`, `Resume`, `Subprocess`,
+  `Other(String)`; the field `SessionLink::kind` is now `via`.
+  `SessionVia` is written as a snake_case string, a word with no variant
+  round-trips through `Other`, and `via` is left out of the JSON for a
+  continuation, so a link written before (`{"session_id", "kind":
+  "Rotation"}`) reads as a continuation. Build one from a provider's
+  word with `SessionVia::from(word)`; words are matched as written, case
+  and all. Two ways are equal (and hash alike) when they are written the
+  same, so an `Other("clear")` built by hand equals `Clear`.
+  `is_same_conversation()` holds only for `Continuation`: the one
+  relation a reader merges. It is a property of the relation, and says
+  nothing of which process wrote the two sessions.
+- **`toolpath-convo`**: **Breaking** — `ConversationMeta` is
+  `#[non_exhaustive]` (`ConversationMeta::new(id)` and `with_started_at`,
+  `with_last_activity`, `with_message_count`, `with_file_path`,
+  `with_predecessors`, `with_successors`), and its `predecessor` /
+  `successor: Option<SessionLink>` are now `predecessors` /
+  `successors: Vec<SessionLink>`, left out of the JSON when empty: a
+  session can come from several and several can come from it. JSON with
+  the old singular keys still reads, each link as a list of one. The old
+  fields have been `None` from every provider since chains became
+  transparent; `toolpath-claude` fills the new ones (below).
+- **`toolpath-convo`**: **Breaking** — `WatcherEvent` gains
+  `SessionChanged(SessionChange)` (with `as_session_change() ->
+  Option<&SessionChange>`) and is `#[non_exhaustive]`: a `match` on it
+  needs a `_` arm, and an event with no arm is safe to ignore.
+  `SessionChange { from, to, via: SessionVia }` (`#[non_exhaustive]`,
+  `SessionChange::new(from, to, via)`, `is_same_conversation()`) says
+  the watcher moved from one session to another and goes on from `to`,
+  and how `to` came from `from`. A watcher sends it only for the links
+  it follows, which is the provider's to say. On a continuation a
+  consumer keeps everything; on any other followed link `to` is a new
+  conversation, so a consumer may reset what it summarises and must not
+  stop following. After such a change a watcher may still send
+  `TurnUpdated` for a turn of `from` (`toolpath-claude` does, for
+  background work launched before a `/clear`).
+- **`toolpath-claude`**: **Breaking** — a session rotation is sent as
+  `WatcherEvent::SessionChanged` with `via` `Continuation` in place of
+  `WatcherEvent::Progress { kind: "session_rotated", data: {from, to} }`,
+  which is no longer sent. Migration: match `SessionChanged(change)`, or
+  read `event.as_session_change()`. **Breaking** —
+  `ConversationWatcher::take_pending_rotations()` is replaced by
+  `take_pending_changes() -> Vec<SessionChange>`, which also says how
+  each move was made.
+- **`toolpath-claude`**: the watcher follows a `/clear`. Claude Code
+  begins a new file whose opening `derived-from` record names the
+  cleared session with `via: "clear"`; the watcher moves to it and sends
+  `SessionChanged` with `via` `Clear`, before the new file's turns. It
+  looks for the next file (a continuation first, then a clear) on every
+  poll that finds nothing new (one directory listing, a read of the
+  opening lines of each file not seen before, and a `stat` of each file
+  whose opening lines were not all written yet), since a
+  cleared file is never written again to prompt a later look. A cleared
+  file is followed only if it began at or after the last entry of the
+  file the watcher is on, by the `timestamp`s in the two files: a
+  session with a later entry was resumed after that clear and is where
+  the process is, so the watcher stays on it. Of several files that
+  qualify it takes the one that began last, and it looks at the files
+  cleared from every segment of the conversation it is on. A session
+  cleared several times is followed through each file, whether the
+  files were there at the start or appear later; a session id is
+  followed into once. `skip_existing()` follows the same way and skips
+  what every file on the way holds, so a watcher given an old id lands
+  on the live file with nothing replayed and the moves still reported;
+  it returns the entries skipped over all those files. It keeps its
+  held turns and its background-work fold across every move, so work
+  launched before a clear that reports or ends in the new file updates
+  the turn that launched it (`TurnUpdated` for a turn of the old file).
+  The entry ids of a conversation left by a clear are let go of. A
+  `subprocess` link, or any other kind, is not followed; a `clear`
+  recorded only later in a file is not seen; a session written again
+  after the watcher left it is not gone back to.
+- **`toolpath-claude`**: lineage is indexed beside the succession map,
+  never in it. `session_chain`, `read_conversation`,
+  `list_conversations`, cache sync and every derived document are
+  unchanged: a cleared session and the one it cleared into stay two
+  conversations and two documents. `ClaudeConvo::session_lineage(project,
+  id) -> Result<SessionLineage>` (`SessionLineage { predecessor,
+  successors }`) gives the links
+  read from each file's opening `derived-from` record (the lines before
+  its first entry, at most 32; the first of `sessions` naming another
+  Claude Code session), each naming a conversation by its chain head
+  with its `SessionVia` (`Clear`, `Subprocess`, or Claude Code's word);
+  a link is never a `Continuation`. `load_metadata` and `list_metadata`
+  put all of them in `ConversationMeta.predecessors` / `successors`.
+  Compactions and resumes Claude Code records inside one file are not
+  links and are not surfaced. A file's opening lines are read once, in
+  one pass for both its first `sessionId` and its record; a file whose
+  opening lines were not all written is read again only when its length
+  or modification time changes; a file with a record is not settled
+  until a line says when it began (its first `timestamp`, looked for in
+  its first 256 lines: one first timestamped past the 32 opening lines
+  was settled not knowing, and never followed). A file's head is written
+  once: the `last-prompt` line most files open with names the session's
+  first prompt and is not rewritten (57 files sampled;
+  `docs/agents/formats/claude-code/session-chains.md`).
+  `list_conversation_metadata` (and
+  `list_metadata`) look at the directory once for the listing, not once
+  for each conversation: 3.4 s to 0.08 s for 3,000 sessions.
+- **`toolpath-claude`**: not every `<task-notification>` is an end. A
+  `completed` one whose `<note>` says the agent stopped with background
+  work of its own still running (or, with no such note, whose
+  `<summary>` says it is waiting on its own background work) is a
+  `Waiting` report: the run stays running, `state()` is `Waiting`, and
+  the end comes later under the same task id. Before, the first such
+  notification ended the run. A monitor's event (a block with no
+  `<status>` whose `<event>` is not the expiry) is an `Event` report,
+  its summary the event's first line; a monitor's events after its end
+  are not read. A `completed` notification whose note says the agent is
+  being resumed with messages that came too late, and will notify
+  again, is an `Event` report too, not an end. Which run a notification
+  naming only the task belongs to has changed. Of the runs begun when
+  the notification was recorded (whose call was made by then): the
+  latest running run of that task that has reported; else the latest run
+  a resume ended when news of that run named its call (so the news was
+  queued past the resume); else the run that started first; else the
+  latest run a resume ended (before: always the oldest running run). A
+  notification Claude Code queued carries the time it was queued, which
+  can be before a resume written ahead of it: in two real transcripts the
+  queued end of a run that never reported ended the resumed run, which
+  ran on for 4 and 22 minutes (its own end, naming its call, was then
+  ignored); it now ends the run it was of. Over 999 transcripts with
+  background work this changes those 2 and nothing else (the 41 times a
+  run a resume ended was taken for news naming its call stand). A
+  notification that names several
+  tasks (the `stopped` summary of the commands an earlier process left
+  behind) ends each, not only the first. The tags of a notification are
+  read only from the part before its `<result>`, which is the work's
+  own words and can quote any of them, a whole notification too: a
+  block with a result runs to the entry's last closing tag. A tag
+  counts only at the block's own level, so a `<status>` in a monitor's
+  event is text. A resume still ends every earlier run of its agent, a waiting
+  one too, as `Ended`. The watcher sends a `TurnUpdated` for a report as
+  it does for an end.
+- **`toolpath-codex`**: current Codex writes an `item_completed` event
+  whose item is a `CommandExecution` for every unified-exec process when
+  it ends, also after its round's `task_complete`. It is now read as
+  the end of record for an `exec_command` process left running, beside
+  a `write_stdin` output that says the process exited, whichever is
+  read first. And as launch and end together for a process a completed
+  code-mode `exec` script left running: the work goes on the one `exec`
+  call whose script names `exec_command`, was called in the item's
+  round, and whose time from call to output holds the process's start;
+  no such call, or more than one, records nothing, as does an item
+  whose start Codex lost. Such a process is launched earlier only when
+  the script's whole output is the result object `exec_command`
+  returned with no `exit_code`: the launch is read from the output
+  (`EndRecording::Unknown`, since the text is the script's), and the
+  item ends it later. That reading can be taken back: when the item
+  shows the process started before the script's call (the script
+  printed a `write_stdin` poll of another call's process), that piece
+  is removed from the call's background work, the watcher sends the
+  turn again without it, and the process goes to the call that held its
+  start. Also when a `write_stdin` reported the process's exit before
+  its item came, so that the piece has an end already: it is taken back
+  all the same (before, it stayed on the call beside the process's real
+  launch on another). A printed
+  id whose item was already read launches nothing, and an item ends
+  work only if its process started no later than the launch was read
+  (Codex gives an id to a new process once its last has ended).
+  **A call holds every piece of work it left running**, and only a
+  code-mode `exec` call holds more than one. A script that yielded is
+  its cell, and a process it started that outlives the cell is work of
+  the same call beside it, launched and ended by its item: one read
+  after the `wait` output that says the cell ended, the only record of
+  that end (a process whose item is read before it counts as ended
+  inside the script, and a cell never waited on has none of its
+  processes recorded). A completed script that left several processes
+  running holds each, launched and ended by its own item, one of them
+  earlier where the script printed its result. An item under a process
+  id the call already holds is a new piece only if its process started
+  after that piece's launch was read; an end is for the piece of that id
+  launched last that has no end, a taking back for the one launched last
+  that has no end or (an ended piece taken back) has one; and a
+  `CommandExecution` item is read once, by its `id`. Taking back
+  removes that one piece and leaves the call's other work.
+  `end_recording` for a process is `Recorded` only in a rollout that
+  keeps these items (its first `session_meta` says `history_mode:
+  "paginated"`, or an item has already been read; a later
+  `session_meta` can be history a fork copied), and `Unknown` in any
+  other, where the end is written only if the model asks with
+  `write_stdin`. Known gap: unless
+  the script printed the result object, a process a script left running
+  is invisible while it runs and arrives with its end, and one that
+  outlives Codex with no item written is never seen. Every script that
+  names `exec_command` may have left a process running, however short
+  Codex timed it: a script need not await its command, and when it ends
+  the nested call is dropped after its process was stored, with nothing
+  killed (Codex source at 0.164.0), so `tools.exec_command({cmd: "npm
+  run dev"}); text("started")` completes in 0.0 s with the server
+  running. (An earlier bound let go of a script timed under 250 ms, the
+  least `exec_command` waits before it returns with its process
+  running; such a script's process went unrecorded.) So the watcher
+  keeps whole every turn with such a script, for its life, whatever work
+  the call already holds (nothing in a rollout says all of a script's
+  processes have ended, and no faithful way to release one is in a
+  rollout). The cost, on the largest rollout at hand (Codex 0.164, 1339
+  lines, 3.6 MB, 101 turns): 22 turns kept at the end, 1.07 MB of turn
+  JSON, 87% of what a whole read's turns come to (with the bound: 16
+  turns, 0.72 MB). A turn whose background work ended is held through
+  the round the end was read in, since Codex writes a process's
+  `exec_command_end` at its exit, which a `write_stdin` can report first
+  (before, the event could reach a whole read and not the watcher).
+  `process_id` is Codex's own handle and is never `BackgroundWork::pid`.
+- **`toolpath-gemini`**: a background shell command's `PID` is the
+  operating-system process id of the shell the CLI spawned, so it is now
+  the work's `BackgroundWork::pid` as well as its `id`; one too long for
+  a `u32` is kept as the id alone. With no completion note in the chat
+  (`EndRecording::Unknown`), asking the system after that process is how
+  a consumer learns whether the command still runs.
+- **`toolpath-claude`**, **`toolpath-gemini`**, **`toolpath-opencode`**:
+  no change in what is read. A call in these holds one piece of
+  background work or none (a Claude Code receipt names one task and a
+  resumed subagent runs on the call that resumed it; a Gemini result
+  names one PID; an opencode tool part is one task, command or job), so
+  `background` is a list of at most one. Each fold finds the piece to
+  report on or end by its call and its id.
+- The provider crates (`toolpath-claude`, `toolpath-codex`,
+  `toolpath-gemini`, `toolpath-opencode`, `toolpath-cursor`,
+  `toolpath-copilot`, `toolpath-pi`) and `toolpath-convo`'s own
+  `extract_conversation` build calls, results, background work and
+  `ConversationMeta` through the constructors.
+
 ## Background work, and watchers for every harness — unreleased
 
 Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
 0.14.0, and the provider crates' next releases.
 
 - **`toolpath-convo`**: **Breaking** — `ToolInvocation` gains
-  `background: Option<BackgroundWork>`; code that builds a
+  `background: Option<BackgroundWork>` (a `Vec<BackgroundWork>` as
+  released: see the section above, which also replaces the struct
+  literal with `ToolInvocation::new`); code that builds a
   `ToolInvocation` with a struct literal must set it (every constructor in
   the workspace does). It records work a call left running after it
   returned: `id` (the provider's id for the work), `kind` (`Delegation`
@@ -31,7 +555,8 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   calls moved to the background) and ends from `<task-notification>`s,
   whether written as a user entry or a `queued_command` attachment: by
   the call they name, by the task's oldest running run when they name
-  only the task or a call the transcript never shows; from `TaskStop` and
+  only the task or a call the transcript never shows (as released, that
+  rule is the one the section above states); from `TaskStop` and
   `KillShell`; from a monitor's expiry; and from a resume, which ends
   every earlier run of that agent as `Ended` until a notification naming
   its call says how (final once a later run of the agent has finished,
@@ -47,9 +572,11 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   watcher keeps the turns that can still change and emits a
   `TurnUpdated` when a result, a launch or an end arrives, possibly many
   polls later, and for a turn `skip_existing`/`mark_seen` skipped (from
-  the current chain segment). A consumer replacing its copies converges
-  on a whole read. A watcher with a role filter holds nothing between
-  polls.
+  every file `skip_existing` passes through). A consumer replacing its
+  copies converges on a whole read, but for the turns of a conversation
+  left by a `/clear`, which the watcher goes on updating and no whole
+  read of the new file shows (see the section above). A watcher with a
+  role filter holds nothing between polls.
 - **`toolpath-convo`** (watchers): **Breaking** — `WatcherEvent` gains
   `TurnRemoved(id)`: a turn sent before that the source no longer has (a
   reverted message, a deleted bubble, a file rewritten without it). The
@@ -65,8 +592,8 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   whose end is `Recorded` (so `running_background_work()` lists only
   that); the new `may_be_running()` is any work with no end recorded,
   `has_ended()` any with one, and `state()` gives `BackgroundState::{Running,
-  Ended(&finish), Unknown}`, so `is_running() == false` is never read as
-  ended. A consumer shows `Unknown` work as launched, outcome unknown,
+  Ended(&finish), Unknown}` (and `Waiting(&report)`, see the section
+  above), so `is_running() == false` is never read as ended. A consumer shows `Unknown` work as launched, outcome unknown,
   scoped by `started_at`, or not at all.
 - **`toolpath-codex`**: `watcher::ConversationWatcher` follows a rollout:
   each poll reads only the complete lines past its byte offset and feeds
@@ -80,13 +607,16 @@ Lands in the unreleased `toolpath-convo` 0.12.0, `toolpath-claude`
   `started` item, a new run by `followup_task`/`resume_agent`; ended by a
   `completed`/`interrupted` activity, a `FINAL_ANSWER`
   `inter_agent_communication` line, or v1 `wait_agent`/`close_agent`);
-  `reports_background_work()` is `true`. A cell's or process's end, and a
-  v1 agent's, is written only if the model asks again, so their
-  `end_recording` is `Unknown`; a v2 agent's is `Recorded`. A turn the
+  `reports_background_work()` is `true`. A cell's end, and a v1 agent's,
+  is written only if the model asks again, so their `end_recording` is
+  `Unknown`; a v2 agent's is `Recorded`; a process's is `Recorded` in a
+  rollout that keeps `CommandExecution` items and `Unknown` in any other
+  (see the section above). A turn the
   watcher let go of forgets its calls, so a command's or patch's end
   written after its round is over (Codex writes it within the round; no
   sampled rollout has one later) reaches a whole read only, a known gap
-  pinned by a test. While the
+  pinned by a test (narrowed in the section above: a turn is also held
+  through the round its work's end was read in). While the
   rollout does not exist yet, the watcher walks the session tree on its
   first poll and after that lists only the date buckets of today and the
   id's time (`PathResolver::find_recent_rollout_file`), where a new

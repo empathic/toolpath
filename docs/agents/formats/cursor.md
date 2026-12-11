@@ -1034,7 +1034,7 @@ places before turns already sent arrives after them.
 ## Background work
 
 The provider reports none (`reports_background_work()` is `false`, and
-`ToolInvocation.background` is always `None`). Every call's end is its
+`ToolInvocation.background` is always empty). Every call's end is its
 own bubble's `toolFormerData.status`, rewritten in place, and the
 watcher reports that change as a `TurnUpdated`; no sampled session has a
 call whose work outlives its bubble. Cursor's agent tool schema has

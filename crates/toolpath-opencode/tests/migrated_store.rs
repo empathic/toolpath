@@ -476,6 +476,7 @@ fn a_watcher_agrees_through_the_upgrade() {
                 }
                 WatcherEvent::TurnRemoved(id) => turns.retain(|t| t.id != id),
                 WatcherEvent::Progress { .. } => {}
+                _ => {}
             }
         }
     };
@@ -533,6 +534,7 @@ fn a_revert_right_after_the_upgrade_continues_from_where_it_reverted_to() {
                 }
                 WatcherEvent::TurnRemoved(id) => turns.retain(|t| t.id != id),
                 WatcherEvent::Progress { .. } => {}
+                _ => {}
             }
         }
     };

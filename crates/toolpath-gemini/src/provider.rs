@@ -114,25 +114,18 @@ fn message_to_turn(msg: &GeminiMessage, working_dir: Option<&str>) -> Turn {
         vcs_revision: None,
     });
 
-    Turn {
-        provider: None,
-        id: msg.id.clone(),
-        parent_id: None,
-        group_id: None,
-        role: gemini_role_to_role(&msg.role),
-        timestamp: msg.timestamp.clone(),
-        text,
-        thinking,
-        thinking_signature: None,
-        tool_uses,
-        model: msg.model.clone(),
-        stop_reason: None,
-        token_usage,
-        attributed_token_usage: None,
-        environment,
-        delegations: vec![],
-        file_mutations,
-    }
+    Turn::new(
+        msg.id.clone(),
+        gemini_role_to_role(&msg.role),
+        msg.timestamp.clone(),
+    )
+    .with_text(text)
+    .with_thinking(thinking)
+    .with_tool_uses(tool_uses)
+    .with_model(msg.model.clone())
+    .with_token_usage(token_usage)
+    .with_environment(environment)
+    .with_file_mutations(file_mutations)
 }
 
 /// Map Gemini's on-disk [`Tokens`] struct onto the provider-agnostic
@@ -305,19 +298,11 @@ fn tool_call_to_invocation(call: &ToolCall) -> ToolInvocation {
     let result = if call.result.is_empty() && !is_error {
         None
     } else {
-        Some(ToolResult {
-            content: text,
-            is_error,
-        })
+        Some(ToolResult::new(text).with_is_error(is_error))
     };
-    ToolInvocation {
-        id: call.id.clone(),
-        name: call.name.clone(),
-        input: call.args.clone(),
-        result,
-        category: tool_category(&call.name),
-        background: None,
-    }
+    ToolInvocation::new(call.id.clone(), call.name.clone(), call.args.clone())
+        .with_category(tool_category(&call.name))
+        .with_result(result)
 }
 
 // ── Delegation wiring ────────────────────────────────────────────────
@@ -486,20 +471,25 @@ pub(crate) fn conversation_to_view(convo: &Conversation) -> ConversationView {
         vcs_remote: None,
     });
 
-    ConversationView {
-        id: convo.session_uuid.clone(),
-        started_at: convo.started_at,
-        last_activity: convo.last_activity,
-        items: turns.into_iter().map(Item::Turn).collect(),
-        total_usage,
-        provider_id: Some("gemini-cli".into()),
-        files_changed,
-        session_ids: vec![],
-        base: view_base,
-        producer: Some(toolpath_convo::ProducerInfo {
-            name: "gemini-cli".into(),
-            version: None,
-        }),
+    {
+        let mut view = ConversationView {
+            id: convo.session_uuid.clone(),
+            started_at: convo.started_at,
+            last_activity: convo.last_activity,
+            items: turns.into_iter().map(Item::Turn).collect(),
+            total_usage,
+            provider_id: Some("gemini-cli".into()),
+            files_changed,
+            session_ids: vec![],
+            base: view_base,
+            producer: Some(toolpath_convo::ProducerInfo {
+                name: "gemini-cli".into(),
+                version: None,
+            }),
+        };
+        // Every turn names the session it was read from.
+        view.stamp_session_ids();
+        view
     }
 }
 
@@ -644,15 +634,11 @@ impl ConversationProvider for GeminiConvo {
         let meta = self
             .read_conversation_metadata(project, conversation_id)
             .map_err(|e| ConvoError::Provider(e.to_string()))?;
-        Ok(ConversationMeta {
-            id: meta.session_uuid,
-            started_at: meta.started_at,
-            last_activity: meta.last_activity,
-            message_count: meta.message_count,
-            file_path: Some(meta.file_path),
-            predecessor: None,
-            successor: None,
-        })
+        Ok(ConversationMeta::new(meta.session_uuid)
+            .with_started_at(meta.started_at)
+            .with_last_activity(meta.last_activity)
+            .with_message_count(meta.message_count)
+            .with_file_path(Some(meta.file_path)))
     }
 
     fn list_metadata(&self, project: &str) -> toolpath_convo::Result<Vec<ConversationMeta>> {
@@ -661,14 +647,12 @@ impl ConversationProvider for GeminiConvo {
             .map_err(|e| ConvoError::Provider(e.to_string()))?;
         Ok(metas
             .into_iter()
-            .map(|m| ConversationMeta {
-                id: m.session_uuid,
-                started_at: m.started_at,
-                last_activity: m.last_activity,
-                message_count: m.message_count,
-                file_path: Some(m.file_path),
-                predecessor: None,
-                successor: None,
+            .map(|m| {
+                ConversationMeta::new(m.session_uuid)
+                    .with_started_at(m.started_at)
+                    .with_last_activity(m.last_activity)
+                    .with_message_count(m.message_count)
+                    .with_file_path(Some(m.file_path))
             })
             .collect())
     }
@@ -987,9 +971,9 @@ mod tests {
         let metas = ConversationProvider::list_metadata(&p, "/abs/myrepo").unwrap();
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].id, "session-uuid");
-        // Chains are not a thing in Gemini — link fields stay None.
-        assert!(metas[0].predecessor.is_none());
-        assert!(metas[0].successor.is_none());
+        // Chains are not a thing in Gemini — link fields stay empty.
+        assert!(metas[0].predecessors.is_empty());
+        assert!(metas[0].successors.is_empty());
     }
 
     #[test]

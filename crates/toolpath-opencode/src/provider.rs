@@ -251,17 +251,15 @@ pub fn background_launch(tp: &crate::types::ToolPart) -> Option<BackgroundWork> 
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    Some(BackgroundWork {
-        id,
-        kind: BackgroundKind::Delegation,
-        label,
-        started_at: Utc.timestamp_millis_opt(c.time.end).single(),
-        finished: None,
-        // opencode prompts the parent only when the task completes or
-        // fails (`notifyBackgroundResult` in `tool/task.ts`); a cancelled
-        // one ends with nothing written, so no end says nothing.
-        end_recording: toolpath_convo::EndRecording::Unknown,
-    })
+    Some(
+        BackgroundWork::new(id, BackgroundKind::Delegation)
+            .with_label(label)
+            .with_started_at(Utc.timestamp_millis_opt(c.time.end).single())
+            // opencode prompts the parent only when the task completes or
+            // fails (`notifyBackgroundResult` in `tool/task.ts`); a cancelled
+            // one ends with nothing written, so no end says nothing.
+            .with_end_recording(toolpath_convo::EndRecording::Unknown),
+    )
 }
 
 /// The ends of background tasks a message records: opencode tells the
@@ -286,11 +284,9 @@ pub fn background_ends(msg: &Message) -> Vec<(String, BackgroundFinish)> {
                 };
                 Some((
                     id,
-                    BackgroundFinish {
-                        at: Utc.timestamp_millis_opt(msg.time_created).single(),
-                        status,
-                        summary: between(&t.text, "<summary>", "</summary>"),
-                    },
+                    BackgroundFinish::new(status)
+                        .with_at(Utc.timestamp_millis_opt(msg.time_created).single())
+                        .with_summary(between(&t.text, "<summary>", "</summary>")),
                 ))
             }
             _ => None,
@@ -415,25 +411,30 @@ impl<'a> Builder<'a> {
             self.message(msg);
         }
 
-        ConversationView {
-            id: self.session.id.clone(),
-            started_at: Utc.timestamp_millis_opt(self.session.time_created).single(),
-            last_activity: Utc.timestamp_millis_opt(self.session.time_updated).single(),
-            items: self
-                .turns
-                .into_iter()
-                .map(Item::Turn)
-                .chain(self.events.into_iter().map(Item::Event))
-                .collect(),
-            total_usage: if self.total_usage_set {
-                Some(self.total_usage)
-            } else {
-                None
-            },
-            provider_id: Some("opencode".into()),
-            files_changed: self.files_changed_order,
-            session_ids: vec![self.session.id.clone()],
-            ..Default::default()
+        {
+            let mut view = ConversationView {
+                id: self.session.id.clone(),
+                started_at: Utc.timestamp_millis_opt(self.session.time_created).single(),
+                last_activity: Utc.timestamp_millis_opt(self.session.time_updated).single(),
+                items: self
+                    .turns
+                    .into_iter()
+                    .map(Item::Turn)
+                    .chain(self.events.into_iter().map(Item::Event))
+                    .collect(),
+                total_usage: if self.total_usage_set {
+                    Some(self.total_usage)
+                } else {
+                    None
+                },
+                provider_id: Some("opencode".into()),
+                files_changed: self.files_changed_order,
+                session_ids: vec![self.session.id.clone()],
+                ..Default::default()
+            };
+            // Every turn names the session it was read from.
+            view.stamp_session_ids();
+            view
         }
     }
 
@@ -441,32 +442,21 @@ impl<'a> Builder<'a> {
         // A background task's end ends every run of it still running.
         for (id, finish) in background_ends(msg) {
             for (turn, call) in self.running.remove(&id).unwrap_or_default() {
-                if let Some(work) = self.turns[turn].tool_uses[call].background.as_mut() {
+                if let Some(work) = self.turns[turn].tool_uses[call].background_work_mut(&id) {
                     work.finished = Some(finish.clone());
                 }
             }
         }
         // `system` is the system text that preceded this user message: its own turn, before it.
         if let Some(sys) = u.system.as_deref().filter(|s| !s.is_empty()) {
-            self.turns.push(Turn {
-                provider: None,
-                id: format!("{}-system", msg.id),
-                parent_id: None,
-                group_id: None,
-                role: Role::System,
-                timestamp: millis_to_iso(msg.time_created),
-                text: sys.to_string(),
-                thinking: None,
-                thinking_signature: None,
-                tool_uses: Vec::new(),
-                model: None,
-                stop_reason: None,
-                token_usage: None,
-                attributed_token_usage: None,
-                environment: None,
-                delegations: Vec::new(),
-                file_mutations: Vec::new(),
-            });
+            self.turns.push(
+                Turn::new(
+                    format!("{}-system", msg.id),
+                    Role::System,
+                    millis_to_iso(msg.time_created),
+                )
+                .with_text(sys.to_string()),
+            );
         }
         let text = concat_text_parts(&msg.parts);
         let environment = Some(EnvironmentSnapshot {
@@ -475,25 +465,11 @@ impl<'a> Builder<'a> {
             vcs_revision: None,
         });
 
-        self.turns.push(Turn {
-            provider: None,
-            id: msg.id.clone(),
-            parent_id: None,
-            group_id: None,
-            role: Role::User,
-            timestamp: millis_to_iso(msg.time_created),
-            text,
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: Vec::new(),
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment,
-            delegations: Vec::new(),
-            file_mutations: Vec::new(),
-        });
+        self.turns.push(
+            Turn::new(msg.id.clone(), Role::User, millis_to_iso(msg.time_created))
+                .with_text(text)
+                .with_environment(environment),
+        );
     }
 
     fn handle_assistant_message(&mut self, msg: &Message, a: &AssistantMessage) {
@@ -524,12 +500,14 @@ impl<'a> Builder<'a> {
                         &mut self.files_changed_order,
                         &mut self.files_changed_seen,
                     );
-                    call.background = background_launch(tp);
-                    if let Some(work) = &call.background {
+                    // A tool part is one task or one command: a call
+                    // starts at most one piece of work.
+                    if let Some(work) = background_launch(tp) {
                         self.running
                             .entry(work.id.clone())
                             .or_default()
                             .push((self.turns.len(), tool_uses.len()));
+                        call.background.push(work);
                     }
                     tool_uses.push(call);
                 }
@@ -653,37 +631,35 @@ impl<'a> Builder<'a> {
         let file_mutations =
             self.compute_turn_mutations(&snapshots, &tool_uses, &a.path.cwd.to_string_lossy());
 
-        self.turns.push(Turn {
-            provider: None,
-            id: msg.id.clone(),
-            parent_id: if a.parent_id.is_empty() {
+        self.turns.push(
+            Turn::new(
+                msg.id.clone(),
+                Role::Assistant,
+                millis_to_iso(msg.time_created),
+            )
+            .with_parent_id(if a.parent_id.is_empty() {
                 None
             } else {
                 Some(a.parent_id.clone())
-            },
-            group_id: None,
-            role: Role::Assistant,
-            timestamp: millis_to_iso(msg.time_created),
-            text: text_chunks.join("\n\n"),
-            thinking: if thinking_chunks.is_empty() {
+            })
+            .with_text(text_chunks.join("\n\n"))
+            .with_thinking(if thinking_chunks.is_empty() {
                 None
             } else {
                 Some(thinking_chunks.join("\n\n"))
-            },
-            thinking_signature: None,
-            tool_uses,
-            model: if a.model_id.is_empty() {
+            })
+            .with_tool_uses(tool_uses)
+            .with_model(if a.model_id.is_empty() {
                 None
             } else {
                 Some(a.model_id.clone())
-            },
-            stop_reason: stop_reason.or_else(|| a.finish.clone()),
-            token_usage,
-            attributed_token_usage: None,
-            environment,
-            delegations,
-            file_mutations,
-        });
+            })
+            .with_stop_reason(stop_reason.or_else(|| a.finish.clone()))
+            .with_token_usage(token_usage)
+            .with_environment(environment)
+            .with_delegations(delegations)
+            .with_file_mutations(file_mutations),
+        );
     }
 
     fn compute_turn_mutations(
@@ -800,14 +776,8 @@ fn to_invocation(
 ) -> ToolInvocation {
     let input = tp.state.input().cloned().unwrap_or(Value::Null);
     let result = match &tp.state {
-        ToolState::Completed(c) => Some(ToolResult {
-            content: c.output.clone(),
-            is_error: false,
-        }),
-        ToolState::Error(e) => Some(ToolResult {
-            content: e.error.clone(),
-            is_error: true,
-        }),
+        ToolState::Completed(c) => Some(ToolResult::new(c.output.clone())),
+        ToolState::Error(e) => Some(ToolResult::error(e.error.clone())),
         _ => None,
     };
 
@@ -823,14 +793,9 @@ fn to_invocation(
         files_changed_order.push(path.to_string());
     }
 
-    ToolInvocation {
-        id: tp.call_id.clone(),
-        name: tp.tool.clone(),
-        input,
-        result,
-        category: tool_category(&tp.tool),
-        background: None,
-    }
+    ToolInvocation::new(tp.call_id.clone(), tp.tool.clone(), input)
+        .with_category(tool_category(&tp.tool))
+        .with_result(result)
 }
 
 fn accumulate_tokens(total: &mut TokenUsage, step: &Tokens) {
@@ -993,15 +958,11 @@ impl ConversationProvider for OpencodeConvo {
             .io
             .read_metadata(conversation_id)
             .map_err(|e| ConvoTraitError::Provider(e.to_string()))?;
-        Ok(ConversationMeta {
-            id: m.id,
-            started_at: m.started_at,
-            last_activity: m.last_activity,
-            message_count: m.message_count,
-            file_path: Some(m.directory),
-            predecessor: None,
-            successor: None,
-        })
+        Ok(ConversationMeta::new(m.id)
+            .with_started_at(m.started_at)
+            .with_last_activity(m.last_activity)
+            .with_message_count(m.message_count)
+            .with_file_path(Some(m.directory)))
     }
 
     fn list_metadata(&self, _project: &str) -> toolpath_convo::Result<Vec<ConversationMeta>> {
@@ -1010,14 +971,12 @@ impl ConversationProvider for OpencodeConvo {
             .map_err(|e| ConvoTraitError::Provider(e.to_string()))?;
         Ok(metas
             .into_iter()
-            .map(|m| ConversationMeta {
-                id: m.id,
-                started_at: m.started_at,
-                last_activity: m.last_activity,
-                message_count: m.message_count,
-                file_path: Some(m.directory),
-                predecessor: None,
-                successor: None,
+            .map(|m| {
+                ConversationMeta::new(m.id)
+                    .with_started_at(m.started_at)
+                    .with_last_activity(m.last_activity)
+                    .with_message_count(m.message_count)
+                    .with_file_path(Some(m.directory))
             })
             .collect())
     }

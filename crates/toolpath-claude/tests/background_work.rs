@@ -35,11 +35,22 @@ fn whole() -> ConversationView {
     toolpath_claude::provider::to_view(&convo)
 }
 
+/// A call's background work. A Claude Code call starts at most one piece.
+fn one(call: &toolpath_convo::ToolInvocation) -> Option<BackgroundWork> {
+    assert!(
+        call.background.len() <= 1,
+        "{}: {:?}",
+        call.id,
+        call.background
+    );
+    call.background.first().cloned()
+}
+
 /// Every call's background work, by call id.
 fn by_call(view: &ConversationView) -> BTreeMap<String, Option<BackgroundWork>> {
     view.turns()
         .flat_map(|t| &t.tool_uses)
-        .map(|c| (c.id.clone(), c.background.clone()))
+        .map(|c| (c.id.clone(), one(c)))
         .collect()
 }
 
@@ -180,10 +191,7 @@ mod watching {
                 .map(|c| {
                     (
                         c.id.clone(),
-                        (
-                            c.result.as_ref().map(|r| r.content.clone()),
-                            c.background.clone(),
-                        ),
+                        (c.result.as_ref().map(|r| r.content.clone()), one(c)),
                     )
                 })
                 .collect()
@@ -312,7 +320,7 @@ mod watching {
             turn.delegations[0].result,
             call.result.as_ref().map(|r| r.content.clone())
         );
-        assert!(call.background.as_ref().unwrap().is_running());
+        assert!(call.background.first().unwrap().is_running());
 
         // On to the resume of the same subagent: Claude Code resumes only
         // a stopped agent, so the first run has ended, how not yet known.
@@ -326,7 +334,7 @@ mod watching {
                 .filter_map(WatcherEvent::as_turn)
                 .filter(|t| t.id == turn.id)
                 .map(|t| {
-                    let work = t.tool_uses[0].background.as_ref().unwrap();
+                    let work = t.tool_uses[0].background.first().unwrap();
                     work.finished.as_ref().unwrap().status.clone()
                 })
                 .collect()

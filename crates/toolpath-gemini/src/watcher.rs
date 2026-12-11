@@ -56,6 +56,7 @@ use toolpath_convo::{ConversationView, WatcherEvent};
 ///         WatcherEvent::TurnUpdated(t) => println!("updated: {}", t.id),
 ///         WatcherEvent::TurnRemoved(id) => println!("removed: {id}"),
 ///         WatcherEvent::Progress { kind, data } => println!("{}: {}", kind, data),
+///         _ => {}
 ///     }
 /// }
 /// ```
@@ -705,7 +706,8 @@ mod tests {
         let events = w.poll().unwrap();
         let work = events[0].as_turn().unwrap().tool_uses[0]
             .background
-            .clone()
+            .first()
+            .cloned()
             .expect("a background command");
         assert!(work.may_be_running());
 
@@ -723,7 +725,7 @@ mod tests {
         assert_eq!(updated.id, "m1");
         let finish = updated.tool_uses[0]
             .background
-            .as_ref()
+            .first()
             .unwrap()
             .finished
             .as_ref()

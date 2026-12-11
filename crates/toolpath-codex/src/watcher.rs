@@ -13,15 +13,36 @@
 //! A turn is held while a later line can still change it: it is the
 //! latest assistant turn (spend and calls land there) or the latest turn,
 //! its round is still on (a command's or patch's end follows its output),
-//! or a call on it has no output yet or background work still running. A
-//! held turn whose rendering changes is sent again as a
+//! background work of it ended in the current round (a process's
+//! `exec_command_end` is written at its exit, which a `write_stdin` can
+//! report first), or a call on it has no output yet or background work
+//! still running. A held turn whose rendering changes is sent again as a
 //! [`WatcherEvent::TurnUpdated`]; one that can no longer change is let go
-//! of, and only what later turns are folded with is kept. A consumer that
-//! replaces its copies by id has the turns a whole read of the same lines
-//! gives, but for a command's or patch's end written after the round of
-//! its call is over, which reaches a whole read only. Codex writes those
-//! ends within the round; no sampled rollout has one later.
+//! of, and only what later turns are folded with is kept. One exception:
+//! a turn with a call to a code-mode script that names `exec_command` is
+//! no longer rendered at each poll but is kept whole, since such a script
+//! may have left a process running (see the `background` module) and only
+//! the process's end, whenever it is written, says the call started it;
+//! the turn is then sent again with the launch and the end. Nothing in a
+//! rollout says all of a script's processes have ended, and no `Wall
+//! time` rules one out (a script need not await its command), so such a
+//! turn is kept for the watcher's life. That is the memory a watcher
+//! costs beyond the rounds it is in: on the largest rollout at hand
+//! (Codex 0.164, 1339 lines, 3.6 MB, 101 turns), 22 turns are kept at the
+//! end, 1.07 MB of turn JSON, 87% of the 1.23 MB a whole read's turns
+//! come to (the bound this replaced, which let go of a script timed under
+//! 250 ms, kept 16 turns and 0.72 MB).
 //!
+//! A consumer that replaces its copies by id has the turns a whole read
+//! of the same lines gives, but for a command's or patch's end written
+//! after the round of its call is over and after the round its work's end
+//! was read in, which reaches a whole read only. Codex writes a command's
+//! end before the call's output and a patch's within the call; a
+//! process's at its exit, while the turn is held for the work or, once a
+//! `write_stdin` has reported the exit, through that round. Codex 0.164
+//! writes neither event to a rollout (a patch's only in legacy history),
+//! and no sampled rollout has one later.
+
 //! Non-turn records (`turn_context`, `token_count`, `item_completed`, …)
 //! come as [`WatcherEvent::Progress`] with the event's type as `kind` and
 //! `{"id", "timestamp", "codex": <payload>}` as `data`.
@@ -51,6 +72,7 @@ use crate::types::RolloutLine;
 ///         WatcherEvent::TurnUpdated(t) => println!("updated: {}", t.id),
 ///         WatcherEvent::TurnRemoved(id) => println!("removed: {id}"),
 ///         WatcherEvent::Progress { kind, .. } => println!("{kind}"),
+///         _ => {}
 ///     }
 /// }
 /// ```
@@ -179,6 +201,12 @@ impl ConversationWatcher {
             self.reset();
             self.before_shrink = Some(before);
         }
+        // The session's id as a whole read names it when the first line
+        // does not: from the file name.
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            self.builder
+                .set_session(crate::paths::session_id_from_stem(stem));
+        }
         let mut pushed = Vec::new();
         if len > self.offset {
             let mut file = File::open(&path)?;
@@ -203,7 +231,14 @@ impl ConversationWatcher {
         }
 
         // What this read pushed, rendered as it stands at the read's end.
-        let earlier: Vec<usize> = self.held.keys().copied().collect();
+        // A settled turn kept for work it could still gain is held again
+        // once it gains it.
+        let mut earlier: Vec<usize> = self.held.keys().copied().collect();
+        for idx in self.builder.take_touched() {
+            if !self.held.contains_key(&idx) && !earlier.contains(&idx) {
+                earlier.push(idx);
+            }
+        }
         for item in pushed {
             match item {
                 Pushed::Turn(idx) => {
@@ -241,7 +276,9 @@ impl ConversationWatcher {
             .collect();
         for idx in settled {
             self.held.remove(&idx);
-            self.builder.release(idx);
+            if !self.builder.may_gain_work(idx) {
+                self.builder.release(idx);
+            }
         }
         // A shrunk file read again: the turns it no longer has are gone.
         if let Some(before) = self.before_shrink.take()
@@ -463,10 +500,7 @@ mod tests {
             .flat_map(|t| &t.tool_uses)
             .find(|c| c.id == "c1")
             .unwrap();
-        let work = launched
-            .background
-            .as_ref()
-            .expect("a yielded cell runs on");
+        let work = launched.background.first().expect("a yielded cell runs on");
         assert_eq!(work.id, "7");
         assert!(work.may_be_running());
         assert_eq!(work.end_recording, toolpath_convo::EndRecording::Unknown);
@@ -488,7 +522,7 @@ mod tests {
             .flat_map(|t| &t.tool_uses)
             .find(|c| c.id == "c1")
             .expect("the launching turn is updated");
-        let finish = cell.background.as_ref().unwrap().finished.as_ref().unwrap();
+        let finish = cell.background.first().unwrap().finished.as_ref().unwrap();
         assert_eq!(finish.status, toolpath_convo::BackgroundStatus::Completed);
     }
 
@@ -512,7 +546,7 @@ mod tests {
                 .filter_map(|e| e.as_turn())
                 .flat_map(|t| &t.tool_uses)
                 .any(
-                    |c| c.id == "c1" && c.background.as_ref().is_some_and(|w| w.finished.is_some())
+                    |c| c.id == "c1" && c.background.first().is_some_and(|w| w.finished.is_some())
                 ),
             "{events:?}"
         );

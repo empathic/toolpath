@@ -255,6 +255,8 @@ pub(crate) struct Fold {
     pending: HashMap<String, ResultRead>,
     /// Every call id read.
     calls_seen: std::collections::HashSet<String>,
+    /// The session's id, from its header: every turn carries it.
+    session: String,
 }
 
 impl Fold {
@@ -268,6 +270,7 @@ impl Fold {
             folded: HashMap::new(),
             pending: HashMap::new(),
             calls_seen: Default::default(),
+            session: header.id.clone(),
         }
     }
 
@@ -311,6 +314,7 @@ impl Fold {
 
     /// A turn read, with the results already read for its calls.
     fn turn(&mut self, mut turn: Turn, calls: Vec<String>) -> Read {
+        turn.session_id = Some(self.session.clone());
         for call in &calls {
             self.calls_seen.insert(call.clone());
             if let Some(result) = self.pending.remove(call) {
@@ -337,71 +341,29 @@ impl Fold {
             }
 
             Entry::Compaction { base, summary, .. } => self.turn(
-                Turn {
-                    provider: None,
-                    id: base.id.clone(),
-                    parent_id: self.resolve_parent(&base.parent_id),
-                    group_id: None,
-                    role: Role::System,
-                    timestamp: base.timestamp.clone(),
-                    text: format!("Compacted (summary): {}", summary),
-                    thinking: None,
-                    thinking_signature: None,
-                    tool_uses: vec![],
-                    model: None,
-                    stop_reason: None,
-                    token_usage: None,
-                    attributed_token_usage: None,
-                    environment: Some(self.env.clone()),
-                    delegations: vec![],
-                    file_mutations: Vec::new(),
-                },
+                Turn::new(base.id.clone(), Role::System, base.timestamp.clone())
+                    .with_parent_id(self.resolve_parent(&base.parent_id))
+                    .with_text(format!("Compacted (summary): {}", summary))
+                    .with_environment(self.env.clone()),
                 Vec::new(),
             ),
 
             Entry::BranchSummary { base, summary, .. } => self.turn(
-                Turn {
-                    provider: None,
-                    id: base.id.clone(),
-                    parent_id: self.resolve_parent(&base.parent_id),
-                    group_id: None,
-                    role: Role::System,
-                    timestamp: base.timestamp.clone(),
-                    text: format!("Branch summary: {}", summary),
-                    thinking: None,
-                    thinking_signature: None,
-                    tool_uses: vec![],
-                    model: None,
-                    stop_reason: None,
-                    token_usage: None,
-                    attributed_token_usage: None,
-                    environment: Some(self.env.clone()),
-                    delegations: vec![],
-                    file_mutations: Vec::new(),
-                },
+                Turn::new(base.id.clone(), Role::System, base.timestamp.clone())
+                    .with_parent_id(self.resolve_parent(&base.parent_id))
+                    .with_text(format!("Branch summary: {}", summary))
+                    .with_environment(self.env.clone()),
                 Vec::new(),
             ),
 
             Entry::Custom { base, .. } => self.turn(
-                Turn {
-                    provider: None,
-                    id: base.id.clone(),
-                    parent_id: self.resolve_parent(&base.parent_id),
-                    group_id: None,
-                    role: Role::Other("custom".to_string()),
-                    timestamp: base.timestamp.clone(),
-                    text: String::new(),
-                    thinking: None,
-                    thinking_signature: None,
-                    tool_uses: vec![],
-                    model: None,
-                    stop_reason: None,
-                    token_usage: None,
-                    attributed_token_usage: None,
-                    environment: Some(self.env.clone()),
-                    delegations: vec![],
-                    file_mutations: Vec::new(),
-                },
+                Turn::new(
+                    base.id.clone(),
+                    Role::Other("custom".to_string()),
+                    base.timestamp.clone(),
+                )
+                .with_parent_id(self.resolve_parent(&base.parent_id))
+                .with_environment(self.env.clone()),
                 Vec::new(),
             ),
 
@@ -411,25 +373,14 @@ impl Fold {
                 content,
                 ..
             } => self.turn(
-                Turn {
-                    provider: None,
-                    id: base.id.clone(),
-                    parent_id: self.resolve_parent(&base.parent_id),
-                    group_id: None,
-                    role: Role::Other(format!("custom:{}", custom_type)),
-                    timestamp: base.timestamp.clone(),
-                    text: extract_user_text(content),
-                    thinking: None,
-                    thinking_signature: None,
-                    tool_uses: vec![],
-                    model: None,
-                    stop_reason: None,
-                    token_usage: None,
-                    attributed_token_usage: None,
-                    environment: Some(self.env.clone()),
-                    delegations: vec![],
-                    file_mutations: Vec::new(),
-                },
+                Turn::new(
+                    base.id.clone(),
+                    Role::Other(format!("custom:{}", custom_type)),
+                    base.timestamp.clone(),
+                )
+                .with_parent_id(self.resolve_parent(&base.parent_id))
+                .with_text(extract_user_text(content))
+                .with_environment(self.env.clone()),
                 Vec::new(),
             ),
 
@@ -486,14 +437,14 @@ impl Fold {
                                         result: None,
                                     });
                                 }
-                                tool_uses.push(ToolInvocation {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    input: arguments.clone(),
-                                    result: None,
-                                    category,
-                                    background: None,
-                                });
+                                tool_uses.push(
+                                    ToolInvocation::new(
+                                        id.clone(),
+                                        name.clone(),
+                                        arguments.clone(),
+                                    )
+                                    .with_category(category),
+                                );
                             }
                         }
                     }
@@ -528,17 +479,18 @@ impl Fold {
                         let out_trunc = truncate_output(output, 4096);
                         text = format!("$ {}\n{}", command, out_trunc);
                         // Synthetic ToolInvocation representing the bash run itself.
-                        tool_uses.push(ToolInvocation {
-                            id: base.id.clone(),
-                            name: "bash".to_string(),
-                            input: json!({ "command": command }),
-                            result: Some(ToolResult {
-                                content: output.clone(),
-                                is_error: !matches!(exit_code, Some(0)),
-                            }),
-                            category: Some(ToolCategory::Shell),
-                            background: None,
-                        });
+                        tool_uses.push(
+                            ToolInvocation::new(
+                                base.id.clone(),
+                                "bash",
+                                json!({ "command": command }),
+                            )
+                            .with_category(ToolCategory::Shell)
+                            .with_result(
+                                ToolResult::new(output.clone())
+                                    .with_is_error(!matches!(exit_code, Some(0))),
+                            ),
+                        );
                     }
 
                     AgentMessage::Custom {
@@ -557,25 +509,17 @@ impl Fold {
                 }
 
                 self.turn(
-                    Turn {
-                        id: base.id.clone(),
-                        parent_id: self.resolve_parent(&base.parent_id),
-                        group_id: None,
-                        role,
-                        timestamp: base.timestamp.clone(),
-                        text,
-                        thinking,
-                        thinking_signature: None,
-                        tool_uses,
-                        model,
-                        provider,
-                        stop_reason: stop_reason_s,
-                        token_usage,
-                        attributed_token_usage: None,
-                        environment: Some(self.env.clone()),
-                        delegations,
-                        file_mutations: Vec::new(),
-                    },
+                    Turn::new(base.id.clone(), role, base.timestamp.clone())
+                        .with_parent_id(self.resolve_parent(&base.parent_id))
+                        .with_text(text)
+                        .with_thinking(thinking)
+                        .with_tool_uses(tool_uses)
+                        .with_model(model)
+                        .with_provider(provider)
+                        .with_stop_reason(stop_reason_s)
+                        .with_token_usage(token_usage)
+                        .with_environment(self.env.clone())
+                        .with_delegations(delegations),
                     calls,
                 )
             }
@@ -592,10 +536,7 @@ pub(crate) fn apply_result(turn: &mut Turn, result: &ResultRead) {
         .rev()
         .find(|t| t.id == result.call_id)
     {
-        inv.result = Some(ToolResult {
-            content: result.content.clone(),
-            is_error: result.is_error,
-        });
+        inv.result = Some(ToolResult::new(result.content.clone()).with_is_error(result.is_error));
     }
     if let Some(d) = turn
         .delegations
@@ -697,17 +638,22 @@ pub fn session_to_view(session: &PiSession) -> ConversationView {
         })
     };
 
-    ConversationView {
-        id: session.header.id.clone(),
-        started_at,
-        last_activity,
-        items,
-        total_usage,
-        provider_id: Some("pi".to_string()),
-        files_changed,
-        session_ids,
-        base,
-        ..Default::default()
+    {
+        let mut view = ConversationView {
+            id: session.header.id.clone(),
+            started_at,
+            last_activity,
+            items,
+            total_usage,
+            provider_id: Some("pi".to_string()),
+            files_changed,
+            session_ids,
+            base,
+            ..Default::default()
+        };
+        // Every turn names the session it was read from.
+        view.stamp_session_ids();
+        view
     }
 }
 
@@ -769,18 +715,14 @@ impl ConversationProvider for PiConvo {
 
 fn meta_to_conversation_meta(meta: crate::reader::SessionMeta) -> ConversationMeta {
     let ts = parse_ts(&meta.timestamp);
-    ConversationMeta {
-        id: meta.id,
-        started_at: ts,
+    ConversationMeta::new(meta.id)
+        .with_started_at(ts)
         // Without reading the full file we can't distinguish; use header ts.
-        last_activity: ts,
+        .with_last_activity(ts)
         // `entry_count` counts all non-header entries (including non-message
         // metadata). Treat it as an approximation of message_count.
-        message_count: meta.entry_count,
-        file_path: Some(meta.file_path),
-        predecessor: None,
-        successor: None,
-    }
+        .with_message_count(meta.entry_count)
+        .with_file_path(meta.file_path)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────

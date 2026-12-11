@@ -230,65 +230,31 @@ fn projector_accepts_foreign_view_shape() {
             ..Default::default()
         }),
         items: vec![
-            Item::Turn(Turn {
-                provider: None,
-                id: "uA".into(),
-                parent_id: None,
-                group_id: None,
-                role: Role::User,
-                timestamp: "2026-06-01T00:00:00Z".into(),
-                text: "rename main".into(),
-                thinking: None,
-                thinking_signature: None,
-                tool_uses: vec![],
-                model: None,
-                stop_reason: None,
-                token_usage: None,
-                attributed_token_usage: None,
-                environment: Some(EnvironmentSnapshot {
+            Item::Turn(Turn::new("uA", Role::User, "2026-06-01T00:00:00Z")
+                .with_text("rename main")
+                .with_environment(EnvironmentSnapshot {
                     working_dir: Some("/foreign".into()),
                     ..Default::default()
-                }),
-                delegations: vec![],
-                file_mutations: vec![],
-            }),
-            Item::Turn(Turn {
-                provider: None,
-                id: "aA".into(),
-                parent_id: Some("uA".into()),
-                group_id: None,
-                role: Role::Assistant,
-                timestamp: "2026-06-01T00:00:01Z".into(),
-                text: "done".into(),
-                thinking: Some("planning...".into()),
-                thinking_signature: None,
-                tool_uses: vec![ToolInvocation {
-                    id: "claude_edit".into(),
-                    name: "Edit".into(),
-                    input: json!({"file_path": "/foreign/main.rs", "old_string": "old", "new_string": "new"}),
-                    result: Some(ToolResult {
-                        content: "ok".into(),
-                        is_error: false,
-                    }),
-                    category: Some(ToolCategory::FileWrite),
-                    background: None,
-                }],
-                model: Some("claude-opus-4-7".into()),
-                stop_reason: Some("end_turn".into()),
-                token_usage: Some(TokenUsage {
+                })),
+            Item::Turn(Turn::new("aA", Role::Assistant, "2026-06-01T00:00:01Z")
+                .with_parent_id("uA".to_string())
+                .with_text("done")
+                .with_thinking("planning...".to_string())
+                .with_tool_uses(vec![ToolInvocation::new("claude_edit", "Edit", json!({"file_path": "/foreign/main.rs", "old_string": "old", "new_string": "new"})).with_category(ToolCategory::FileWrite).with_result(ToolResult::new("ok"))])
+                .with_model("claude-opus-4-7".to_string())
+                .with_stop_reason("end_turn".to_string())
+                .with_token_usage(TokenUsage {
                     input_tokens: Some(20),
                     output_tokens: Some(5),
                     cache_read_tokens: None,
                     cache_write_tokens: None,
                     ..Default::default()
-                }),
-                attributed_token_usage: None,
-                environment: Some(EnvironmentSnapshot {
+                })
+                .with_environment(EnvironmentSnapshot {
                     working_dir: Some("/foreign".into()),
                     ..Default::default()
-                }),
-                delegations: vec![],
-                file_mutations: vec![FileMutation {
+                })
+                .with_file_mutations(vec![FileMutation {
                     path: "/foreign/main.rs".into(),
                     tool_id: Some("claude_edit".into()),
                     operation: Some("update".into()),
@@ -296,8 +262,7 @@ fn projector_accepts_foreign_view_shape() {
                     before: Some("old\n".into()),
                     after: Some("new\n".into()),
                     rename_to: None,
-                }],
-            }),
+                }])),
         ],
         ..Default::default()
     };

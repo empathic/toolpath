@@ -26,6 +26,11 @@
 //! none does not say: [`EndRecording::Unknown`]. The settings files are
 //! not read: they say how the CLI is set now, not when the session ran.
 //!
+//! The PID is the operating-system process id of the shell the CLI
+//! spawned, so it is also the work's [`BackgroundWork::pid`]: with ends
+//! unrecorded, asking the system after that process is the only way a
+//! consumer learns whether the command still runs.
+//!
 //! Checked against the Gemini CLI source only: no chat on the machine this
 //! was written on ran a background command.
 
@@ -58,7 +63,7 @@ pub(crate) fn fill(turns: &mut [Turn]) {
     for t in 0..turns.len() {
         for (pid, finish) in notes(&turns[t], time(&turns[t].timestamp)) {
             if let Some((rt, rc)) = running.remove(&pid)
-                && let Some(work) = turns[rt].tool_uses[rc].background.as_mut()
+                && let Some(work) = turns[rt].tool_uses[rc].background_work_mut(&pid)
             {
                 work.finished = Some(finish);
             }
@@ -74,21 +79,27 @@ pub(crate) fn fill(turns: &mut [Turn]) {
             let Some(pid) = launched(&result.content) else {
                 continue;
             };
-            let label = call
+            let label: Option<String> = call
                 .input
                 .get("description")
                 .or_else(|| call.input.get("command"))
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
                 .map(|l| l.chars().take(LABEL_CHARS).collect());
-            call.background = Some(BackgroundWork {
-                id: pid.clone(),
-                kind: BackgroundKind::Task,
-                label,
-                started_at: at,
-                finished: None,
-                end_recording: recording,
-            });
+            // A result names one PID, so a call starts one command; the
+            // list is set whole, so a fill run again over the same turns
+            // adds nothing.
+            call.background = vec![
+                BackgroundWork::new(pid.clone(), BackgroundKind::Task)
+                    .with_label(label)
+                    .with_started_at(at)
+                    .with_end_recording(recording)
+                    // The PID is the shell's operating-system process id
+                    // (`ShellExecutionService`), so a consumer on the same
+                    // machine can ask the system whether it still runs. One
+                    // too long for a `u32` is kept as the id alone.
+                    .with_pid(pid.parse::<u32>().ok()),
+            ];
             running.insert(pid, (t, c));
         }
     }
@@ -137,11 +148,9 @@ fn ends(text: &str, at: Option<DateTime<Utc>>) -> Vec<(String, BackgroundFinish)
         };
         out.push((
             pid.to_string(),
-            BackgroundFinish {
-                at,
-                status,
-                summary,
-            },
+            BackgroundFinish::new(status)
+                .with_at(at)
+                .with_summary(summary),
         ));
     }
     out
@@ -160,43 +169,26 @@ mod tests {
     use toolpath_convo::{ToolInvocation, ToolResult};
 
     fn turn(id: &str, at: &str, text: &str, calls: Vec<ToolInvocation>) -> Turn {
-        Turn {
-            provider: None,
-            id: id.into(),
-            parent_id: None,
-            group_id: None,
-            role: if calls.is_empty() {
+        Turn::new(
+            id,
+            if calls.is_empty() {
                 Role::User
             } else {
                 Role::Assistant
             },
-            timestamp: at.into(),
-            text: text.into(),
-            thinking: None,
-            thinking_signature: None,
-            tool_uses: calls,
-            model: None,
-            stop_reason: None,
-            token_usage: None,
-            attributed_token_usage: None,
-            environment: None,
-            delegations: vec![],
-            file_mutations: vec![],
-        }
+            at,
+        )
+        .with_text(text)
+        .with_tool_uses(calls)
     }
 
     fn shell(id: &str, result: &str) -> ToolInvocation {
-        ToolInvocation {
-            id: id.into(),
-            name: "run_shell_command".into(),
-            input: json!({"command": "npm run dev", "is_background": true}),
-            result: Some(ToolResult {
-                content: result.into(),
-                is_error: false,
-            }),
-            category: None,
-            background: None,
-        }
+        ToolInvocation::new(
+            id,
+            "run_shell_command",
+            json!({"command": "npm run dev", "is_background": true}),
+        )
+        .with_result(ToolResult::new(result))
     }
 
     #[test]
@@ -227,18 +219,20 @@ mod tests {
         ];
         fill(&mut turns);
         let calls = &turns[0].tool_uses;
-        let dev = calls[0].background.as_ref().unwrap();
+        let dev = calls[0].background.first().unwrap();
         assert_eq!((dev.id.as_str(), dev.kind), ("4242", BackgroundKind::Task));
+        // The PID is the system's, so it is the work's `pid` too.
+        assert_eq!(dev.pid, Some(4242));
         assert_eq!(dev.label.as_deref(), Some("npm run dev"));
         // A completion note in the chat says ends are recorded.
         assert_eq!(dev.end_recording, EndRecording::Recorded);
         assert!(dev.is_running());
-        let moved = calls[1].background.as_ref().unwrap();
+        let moved = calls[1].background.first().unwrap();
         let end = moved.finished.as_ref().unwrap();
         assert_eq!(end.status, BackgroundStatus::Failed);
         assert_eq!(end.summary.as_deref(), Some("exit 1"));
         assert_eq!(end.at, time("2026-11-01T10:05:00Z"));
-        assert!(calls[2].background.is_none());
+        assert!(calls[2].background.is_empty());
     }
 
     #[test]
@@ -253,9 +247,28 @@ mod tests {
             )],
         )];
         fill(&mut turns);
-        let work = turns[0].tool_uses[0].background.clone().unwrap();
+        let work = turns[0].tool_uses[0].background[0].clone();
         assert_eq!(work.end_recording, EndRecording::Unknown);
         assert!(!work.is_running() && work.may_be_running());
+        // What a consumer has left to go on: the process id.
+        assert_eq!(work.pid, Some(1));
+    }
+
+    #[test]
+    fn a_pid_too_long_for_the_system_is_the_id_alone() {
+        let mut turns = vec![turn(
+            "m1",
+            "2026-11-01T10:00:00Z",
+            "",
+            vec![shell(
+                "c1",
+                "Command is running in background. PID: 99999999999. Initial output:\n",
+            )],
+        )];
+        fill(&mut turns);
+        let work = turns[0].tool_uses[0].background[0].clone();
+        assert_eq!(work.id, "99999999999");
+        assert_eq!(work.pid, None);
     }
 
     #[test]
@@ -279,7 +292,7 @@ mod tests {
         ];
         turns[1].role = Role::Assistant;
         fill(&mut turns);
-        let work = turns[0].tool_uses[0].background.as_ref().unwrap();
+        let work = turns[0].tool_uses[0].background.first().unwrap();
         assert!(work.finished.is_none());
         assert_eq!(work.end_recording, EndRecording::Unknown);
     }
