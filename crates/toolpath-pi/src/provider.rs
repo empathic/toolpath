@@ -7,9 +7,9 @@
 //! stream; `BranchSummary`, `Custom`, and `CustomMessage` emit synthetic turns
 //! with appropriate roles.
 //!
-//! Tool-result correlation is a two-pass process: we record tool-call ids as
-//! assistant turns are built, then in a second pass populate matching tool
-//! invocations' `.result` fields (and any sibling `DelegatedWork.result`).
+//! Tool results fold onto the call they name, by id, in file order (a
+//! result read before its call waits for it). The per-entry work is
+//! `Fold`, which the watcher runs too.
 
 use crate::PiConvo;
 use crate::error::PiError;
@@ -205,14 +205,6 @@ fn usage_to_token_usage(usage: &Usage) -> Option<TokenUsage> {
     })
 }
 
-fn environment_for(session: &PiSession) -> EnvironmentSnapshot {
-    EnvironmentSnapshot {
-        working_dir: Some(session.header.cwd.clone()),
-        vcs_branch: None,
-        vcs_revision: None,
-    }
-}
-
 fn truncate_output(output: &str, max: usize) -> String {
     if output.chars().count() <= max {
         output.to_string()
@@ -222,130 +214,237 @@ fn truncate_output(output: &str, max: usize) -> String {
     }
 }
 
-// ── Main conversion ──────────────────────────────────────────────────
+// ── The fold over a session's entries ───────────────────────────────
 
-/// Convert a PiSession into a provider-agnostic ConversationView.
-pub fn session_to_view(session: &PiSession) -> ConversationView {
-    let env = environment_for(session);
+/// What one entry reads as.
+pub(crate) enum Read {
+    /// A turn, and the ids of the calls it makes (whose results arrive as
+    /// later entries).
+    Turn { turn: Box<Turn>, calls: Vec<String> },
+    /// A tool result, for the call it names.
+    Result(ResultRead),
+    /// Nothing that reaches the view.
+    Skipped,
+}
 
-    // Two-pass strategy:
-    //  Pass 1: walk entries, emit items (turns + compaction boundaries in
-    //          place). Track tool-call invocation locations (item_idx,
-    //          tool_idx) by id for later correlation.
-    //  Pass 2: walk items again for tool-result roles; find the matching
-    //          invocation by id and populate `.result` (and any delegation
-    //          result).
-    let mut items: Vec<Item> = Vec::new();
-    // Map tool-call id → (item_idx, tool_idx); item_idx indexes an `Item::Turn`.
-    let mut tool_call_locs: HashMap<String, (usize, usize)> = HashMap::new();
-    // Map tool-call id → (item_idx, delegation index) within the turn (if any).
-    let mut delegation_locs: HashMap<String, (usize, usize)> = HashMap::new();
-    // Per-turn tool-result info: (tool_call_id, content, is_error).
-    let mut tool_result_payloads: Vec<(usize, String, String, bool)> = Vec::new();
+/// A `toolResult` entry, read.
+#[derive(Debug, Clone)]
+pub(crate) struct ResultRead {
+    pub(crate) call_id: String,
+    pub(crate) content: String,
+    pub(crate) is_error: bool,
+}
 
-    for entry in &session.entries {
+/// The per-entry fold behind [`session_to_view`], shared with the
+/// [`crate::watcher::ConversationWatcher`] so a watcher's turns are the
+/// ones a whole read of the same lines gives.
+///
+/// Entries are read in file order. A turn's parent resolves through the
+/// entries already read that do not become turns. A tool result goes to
+/// the latest call read with its id; a result read before its call is
+/// held for it (the holder of the turns says, via [`Self::unclaimed`],
+/// that it found no call).
+#[derive(Debug)]
+pub(crate) struct Fold {
+    env: EnvironmentSnapshot,
+    /// Entries that fold away (tool results, model and thinking-level
+    /// changes, labels), with the parent each names.
+    folded: HashMap<String, Option<String>>,
+    /// Results read before any call with their id, by that id. The last
+    /// one read wins, as when a call has two.
+    pending: HashMap<String, ResultRead>,
+    /// Every call id read.
+    calls_seen: std::collections::HashSet<String>,
+}
+
+impl Fold {
+    pub(crate) fn new(header: &crate::types::SessionHeader) -> Self {
+        Self {
+            env: EnvironmentSnapshot {
+                working_dir: Some(header.cwd.clone()),
+                vcs_branch: None,
+                vcs_revision: None,
+            },
+            folded: HashMap::new(),
+            pending: HashMap::new(),
+            calls_seen: Default::default(),
+        }
+    }
+
+    /// A result whose call the holder of the turns could not reach. Held
+    /// for a call not yet read; a result for a call already read and let
+    /// go of is dropped.
+    pub(crate) fn unclaimed(&mut self, result: ResultRead) {
+        if !self.calls_seen.contains(&result.call_id) {
+            self.pending.insert(result.call_id.clone(), result);
+        }
+    }
+
+    fn fold_away(&mut self, entry: &Entry) {
+        self.folded.insert(
+            entry.entry_id().to_string(),
+            entry.parent_entry_id().map(str::to_string),
+        );
+    }
+
+    /// Pi chains every entry to its predecessor, including the ones that
+    /// do not become turns here: `toolResult` messages fold onto the
+    /// assistant that made the call, and model / thinking-level changes
+    /// and labels are dropped. A turn whose `parentId` names one of those
+    /// would lose its parent in the IR (the step DAG only links turn to
+    /// turn), and every projection of it — Claude's `parentUuid`, Pi's own
+    /// `parentId` — would start a new root at each tool call, so a resume
+    /// shows only the last message. Resolve such a parent up to the
+    /// nearest ancestor that IS a turn.
+    fn resolve_parent(&self, parent_id: &Option<String>) -> Option<String> {
+        let mut cur = parent_id.as_deref();
+        let mut hops = 0usize;
+        while let Some(id) = cur
+            && let Some(parent) = self.folded.get(id)
+            && hops <= self.folded.len()
+        {
+            cur = parent.as_deref();
+            hops += 1;
+        }
+        cur.map(str::to_string)
+    }
+
+    /// A turn read, with the results already read for its calls.
+    fn turn(&mut self, mut turn: Turn, calls: Vec<String>) -> Read {
+        for call in &calls {
+            self.calls_seen.insert(call.clone());
+            if let Some(result) = self.pending.remove(call) {
+                apply_result(&mut turn, &result);
+            }
+        }
+        Read::Turn {
+            turn: Box::new(turn),
+            calls,
+        }
+    }
+
+    /// Read one entry.
+    pub(crate) fn entry(&mut self, entry: &Entry) -> Read {
         match entry {
-            Entry::Session(_) => continue,
+            Entry::Session(_) => Read::Skipped,
 
             Entry::ModelChange { .. } | Entry::ThinkingLevelChange { .. } | Entry::Label { .. } => {
                 // Discarded — these influence rendering only and don't map onto
-                // a cross-harness IR field.
+                // a cross-harness IR field. A turn chained onto one resolves
+                // through it.
+                self.fold_away(entry);
+                Read::Skipped
             }
 
-            Entry::Compaction { base, summary, .. } => {
-                items.push(Item::Turn(Turn {
+            Entry::Compaction { base, summary, .. } => self.turn(
+                Turn {
+                    provider: None,
                     id: base.id.clone(),
-                    parent_id: base.parent_id.clone(),
+                    parent_id: self.resolve_parent(&base.parent_id),
                     group_id: None,
                     role: Role::System,
                     timestamp: base.timestamp.clone(),
                     text: format!("Compacted (summary): {}", summary),
                     thinking: None,
+                    thinking_signature: None,
                     tool_uses: vec![],
                     model: None,
                     stop_reason: None,
                     token_usage: None,
                     attributed_token_usage: None,
-                    environment: Some(env.clone()),
+                    environment: Some(self.env.clone()),
                     delegations: vec![],
                     file_mutations: Vec::new(),
-                }));
-            }
+                },
+                Vec::new(),
+            ),
 
-            Entry::BranchSummary { base, summary, .. } => {
-                items.push(Item::Turn(Turn {
+            Entry::BranchSummary { base, summary, .. } => self.turn(
+                Turn {
+                    provider: None,
                     id: base.id.clone(),
-                    parent_id: base.parent_id.clone(),
+                    parent_id: self.resolve_parent(&base.parent_id),
                     group_id: None,
                     role: Role::System,
                     timestamp: base.timestamp.clone(),
                     text: format!("Branch summary: {}", summary),
                     thinking: None,
+                    thinking_signature: None,
                     tool_uses: vec![],
                     model: None,
                     stop_reason: None,
                     token_usage: None,
                     attributed_token_usage: None,
-                    environment: Some(env.clone()),
+                    environment: Some(self.env.clone()),
                     delegations: vec![],
                     file_mutations: Vec::new(),
-                }));
-            }
+                },
+                Vec::new(),
+            ),
 
-            Entry::Custom { base, .. } => {
-                items.push(Item::Turn(Turn {
+            Entry::Custom { base, .. } => self.turn(
+                Turn {
+                    provider: None,
                     id: base.id.clone(),
-                    parent_id: base.parent_id.clone(),
+                    parent_id: self.resolve_parent(&base.parent_id),
                     group_id: None,
                     role: Role::Other("custom".to_string()),
                     timestamp: base.timestamp.clone(),
                     text: String::new(),
                     thinking: None,
+                    thinking_signature: None,
                     tool_uses: vec![],
                     model: None,
                     stop_reason: None,
                     token_usage: None,
                     attributed_token_usage: None,
-                    environment: Some(env.clone()),
+                    environment: Some(self.env.clone()),
                     delegations: vec![],
                     file_mutations: Vec::new(),
-                }));
-            }
+                },
+                Vec::new(),
+            ),
 
             Entry::CustomMessage {
                 base,
                 custom_type,
                 content,
                 ..
-            } => {
-                items.push(Item::Turn(Turn {
+            } => self.turn(
+                Turn {
+                    provider: None,
                     id: base.id.clone(),
-                    parent_id: base.parent_id.clone(),
+                    parent_id: self.resolve_parent(&base.parent_id),
                     group_id: None,
                     role: Role::Other(format!("custom:{}", custom_type)),
                     timestamp: base.timestamp.clone(),
                     text: extract_user_text(content),
                     thinking: None,
+                    thinking_signature: None,
                     tool_uses: vec![],
                     model: None,
                     stop_reason: None,
                     token_usage: None,
                     attributed_token_usage: None,
-                    environment: Some(env.clone()),
+                    environment: Some(self.env.clone()),
                     delegations: vec![],
                     file_mutations: Vec::new(),
-                }));
-            }
+                },
+                Vec::new(),
+            ),
 
             Entry::Message { base, message, .. } => {
                 let text;
                 let mut thinking = None;
                 let mut tool_uses: Vec<ToolInvocation> = Vec::new();
                 let mut model: Option<String> = None;
+                let mut provider: Option<String> = None;
                 let mut stop_reason_s: Option<String> = None;
                 let mut token_usage: Option<TokenUsage> = None;
                 let mut delegations: Vec<DelegatedWork> = Vec::new();
                 let role: Role;
+                // The ids of the calls this message makes, for their results.
+                let mut calls: Vec<String> = Vec::new();
 
                 match message {
                     AgentMessage::User { content, .. } => {
@@ -356,18 +455,19 @@ pub fn session_to_view(session: &PiSession) -> ConversationView {
                     AgentMessage::Assistant {
                         content,
                         model: m,
+                        provider: p,
                         usage,
                         stop_reason,
                         ..
                     } => {
                         role = Role::Assistant;
+                        provider = Some(p.clone()).filter(|p| !p.is_empty());
                         text = extract_assistant_text(content);
                         thinking = extract_assistant_thinking(content);
                         model = Some(m.clone());
                         stop_reason_s = Some(stop_reason_to_string(stop_reason));
                         token_usage = usage_to_token_usage(usage);
 
-                        let turn_idx = items.len();
                         for block in content {
                             if let ContentBlock::ToolCall {
                                 id,
@@ -377,17 +477,14 @@ pub fn session_to_view(session: &PiSession) -> ConversationView {
                             } = block
                             {
                                 let category = classify_tool(name);
-                                let tool_idx = tool_uses.len();
-                                tool_call_locs.insert(id.clone(), (turn_idx, tool_idx));
+                                calls.push(id.clone());
                                 if category == Some(ToolCategory::Delegation) {
-                                    let deleg_idx = delegations.len();
                                     delegations.push(DelegatedWork {
                                         agent_id: id.clone(),
                                         prompt: extract_prompt(arguments),
                                         turns: vec![],
                                         result: None,
                                     });
-                                    delegation_locs.insert(id.clone(), (turn_idx, deleg_idx));
                                 }
                                 tool_uses.push(ToolInvocation {
                                     id: id.clone(),
@@ -395,6 +492,7 @@ pub fn session_to_view(session: &PiSession) -> ConversationView {
                                     input: arguments.clone(),
                                     result: None,
                                     category,
+                                    background: None,
                                 });
                             }
                         }
@@ -407,18 +505,17 @@ pub fn session_to_view(session: &PiSession) -> ConversationView {
                         ..
                     } => {
                         // Tool results fold onto the matching assistant
-                        // turn's `tool_uses[i].result` via pass 2. We don't
-                        // emit them as standalone turns — that mirrors how
+                        // turn's `tool_uses[i].result`. We don't emit them
+                        // as standalone turns — that mirrors how
                         // claude/gemini/codex/opencode derive treats tool
                         // results, and keeps Pi → Pi idempotent without
                         // smuggling tool_call_id through Turn.extra.
-                        tool_result_payloads.push((
-                            usize::MAX,
-                            tool_call_id.clone(),
-                            extract_tool_result_text(content),
-                            *is_error,
-                        ));
-                        continue;
+                        self.fold_away(entry);
+                        return Read::Result(ResultRead {
+                            call_id: tool_call_id.clone(),
+                            content: extract_tool_result_text(content),
+                            is_error: *is_error,
+                        });
                     }
 
                     AgentMessage::BashExecution {
@@ -440,6 +537,7 @@ pub fn session_to_view(session: &PiSession) -> ConversationView {
                                 is_error: !matches!(exit_code, Some(0)),
                             }),
                             category: Some(ToolCategory::Shell),
+                            background: None,
                         });
                     }
 
@@ -458,43 +556,84 @@ pub fn session_to_view(session: &PiSession) -> ConversationView {
                     }
                 }
 
-                items.push(Item::Turn(Turn {
-                    id: base.id.clone(),
-                    parent_id: base.parent_id.clone(),
-                    group_id: None,
-                    role,
-                    timestamp: base.timestamp.clone(),
-                    text,
-                    thinking,
-                    tool_uses,
-                    model,
-                    stop_reason: stop_reason_s,
-                    token_usage,
-                    attributed_token_usage: None,
-                    environment: Some(env.clone()),
-                    delegations,
-                    file_mutations: Vec::new(),
-                }));
+                self.turn(
+                    Turn {
+                        id: base.id.clone(),
+                        parent_id: self.resolve_parent(&base.parent_id),
+                        group_id: None,
+                        role,
+                        timestamp: base.timestamp.clone(),
+                        text,
+                        thinking,
+                        thinking_signature: None,
+                        tool_uses,
+                        model,
+                        provider,
+                        stop_reason: stop_reason_s,
+                        token_usage,
+                        attributed_token_usage: None,
+                        environment: Some(self.env.clone()),
+                        delegations,
+                        file_mutations: Vec::new(),
+                    },
+                    calls,
+                )
             }
         }
     }
+}
 
-    // Pass 2: tool-result correlation. Indices reference `Item::Turn` slots.
-    for (_tr_turn_idx, tool_call_id, content, is_error) in &tool_result_payloads {
-        if let Some((turn_idx, tool_idx)) = tool_call_locs.get(tool_call_id)
-            && let Some(Item::Turn(turn)) = items.get_mut(*turn_idx)
-            && let Some(inv) = turn.tool_uses.get_mut(*tool_idx)
-        {
-            inv.result = Some(ToolResult {
-                content: content.clone(),
-                is_error: *is_error,
-            });
-        }
-        if let Some((turn_idx, deleg_idx)) = delegation_locs.get(tool_call_id)
-            && let Some(Item::Turn(turn)) = items.get_mut(*turn_idx)
-            && let Some(d) = turn.delegations.get_mut(*deleg_idx)
-        {
-            d.result = Some(content.clone());
+/// Fill the call `result.call_id` of `turn` (the latest one with that id)
+/// and the delegation it stands for.
+pub(crate) fn apply_result(turn: &mut Turn, result: &ResultRead) {
+    if let Some(inv) = turn
+        .tool_uses
+        .iter_mut()
+        .rev()
+        .find(|t| t.id == result.call_id)
+    {
+        inv.result = Some(ToolResult {
+            content: result.content.clone(),
+            is_error: result.is_error,
+        });
+    }
+    if let Some(d) = turn
+        .delegations
+        .iter_mut()
+        .rev()
+        .find(|d| d.agent_id == result.call_id)
+    {
+        d.result = Some(result.content.clone());
+    }
+}
+
+// ── Main conversion ──────────────────────────────────────────────────
+
+/// Convert a PiSession into a provider-agnostic ConversationView.
+pub fn session_to_view(session: &PiSession) -> ConversationView {
+    let mut fold = Fold::new(&session.header);
+    let mut items: Vec<Item> = Vec::new();
+    // The item of the turn that made each call, by the call's id. A later
+    // call with the same id takes the id over.
+    let mut call_items: HashMap<String, usize> = HashMap::new();
+    for entry in &session.entries {
+        match fold.entry(entry) {
+            Read::Turn { turn, calls } => {
+                for call in calls {
+                    call_items.insert(call, items.len());
+                }
+                items.push(Item::Turn(*turn));
+            }
+            Read::Result(result) => {
+                match call_items
+                    .get(&result.call_id)
+                    .and_then(|&i| items.get_mut(i))
+                {
+                    Some(Item::Turn(turn)) => apply_result(turn, &result),
+                    _ => fold.unclaimed(result),
+                }
+            }
+            Read::Skipped => {}
         }
     }
 
@@ -613,6 +752,18 @@ impl ConversationProvider for PiConvo {
     fn list_metadata(&self, project: &str) -> Result<Vec<ConversationMeta>, ConvoError> {
         let metas = self.list_sessions(project).map_err(to_convo_err)?;
         Ok(metas.into_iter().map(meta_to_conversation_meta).collect())
+    }
+
+    /// `false`: Pi's own tools (`read`, `bash`, `edit`, `write`, `grep`,
+    /// `find`, `ls`) all finish before their result is written — `bash`
+    /// waits for the shell and kills the process group it leaves — and Pi
+    /// has no delegation of its own. But any extension can register a tool,
+    /// and nothing in the session file says whether such a tool left work
+    /// running (the subagent extension in Pi's examples runs its agents to
+    /// the end inside the call; nothing obliges another to). So a call with
+    /// a result says nothing about background work either way.
+    fn reports_background_work(&self) -> bool {
+        false
     }
 }
 
@@ -984,6 +1135,73 @@ mod tests {
         assert_eq!(
             v.turns().next().unwrap().tool_uses[0].category,
             Some(ToolCategory::Shell)
+        );
+    }
+
+    #[test]
+    fn test_parent_through_folded_entries_resolves_to_the_nearest_turn() {
+        // u1 <- m1 (model change, dropped) <- a1 <- r1 (tool result, folded)
+        // <- a2. The view has three turns and every turn's parent is a turn.
+        let u1 = user_text_entry("u1", None, "hi");
+        let m1 = Entry::ModelChange {
+            base: base("m1", Some("u1"), "t"),
+            provider: "anthropic".into(),
+            model_id: "m".into(),
+            extra: HashMap::new(),
+        };
+        let a1 = assistant_entry(
+            "a1",
+            Some("m1"),
+            vec![ContentBlock::ToolCall {
+                id: "t1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+                extra: HashMap::new(),
+            }],
+            usage(1, 1),
+            StopReason::Known(KnownStopReason::ToolUse),
+            "m",
+        );
+        let r1 = Entry::Message {
+            base: base("r1", Some("a1"), "t"),
+            message: AgentMessage::ToolResult {
+                tool_call_id: "t1".into(),
+                tool_name: "read".into(),
+                content: vec![ToolResultContent::Text {
+                    text: "result".into(),
+                    extra: HashMap::new(),
+                }],
+                details: None,
+                is_error: false,
+                timestamp: 3,
+                extra: HashMap::new(),
+            },
+            extra: HashMap::new(),
+        };
+        let a2 = assistant_entry(
+            "a2",
+            Some("r1"),
+            vec![ContentBlock::Text {
+                text: "done".into(),
+                extra: HashMap::new(),
+            }],
+            usage(1, 1),
+            StopReason::Known(KnownStopReason::Stop),
+            "m",
+        );
+        let v = session_to_view(&session_from(vec![u1, m1, a1, r1, a2], "/tmp/p"));
+        let ids: Vec<&str> = v.turns().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["u1", "a1", "a2"]);
+        assert_eq!(v.turns().next().unwrap().parent_id, None);
+        assert_eq!(v.turns().nth(1).unwrap().parent_id.as_deref(), Some("u1"));
+        assert_eq!(v.turns().nth(2).unwrap().parent_id.as_deref(), Some("a1"));
+        assert_eq!(
+            v.turns().nth(1).unwrap().tool_uses[0]
+                .result
+                .as_ref()
+                .unwrap()
+                .content,
+            "result"
         );
     }
 

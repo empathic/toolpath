@@ -292,10 +292,11 @@ fn query_dead_ends() {
         .arg("query")
         .arg("--input")
         .arg(examples_dir().join("path-01-pr.path.json"))
-        .arg("map(select(.dead_end))")
+        .arg("map(select(.dead_end) | .step.id)")
         .assert()
         .success()
-        .stdout(predicate::str::contains("step-002a"));
+        // The agent's abandoned regex attempt is the one dead end.
+        .stdout(predicate::str::diff("[\"step-002\"]\n"));
 }
 
 #[test]
@@ -2260,4 +2261,138 @@ fn an_unresolvable_cache_ref_points_at_the_plumbing_spelling_of_cache_ls() {
         .failure()
         .stderr(predicate::str::contains("path p cache ls"))
         .stderr(predicate::str::contains("path cache ls").not());
+}
+
+// ── opencode's current schema ────────────────────────────────────────
+
+/// An opencode store with the current schema: `ses_mig`, a session opencode
+/// migrated (the older tables and its copy), and `ses_v2`, written by a
+/// current release, the newest.
+fn opencode_current_store() -> tempfile::TempDir {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../toolpath-opencode/tests/fixtures");
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join(".local/share/opencode");
+    std::fs::create_dir_all(&data).unwrap();
+    let conn = rusqlite::Connection::open(data.join("opencode.db")).unwrap();
+    conn.execute_batch(&std::fs::read_to_string(fixtures.join("current_schema.sql")).unwrap())
+        .unwrap();
+    // No snapshot repository here: the snapshot ids name nothing.
+    let migrated = std::fs::read_to_string(fixtures.join("migrated_store.sql"))
+        .unwrap()
+        .replace("{S0}", "0000000000000000000000000000000000000000")
+        .replace("{S1}", "1111111111111111111111111111111111111111")
+        .replace("{S2}", "2222222222222222222222222222222222222222");
+    conn.execute_batch(&migrated).unwrap();
+    conn.execute_batch(
+        r#"INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
+             VALUES ('ses_v2', 'proj', 's', '/work/demo', 'Current', '2.0.0', 9000, 9100);
+           INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES
+             ('msg_v1', 'ses_v2', 'user', 0, 9000, 9000, '{"text":"hello from the current schema","time":{"created":9000}}'),
+             ('msg_v2', 'ses_v2', 'assistant', 1, 9050, 9100, '{"agent":"build","model":{"id":"m","providerID":"p"},"content":[{"type":"text","text":"hi"}],"finish":"stop","time":{"created":9050,"completed":9100}}');"#,
+    )
+    .unwrap();
+    home
+}
+
+fn opencode_cmd(home: &tempfile::TempDir, cfg: &tempfile::TempDir) -> Command {
+    let mut c = cmd();
+    c.env("HOME", home.path())
+        .env_remove("XDG_DATA_HOME")
+        .env("TOOLPATH_CONFIG_DIR", cfg.path());
+    c
+}
+
+#[test]
+fn opencode_current_schema_lists_shows_and_imports() {
+    let home = opencode_current_store();
+    let cfg = tempfile::tempdir().unwrap();
+
+    // Both sessions, newest first.
+    let out = opencode_cmd(&home, &cfg)
+        .args(["p", "list", "opencode", "--format", "tsv"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let ids: Vec<String> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| l.split('\t').next().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["ses_v2", "ses_mig"]);
+
+    // `show` (the pickers' preview) reads either schema.
+    opencode_cmd(&home, &cfg)
+        .args(["show", "opencode", "--session", "ses_v2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hello from the current schema"));
+    opencode_cmd(&home, &cfg)
+        .args(["show", "opencode", "--session", "ses_mig"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "opencode session: Fix the greeting",
+        ));
+
+    // With no session named and no picker, the newest session.
+    let out = opencode_cmd(&home, &cfg)
+        .args(["p", "import", "opencode", "--no-cache"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["paths"][0]["path"]["id"], "path-opencode-ses_v2");
+
+    // The migrated session derives from the older tables: their seven
+    // steps, not the copy's eight (the copy adds a notice).
+    let out = opencode_cmd(&home, &cfg)
+        .args([
+            "p",
+            "import",
+            "opencode",
+            "--session",
+            "ses_mig",
+            "--no-cache",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let path = &doc["paths"][0];
+    assert_eq!(path["steps"].as_array().unwrap().len(), 7);
+    assert_eq!(path["path"]["head"], "msg_07");
+}
+
+#[test]
+fn opencode_current_schema_syncs_and_import_is_recorded() {
+    let home = opencode_current_store();
+    let cfg = tempfile::tempdir().unwrap();
+    opencode_cmd(&home, &cfg)
+        .args(["p", "import", "opencode", "--session", "ses_v2"])
+        .assert()
+        .success();
+    opencode_cmd(&home, &cfg)
+        .args(["p", "cache", "sync", "opencode"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("1 new, 0 updated, 1 unchanged"));
+    opencode_cmd(&home, &cfg)
+        .args(["p", "cache", "sync", "opencode"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("0 new, 0 updated, 2 unchanged"));
+    for id in ["ses_v2", "ses_mig"] {
+        let doc = cfg
+            .path()
+            .join("documents")
+            .join(format!("opencode-path-opencode-{id}.json"));
+        assert!(doc.exists(), "{}", doc.display());
+    }
 }

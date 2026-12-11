@@ -156,6 +156,49 @@ impl PiSession {
     }
 }
 
+/// Parse one non-empty line after the header: the entry, `None` for an
+/// entry type this crate does not know (valid JSON, skipped with a
+/// warning), an error for a line that is not JSON.
+pub(crate) fn parse_entry_line(
+    path: &Path,
+    line_no: usize,
+    trimmed: &str,
+) -> Result<Option<Entry>> {
+    match serde_json::from_str::<Entry>(trimmed) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(parse_err) => {
+            // Is the line valid JSON at all? If so, it may be an unknown type — skip with warning.
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(val) => {
+                    let type_str = val
+                        .get("type")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("<unknown>");
+                    eprintln!(
+                        "warning: unknown Pi entry type '{}' at {}:{}",
+                        type_str,
+                        path.display(),
+                        line_no
+                    );
+                    Ok(None)
+                }
+                // Not JSON: a line torn by a crash (Pi ends it with a
+                // newline when it opens the session again, and appends
+                // after it). Pi's own loader skips it; so does this one.
+                Err(_) => {
+                    eprintln!(
+                        "warning: skipping unparseable Pi line at {}:{}: {}",
+                        path.display(),
+                        line_no,
+                        parse_err
+                    );
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
 /// Read and parse a session JSONL file. Does NOT follow `parentSession`.
 pub fn read_session_from_file(path: &Path) -> Result<PiSession> {
     let file = File::open(path)
@@ -200,33 +243,8 @@ pub fn read_session_from_file(path: &Path) -> Result<PiSession> {
             continue;
         }
 
-        // Try to parse as an Entry.
-        match serde_json::from_str::<Entry>(trimmed) {
-            Ok(entry) => entries.push(entry),
-            Err(parse_err) => {
-                // Is the line valid JSON at all? If so, it may be an unknown type — skip with warning.
-                match serde_json::from_str::<serde_json::Value>(trimmed) {
-                    Ok(val) => {
-                        let type_str = val
-                            .get("type")
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("<unknown>");
-                        eprintln!(
-                            "warning: unknown Pi entry type '{}' at {}:{}",
-                            type_str,
-                            path.display(),
-                            line_no
-                        );
-                        continue;
-                    }
-                    Err(_) => {
-                        return Err(PiError::invalid_session_file(
-                            path.to_path_buf(),
-                            format!("line {line_no}: {parse_err}"),
-                        ));
-                    }
-                }
-            }
+        if let Some(entry) = parse_entry_line(path, line_no, trimmed)? {
+            entries.push(entry);
         }
     }
 
@@ -364,47 +382,49 @@ pub fn list_session_files(resolver: &PathResolver, project: &str) -> Result<Vec<
     Ok(entries.into_iter().map(|(p, _)| p).collect())
 }
 
-/// Read a session by ID from within a project.
+/// Find a session's file by ID within a project, reading only headers.
 ///
 /// Matches by header `id` or by filename stem (`<date>_<uuid>.jsonl` where
 /// `<uuid>` equals `session_id`).
-pub fn read_session(resolver: &PathResolver, project: &str, session_id: &str) -> Result<PiSession> {
+pub fn find_session_file(
+    resolver: &PathResolver,
+    project: &str,
+    session_id: &str,
+) -> Result<PathBuf> {
     let project_dir = resolver.project_dir(project);
     if !project_dir.exists() {
         return Err(PiError::project_not_found(project));
     }
 
-    let mut found: Option<PathBuf> = None;
+    let mut files: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(&project_dir)? {
-        let entry = entry?;
-        let path = entry.path();
+        let path = entry?.path();
         if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
             continue;
         }
-
-        // Filename-stem match: "<date>_<uuid>.jsonl" or "<uuid>.jsonl".
+        // Filename-stem match first: "<date>_<uuid>.jsonl" or
+        // "<uuid>.jsonl". It costs no read, and is how Pi names files.
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             let uuid_part = stem.rsplit_once('_').map(|(_, u)| u).unwrap_or(stem);
             if uuid_part == session_id {
-                found = Some(path.clone());
-                break;
+                return Ok(path);
             }
         }
-
-        // Header id match.
-        match read_header_only(&path) {
-            Ok(h) if h.id == session_id => {
-                found = Some(path.clone());
-                break;
-            }
-            _ => continue,
-        }
+        files.push(path);
     }
+    // Then the header id, one header line per file.
+    files
+        .into_iter()
+        .find(|path| read_header_only(path).is_ok_and(|h| h.id == session_id))
+        .ok_or_else(|| PiError::session_not_found(session_id))
+}
 
-    let Some(path) = found else {
-        return Err(PiError::session_not_found(session_id));
-    };
-
+/// Read a session by ID from within a project.
+///
+/// Matches by header `id` or by filename stem (`<date>_<uuid>.jsonl` where
+/// `<uuid>` equals `session_id`).
+pub fn read_session(resolver: &PathResolver, project: &str, session_id: &str) -> Result<PiSession> {
+    let path = find_session_file(resolver, project, session_id)?;
     read_session_with_parent(&path, DEFAULT_MAX_PARENT_DEPTH)
 }
 

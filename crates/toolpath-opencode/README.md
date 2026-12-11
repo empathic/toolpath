@@ -5,15 +5,17 @@ Derive Toolpath provenance documents from
 
 opencode stores every conversation — sessions, messages, typed
 parts, tool calls, filesystem snapshots — in a single SQLite
-database at `~/.local/share/opencode/opencode.db`. This crate reads
-that database directly (read-only) and maps it to Toolpath
-documents, so every opencode-assisted change has a traceable origin
-with real unified diffs reconstructed from the sibling snapshot
-git repositories.
+database under `~/.local/share/opencode/` — `opencode.db` for the
+published builds and older releases, `opencode-stable.db` for a
+stable-channel build (the rule is in `src/paths.rs`). This crate reads that database directly (read-only)
+and maps it to Toolpath
+documents. When the sibling snapshot git repository is on disk it can
+attach real unified diffs to file changes; no fixture exercises that
+path yet.
 
 ## Overview
 
-- **Reading**: open `opencode.db` with `rusqlite`, enumerate
+- **Reading**: open the database with `rusqlite`, enumerate
   projects and sessions, materialize typed `Message` / `Part` rows
   from the JSON-in-TEXT `data` columns.
 - **Provider**: implements
@@ -26,7 +28,8 @@ git repositories.
   matching snapshot git repo is still on disk, file changes per
   turn surface as sibling artifacts with a real `git diff` as the
   `raw` perspective — no diff reconstruction from tool output
-  required.
+  required. This path is implemented but not covered by a test or
+  golden (the captured fixture has no snapshot repo).
 
 ## Mapping
 
@@ -54,6 +57,36 @@ let convo = manager.read_session(session_id)?;
 let path = derive_path(&convo, &DeriveConfig::default());
 # Ok::<(), toolpath_opencode::ConvoError>(())
 ```
+
+## Schemas
+
+Current opencode releases write `session_v2` / `session_message` /
+`session_part` and copy older sessions into them (keeping the older
+tables); older releases wrote `session` / `message` / `part`.
+`OpencodeConvo::load_view`, the `ConversationProvider` impl (load, list),
+the watcher and `derive::derive_session` (what path-cli derives with) read
+either. A session only one schema holds is read from it. A session both
+hold (a migrated store) is read from the older tables, which the copy
+loses detail of, and from the current schema for what opencode wrote
+after copying it; so it derives the document it derived before the
+upgrade, followed by what came after. File changes come from snapshot
+diffs in both schemas (the current one's `snapshot.start` / `end`). The
+typed `read_session` reads the older tables only.
+
+## Watching a session and background work
+
+`ConversationWatcher` follows one session: each poll lists the session's
+message and part rows with their stamps (no `data` read), compares them
+row by row with the last poll's, and reads only the messages that are
+new, changed or gone, whatever their stamps (see the format doc for the
+one write it can miss: a second write in the same millisecond, committed
+late), and a consumer that keeps the turns it is
+sent (`Turn`, `TurnUpdated`, `TurnRemoved`) holds what a whole read
+gives. Work a call leaves running is in `ToolInvocation.background`
+(`reports_background_work()` is `true`): background `task` runs in the
+older schema; subagents, background shell commands and Code Mode
+scripts in the current one, each ended by the message opencode prompts
+the session with. See `docs/agents/formats/opencode.md`.
 
 ## CLI
 

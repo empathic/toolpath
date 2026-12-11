@@ -43,6 +43,18 @@ culting.
 - **[`gemini.md`](gemini.md)** — Gemini CLI chats under
   `~/.gemini/tmp/<project>/chats/`, including the main-file + sibling
   sub-agent UUID directory layout.
+- **[`antigravity.md`](antigravity.md)** — Antigravity CLI (`agy`), the
+  product Google moved individual Gemini CLI users to: a flat
+  `~/.gemini/antigravity-cli/conversations/<uuid>.{db,pb}` store of
+  protobuf trajectories (SQLite with protobuf BLOBs, or one serialized
+  message) plus a `conversation_summaries.db` index. Sample-grounded as
+  of 2026-11-25 (three real conversations captured headlessly, see the
+  doc's sourcing note and `test-fixtures/antigravity/SOURCE.md`); every
+  claim is still tagged observed / binary / docs / 3p / inferred. Not a
+  Gemini CLI revision — nothing in `gemini.md` applies. The derive-only
+  **`toolpath-antigravity`** crate reads this format; there is no
+  writer/projector yet (see the doc's "What a toolpath adapter costs"
+  section for why).
 - **[`opencode.md`](opencode.md)** — opencode's SQLite database
   (`~/.local/share/opencode/opencode.db`), its 12 typed message-part
   variants, and the sibling bare-git snapshot repo used for file diffs.
@@ -60,6 +72,20 @@ Copilot CLI folder is the odd one out on sourcing: it's the only
 reference not yet built on first-hand session samples, so it leans on
 official docs plus reverse-engineering and tags every claim with a
 confidence level.
+
+Draft references for agents with no adapter yet, each written as input
+for a future provider crate:
+
+- **[`droid.md`](droid.md)** — Factory's `droid` CLI, from one observed
+  run of droid 0.242.0.
+- **[`goose.md`](goose.md)** — Block's goose CLI, from goose 1.49.0 run
+  under a scratch `GOOSE_PATH_ROOT`.
+- **[`qwen-code.md`](qwen-code.md)** — Alibaba's Qwen Code CLI (a Gemini
+  CLI fork), from qwen 0.23.4.
+- **[`cline.md`](cline.md)** — the Cline CLI; the VS Code extension's
+  separate store is out of scope.
+- **[`hermes.md`](hermes.md)** — Nous Research's Hermes Agent, compiled
+  from source only; no session was observed.
 
 ## Conventions used in these docs
 

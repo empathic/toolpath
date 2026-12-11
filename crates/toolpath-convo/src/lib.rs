@@ -54,6 +54,48 @@ impl std::fmt::Display for Role {
     }
 }
 
+/// A provider's signature over a turn's thinking text, and who issued it. It is the agent-tagged
+/// form of a value only one provider can use: a writer for that provider emits it when the
+/// thinking text is the text that was signed, every other writer leaves it out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingSignature {
+    /// Who signed it: `"anthropic"` for Claude's thinking blocks.
+    pub provider: String,
+    /// The signature, verbatim.
+    pub value: String,
+    /// SHA-256 (hex) of the thinking text that was signed. A writer emits the signature only
+    /// when the turn's thinking still hashes to this: a signature over other text is invalid.
+    pub text_sha256: String,
+}
+
+impl ThinkingSignature {
+    /// The provider name for Claude's thinking signatures.
+    pub const ANTHROPIC: &'static str = "anthropic";
+
+    /// A signature over `text`, as `provider` issued it.
+    pub fn new(provider: &str, value: &str, text: &str) -> Self {
+        ThinkingSignature {
+            provider: provider.to_string(),
+            value: value.to_string(),
+            text_sha256: sha256_hex(text),
+        }
+    }
+
+    /// The signature value, when `provider` issued it and `text` is the text it signed.
+    pub fn value_for(&self, provider: &str, text: &str) -> Option<&str> {
+        (self.provider == provider && self.text_sha256 == sha256_hex(text))
+            .then_some(self.value.as_str())
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Token usage for a single turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -284,6 +326,221 @@ pub struct ToolInvocation {
     /// crate; `None` for unrecognized tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<ToolCategory>,
+    /// Work this call started that goes on after the call returned: a
+    /// subagent launched in the background, a command left running.
+    /// Set once the transcript records the launch, which is usually the
+    /// call's result; its [`BackgroundWork::finished`] is filled in when
+    /// the transcript records the end.
+    ///
+    /// `None` when the call started nothing that outlives it, or when the
+    /// provider does not report background work at all, which
+    /// [`ConversationProvider::reports_background_work`] tells apart. A
+    /// call with no result yet has `None` too: whether it launched
+    /// anything is not known until its result is written, and until then
+    /// the call itself is what runs.
+    ///
+    /// A reading of the transcript, not part of the provenance record:
+    /// [`derive_path`] does not carry it into a `Path`, so a view
+    /// extracted from one has `None` here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundWork>,
+}
+
+/// Work a tool call started that goes on after the call has returned.
+///
+/// Some harnesses answer a call at once with a receipt and carry on with
+/// the work out of the model's sight: a subagent launched in the
+/// background, a shell command left running, a watch on a stream of
+/// events. The call's [`ToolResult`] is then only the receipt; this
+/// records the work itself, and its end once the transcript says so.
+///
+/// # Running
+///
+/// Work is running, as far as the transcript tells, while
+/// [`finished`](Self::finished) is `None`. A transcript records what
+/// happened, not what is alive: work whose harness process ended (a
+/// crash, a restart, a conversation resumed by a new process) never has
+/// its end written and reads as running for ever. A consumer that knows
+/// when the current process began should treat work
+/// [`started_at`](Self::started_at) before then as gone
+/// ([`BackgroundWork::started_before`]); work whose start time is
+/// unknown cannot be placed that way.
+///
+/// The same work can run more than once: a harness may resume a
+/// finished subagent, under the same [`id`](Self::id), from a later call.
+/// Each run is recorded on the call that started it, so a finished run
+/// stays finished and the resumed one is running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundWork {
+    /// The provider's id for the work: an agent id, a task id. Distinct
+    /// from the id of the call that started it; it is what the
+    /// provider's own record of the end names.
+    pub id: String,
+    /// What kind of work it is.
+    pub kind: BackgroundKind,
+    /// What the work is, in a few words: a subagent's description, the
+    /// command a task runs. `None` when the provider gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// When the transcript recorded the launch. `None` when it recorded
+    /// no time that reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    /// How the work ended, once the transcript records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<BackgroundFinish>,
+    /// Whether this transcript will record the work's end at all. Only
+    /// when it does ([`EndRecording::Recorded`], the default) does a
+    /// missing [`finished`](Self::finished) mean the work is running.
+    #[serde(default, skip_serializing_if = "EndRecording::is_recorded")]
+    pub end_recording: EndRecording,
+}
+
+/// Whether a transcript records the end of a piece of [`BackgroundWork`].
+///
+/// Some harnesses write a launch but write its end only under a setting,
+/// or only when the model asks after the work: a command left running
+/// whose end is written only if the model polls it again, a shell
+/// command whose completion note is off by default. For such work, no
+/// end recorded says nothing about whether it still runs.
+///
+/// A consumer reads [`BackgroundWork::state`]: work with no end is
+/// running only when its end is [`Recorded`](Self::Recorded); work whose
+/// end is [`Unknown`](Self::Unknown) and has none is launched, outcome
+/// unknown ([`BackgroundState::Unknown`]): show it as such, scoped by
+/// [`BackgroundWork::started_at`], or not at all. Never read
+/// `is_running() == false` as "ended".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndRecording {
+    /// The transcript records the end when the work ends (barring a
+    /// harness process that died first; see [`BackgroundWork`]).
+    #[default]
+    Recorded,
+    /// The provider cannot tell whether the end will be recorded: it is
+    /// written only under a setting the transcript does not show, or only
+    /// if the model asks after the work.
+    Unknown,
+}
+
+impl EndRecording {
+    /// Whether this is [`EndRecording::Recorded`].
+    pub fn is_recorded(&self) -> bool {
+        *self == EndRecording::Recorded
+    }
+}
+
+impl BackgroundWork {
+    /// Whether the work is running as far as the transcript tells: no end
+    /// recorded yet, and the transcript records ends
+    /// ([`EndRecording::Recorded`]). See [`BackgroundWork`] for what that
+    /// can and cannot mean.
+    pub fn is_running(&self) -> bool {
+        self.finished.is_none() && self.end_recording.is_recorded()
+    }
+
+    /// Whether no end is recorded for the work: it is running
+    /// ([`Self::is_running`]), or its end is one the transcript does not
+    /// (or may not) record, so it may have ended unseen.
+    pub fn may_be_running(&self) -> bool {
+        self.finished.is_none()
+    }
+
+    /// What the transcript tells of the work: running, ended (and how), or
+    /// unknown. `is_running() == false` does not mean ended; this does.
+    pub fn state(&self) -> BackgroundState<'_> {
+        match &self.finished {
+            Some(finish) => BackgroundState::Ended(finish),
+            None if self.end_recording.is_recorded() => BackgroundState::Running,
+            None => BackgroundState::Unknown,
+        }
+    }
+}
+
+/// What a transcript tells of a piece of [`BackgroundWork`]
+/// ([`BackgroundWork::state`]).
+///
+/// A consumer shows [`Running`](Self::Running) work as running (scoped by
+/// [`BackgroundWork::started_at`] when it knows when the harness process
+/// began), [`Ended`](Self::Ended) work as ended, and
+/// [`Unknown`](Self::Unknown) work as launched with its outcome unknown,
+/// also scoped by `started_at` (work launched long ago has most likely
+/// ended), or not at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundState<'a> {
+    /// No end recorded, and the transcript records ends.
+    Running,
+    /// The transcript recorded the end.
+    Ended(&'a BackgroundFinish),
+    /// No end recorded, and the transcript may never record one.
+    Unknown,
+}
+
+impl BackgroundWork {
+    /// Whether the transcript recorded the work's end.
+    pub fn has_ended(&self) -> bool {
+        self.finished.is_some()
+    }
+
+    /// Whether the work was launched before `t`. `false` when its start
+    /// time is unknown.
+    pub fn started_before(&self, t: DateTime<Utc>) -> bool {
+        self.started_at.is_some_and(|s| s < t)
+    }
+}
+
+/// What kind of [`BackgroundWork`] a call started. Exhaustive, like
+/// [`ToolCategory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundKind {
+    /// A subagent: another model working on a task it was handed.
+    Delegation,
+    /// Anything else left running: a shell command, a watch on a stream
+    /// of events, a slow tool moved out of the way.
+    Task,
+}
+
+/// The end of a piece of [`BackgroundWork`], as the transcript records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundFinish {
+    /// When the transcript recorded the end: no earlier than the end
+    /// itself, and later when the harness held the news back (a harness
+    /// busy with a turn may queue it). `None` when it recorded no time
+    /// that reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<DateTime<Utc>>,
+    /// How it ended.
+    pub status: BackgroundStatus,
+    /// What the harness said of the end, in a line, when it said
+    /// anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// How a piece of [`BackgroundWork`] ended.
+///
+/// Exhaustive, like [`ToolCategory`] and [`Role`]: a provider's word for
+/// an end that none of these names goes in [`Other`](Self::Other), so a
+/// new provider adds no variant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundStatus {
+    /// It ran to its end.
+    Completed,
+    /// It ended in an error.
+    Failed,
+    /// It was stopped or killed before its end, by the model or a person.
+    Stopped,
+    /// It ran out the time it was given.
+    Expired,
+    /// It ended, and the transcript does not say how (yet): a subagent
+    /// resumed by a later call, which a harness does only once it has
+    /// stopped. A record of how it ended, read before a later run of the
+    /// same work has finished, replaces this; after that it is final.
+    Ended,
+    /// The provider's word for an end toolpath has no name for, verbatim.
+    Other(String),
 }
 
 /// The result of a tool invocation.
@@ -326,11 +583,26 @@ pub struct Turn {
     /// Internal reasoning (chain-of-thought, thinking blocks).
     pub thinking: Option<String>,
 
+    /// The provider's signature over `thinking`, tagged with who signed it. Anthropic signs
+    /// each thinking block and checks the signature when a session is resumed, so a claude ->
+    /// claude round trip must return it. Only the provider that issued it can use it: every
+    /// other writer drops it (a declared loss: the signature is only valid for that API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_signature: Option<ThinkingSignature>,
+
     /// Tool invocations in this turn.
     pub tool_uses: Vec<ToolInvocation>,
 
     /// Model identifier (e.g. "claude-opus-4-6", "gpt-4o").
     pub model: Option<String>,
+
+    /// Who served `model` (e.g. "anthropic", "openai", "ollama"), when the
+    /// source records it. Derive writes it to the RFC's existing slot,
+    /// `meta.actors["agent:<model>"].provider`; extract reads it back.
+    /// Distinct from the harness (`meta.source`): pi can run `gemma4` on
+    /// `ollama`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 
     /// Why the turn ended (e.g. "end_turn", "tool_use", "max_tokens").
     pub stop_reason: Option<String>,
@@ -370,6 +642,35 @@ pub struct Turn {
     /// the entry links back to that `ToolInvocation::id`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_mutations: Vec<FileMutation>,
+}
+
+impl ToolInvocation {
+    /// The delegation this call stands for, when it is a delegation-type tool call
+    /// (`category == Some(ToolCategory::Delegation)`): the call's id is the agent id,
+    /// its `prompt` input is the prompt, and its result, when the same turn has one, is the
+    /// result. `None` for every other tool.
+    ///
+    /// Every source reader builds a turn's `delegations` from its tool calls through this one
+    /// function, so a harness that dispatches sub-agents by tool call (Claude's `Task`,
+    /// Gemini's `invoke_agent`, Cursor's `task_v2`, Codex's `spawn_agent`, ...) reads the same
+    /// way as one that records them separately. A reader that also has the sub-agent's own
+    /// turns replaces `turns` afterwards.
+    pub fn as_delegation(&self) -> Option<DelegatedWork> {
+        if self.category != Some(ToolCategory::Delegation) {
+            return None;
+        }
+        Some(DelegatedWork {
+            agent_id: self.id.clone(),
+            prompt: self
+                .input
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            turns: vec![],
+            result: self.result.as_ref().map(|r| r.content.clone()),
+        })
+    }
 }
 
 impl Turn {
@@ -467,6 +768,28 @@ impl ConversationView {
     pub fn turns_by_role(&self, role: &Role) -> Vec<&Turn> {
         self.turns().filter(|t| &t.role == role).collect()
     }
+
+    /// Every piece of [`BackgroundWork`] the conversation's calls started,
+    /// with the call that started each, in the order of those calls.
+    pub fn background_work(&self) -> impl Iterator<Item = (&ToolInvocation, &BackgroundWork)> {
+        self.turns()
+            .flat_map(|t| &t.tool_uses)
+            .filter_map(|call| Some((call, call.background.as_ref()?)))
+    }
+
+    /// The [`BackgroundWork`] running as far as the transcript tells
+    /// ([`BackgroundWork::is_running`]: no end recorded, and ends are
+    /// recorded), with the call that started each, in transcript order.
+    /// Work whose end the transcript may never record is not listed; find
+    /// it with [`Self::background_work`] and
+    /// [`BackgroundWork::may_be_running`]. Read [`BackgroundWork`] on what
+    /// "running" can mean for work started by a process that has since
+    /// ended.
+    pub fn running_background_work(
+        &self,
+    ) -> impl Iterator<Item = (&ToolInvocation, &BackgroundWork)> {
+        self.background_work().filter(|(_, work)| work.is_running())
+    }
 }
 
 /// Lightweight metadata for a conversation (no turns loaded).
@@ -532,6 +855,9 @@ pub struct SessionLink {
 ///             WatcherEvent::TurnUpdated(turn) => {
 ///                 println!("updated turn {}: {}", turn.id, turn.text);
 ///             }
+///             WatcherEvent::TurnRemoved(id) => {
+///                 println!("removed turn {id}");
+///             }
 ///             WatcherEvent::Progress { kind, data } => {
 ///                 println!("progress ({}): {}", kind, data);
 ///             }
@@ -549,12 +875,30 @@ pub enum WatcherEvent {
     /// A turn seen for the first time.
     Turn(Box<Turn>),
 
-    /// A previously-emitted turn with additional data filled in
-    /// (e.g. tool results that arrived in a later log entry).
+    /// A previously-emitted turn with additional data filled in: a tool
+    /// result that arrived in a later log entry, or in a later poll; a
+    /// call's [`BackgroundWork`] launched or finished.
     ///
     /// Consumers should replace their stored copy of the turn with this
-    /// updated version. The turn's `id` field identifies which turn to replace.
+    /// updated version. The turn's `id` field identifies which turn to
+    /// replace. A watcher that emits these keeps the turns that can still
+    /// change, so a consumer that replaces its copies ends up with the
+    /// turns a whole read would give, without one.
+    ///
+    /// It can arrive any number of polls after the turn's own
+    /// [`Turn`](Self::Turn) (a subagent's end, minutes later), and for a
+    /// turn this watcher never sent as a `Turn` at all: one written before
+    /// the watcher was told to skip what was already there. A consumer
+    /// that has no copy of the turn takes the update as the turn.
     TurnUpdated(Box<Turn>),
+
+    /// A turn sent before is gone: the source no longer has it (a message
+    /// reverted or deleted, a session file rewritten without it). The
+    /// string is the turn's `id`. A consumer drops its copy; a whole read
+    /// of the source no longer gives the turn. A watcher sends this only
+    /// for a turn it sent (or skipped) before, and may send it for a turn
+    /// the consumer never held, which the consumer ignores.
+    TurnRemoved(String),
 
     /// A non-conversational progress/status event.
     Progress {
@@ -569,7 +913,7 @@ impl WatcherEvent {
     pub fn as_turn(&self) -> Option<&Turn> {
         match self {
             WatcherEvent::Turn(t) | WatcherEvent::TurnUpdated(t) => Some(t),
-            WatcherEvent::Progress { .. } => None,
+            WatcherEvent::TurnRemoved(_) | WatcherEvent::Progress { .. } => None,
         }
     }
 
@@ -586,9 +930,22 @@ impl WatcherEvent {
         matches!(self, WatcherEvent::TurnUpdated(_))
     }
 
-    /// Returns the turn ID for turn-carrying variants.
+    /// Returns the turn ID for turn-carrying variants and for
+    /// [`TurnRemoved`](WatcherEvent::TurnRemoved).
     pub fn turn_id(&self) -> Option<&str> {
-        self.as_turn().map(|t| t.id.as_str())
+        match self {
+            WatcherEvent::TurnRemoved(id) => Some(id),
+            _ => self.as_turn().map(|t| t.id.as_str()),
+        }
+    }
+
+    /// The id of the turn a [`TurnRemoved`](WatcherEvent::TurnRemoved)
+    /// removes.
+    pub fn removed(&self) -> Option<&str> {
+        match self {
+            WatcherEvent::TurnRemoved(id) => Some(id),
+            _ => None,
+        }
     }
 }
 
@@ -610,15 +967,58 @@ pub trait ConversationProvider {
 
     /// List metadata for all conversations in a project.
     fn list_metadata(&self, project: &str) -> Result<Vec<ConversationMeta>>;
+
+    /// Whether this provider fills in [`ToolInvocation::background`].
+    ///
+    /// When it does, a call with a result and no background work started
+    /// none, and work with no end recorded is running as far as the
+    /// transcript tells, if its [`BackgroundWork::end_recording`] says the
+    /// transcript records ends. When it does not, `background` is `None` on
+    /// every call and says nothing: a call whose result was only a
+    /// receipt cannot be told from one that did all its work. `false`
+    /// unless the provider says otherwise.
+    fn reports_background_work(&self) -> bool {
+        false
+    }
 }
 
 /// Trait for polling conversation updates from any provider.
+///
+/// A consumer that keeps the turns it is sent holds after each poll the
+/// turns a whole read of the same source gives, in the same order, except
+/// where a provider's watcher documents a gap, when it applies the events
+/// in order like this:
+///
+/// - [`WatcherEvent::Turn`]: add the turn at the end, or, when it already
+///   holds a turn with that id, replace that turn in place. A watcher that
+///   reads its source again from the start (a file rewritten or replaced,
+///   a store migrated) sends every turn again as `Turn`.
+/// - [`WatcherEvent::TurnUpdated`]: replace the turn with that id in place;
+///   add it at the end when it holds none (one sent before the consumer
+///   started, or skipped by the watcher).
+/// - [`WatcherEvent::TurnRemoved`]: drop the turn with that id, if held.
+///
+/// Within one poll no id is both removed and sent (`Turn` or
+/// `TurnUpdated`), so the order of those events within a poll does not
+/// change what the consumer ends with. A removal can be transient: a
+/// source caught half rewritten (Pi rewrites a session file whole) may
+/// lose turns in one poll that the next sends again. A watcher holds only the turns a
+/// later write can still change, so its memory stays small; a turn it
+/// has let go of is not updated again.
 pub trait ConversationWatcher {
     /// Poll for new events since the last poll.
     fn poll(&mut self) -> Result<Vec<WatcherEvent>>;
 
     /// Number of turns seen so far.
     fn seen_count(&self) -> usize;
+
+    /// Whether this watcher fills in [`ToolInvocation::background`], and
+    /// reports a launch and an end as a [`WatcherEvent::TurnUpdated`]: the
+    /// watcher-side [`ConversationProvider::reports_background_work`].
+    /// `false` unless the watcher says otherwise.
+    fn reports_background_work(&self) -> bool {
+        false
+    }
 }
 
 pub use extract::extract_conversation;
@@ -630,6 +1030,47 @@ pub use project::{AnyProjector, ConversationProjector, KeptAncestors};
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_delegation_tool_call_is_a_delegation_and_no_other_tool_is() {
+        let call = ToolInvocation {
+            id: "call-1".into(),
+            name: "task_v2".into(),
+            input: serde_json::json!({"prompt": "count the words"}),
+            result: Some(ToolResult {
+                content: "42".into(),
+                is_error: false,
+            }),
+            category: Some(ToolCategory::Delegation),
+            background: None,
+        };
+        let d = call.as_delegation().expect("a delegation");
+        assert_eq!(d.agent_id, "call-1");
+        assert_eq!(d.prompt, "count the words");
+        assert_eq!(d.result.as_deref(), Some("42"));
+        assert!(d.turns.is_empty());
+
+        let no_prompt = ToolInvocation {
+            input: serde_json::json!({}),
+            result: None,
+            ..call.clone()
+        };
+        let d = no_prompt.as_delegation().expect("a delegation");
+        assert_eq!(d.prompt, "");
+        assert_eq!(d.result, None);
+
+        for category in [
+            None,
+            Some(ToolCategory::Shell),
+            Some(ToolCategory::FileRead),
+        ] {
+            let other = ToolInvocation {
+                category,
+                ..call.clone()
+            };
+            assert!(other.as_delegation().is_none(), "{category:?}");
+        }
+    }
+
     fn sample_view() -> ConversationView {
         ConversationView {
             id: "sess-1".into(),
@@ -637,6 +1078,7 @@ mod tests {
             last_activity: None,
             items: vec![
                 Item::Turn(Turn {
+                    provider: None,
                     id: "t1".into(),
                     parent_id: None,
                     group_id: None,
@@ -644,6 +1086,7 @@ mod tests {
                     timestamp: "2026-01-01T00:00:00Z".into(),
                     text: "Fix the authentication bug in login.rs".into(),
                     thinking: None,
+                    thinking_signature: None,
                     tool_uses: vec![],
                     model: None,
                     stop_reason: None,
@@ -654,6 +1097,7 @@ mod tests {
                     file_mutations: Vec::new(),
                 }),
                 Item::Turn(Turn {
+                    provider: None,
                     id: "t2".into(),
                     parent_id: Some("t1".into()),
                     group_id: None,
@@ -661,6 +1105,7 @@ mod tests {
                     timestamp: "2026-01-01T00:00:01Z".into(),
                     text: "I'll fix that for you.".into(),
                     thinking: Some("The bug is in the token validation".into()),
+                    thinking_signature: None,
                     tool_uses: vec![ToolInvocation {
                         id: "tool-1".into(),
                         name: "Read".into(),
@@ -670,6 +1115,7 @@ mod tests {
                             is_error: false,
                         }),
                         category: Some(ToolCategory::FileRead),
+                        background: None,
                     }],
                     model: Some("claude-opus-4-6".into()),
                     stop_reason: Some("end_turn".into()),
@@ -686,6 +1132,7 @@ mod tests {
                     file_mutations: Vec::new(),
                 }),
                 Item::Turn(Turn {
+                    provider: None,
                     id: "t3".into(),
                     parent_id: Some("t2".into()),
                     group_id: None,
@@ -693,6 +1140,7 @@ mod tests {
                     timestamp: "2026-01-01T00:00:02Z".into(),
                     text: "Thanks!".into(),
                     thinking: None,
+                    thinking_signature: None,
                     tool_uses: vec![],
                     model: None,
                     stop_reason: None,
@@ -959,6 +1407,7 @@ mod tests {
             input: serde_json::json!({"command": "ls"}),
             result: None,
             category: Some(ToolCategory::Shell),
+            background: None,
         };
         let json = serde_json::to_string(&ti).unwrap();
         assert!(json.contains("\"shell\""));
@@ -974,9 +1423,210 @@ mod tests {
             input: serde_json::json!({}),
             result: None,
             category: None,
+            background: None,
         };
         let json = serde_json::to_string(&ti).unwrap();
         assert!(!json.contains("category"));
+    }
+
+    fn background_call(id: &str, work: Option<BackgroundWork>) -> ToolInvocation {
+        ToolInvocation {
+            id: id.into(),
+            name: "Agent".into(),
+            input: serde_json::json!({"prompt": "look"}),
+            result: Some(ToolResult {
+                content: "launched".into(),
+                is_error: false,
+            }),
+            category: Some(ToolCategory::Delegation),
+            background: work,
+        }
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn background_work_round_trips_and_is_omitted_when_absent() {
+        let work = BackgroundWork {
+            id: "a1".into(),
+            kind: BackgroundKind::Delegation,
+            label: Some("Review the parser".into()),
+            started_at: Some(at("2026-01-01T00:00:01Z")),
+            finished: Some(BackgroundFinish {
+                at: Some(at("2026-01-01T00:05:00Z")),
+                status: BackgroundStatus::Other("vanished".into()),
+                summary: Some("Agent finished".into()),
+            }),
+            end_recording: EndRecording::Unknown,
+        };
+        let call = background_call("c1", Some(work.clone()));
+        let json = serde_json::to_value(&call).unwrap();
+        assert_eq!(json["background"]["kind"], "delegation");
+        assert_eq!(json["background"]["end_recording"], "unknown");
+        assert_eq!(
+            json["background"]["finished"]["status"]["other"],
+            "vanished"
+        );
+        let back: ToolInvocation = serde_json::from_value(json).unwrap();
+        assert_eq!(back.background, Some(work));
+
+        let none = serde_json::to_string(&background_call("c2", None)).unwrap();
+        assert!(!none.contains("background"));
+        let old = r#"{"id":"t1","name":"Bash","input":{},"result":null}"#;
+        let old: ToolInvocation = serde_json::from_str(old).unwrap();
+        assert!(old.background.is_none());
+    }
+
+    #[test]
+    fn background_work_is_running_until_finished_and_placed_by_its_start() {
+        let mut work = BackgroundWork {
+            id: "b1".into(),
+            kind: BackgroundKind::Task,
+            label: None,
+            started_at: Some(at("2026-01-01T00:00:10Z")),
+            finished: None,
+            end_recording: EndRecording::Recorded,
+        };
+        assert!(work.is_running());
+        assert!(work.started_before(at("2026-01-01T00:00:11Z")));
+        assert!(!work.started_before(at("2026-01-01T00:00:10Z")));
+        work.finished = Some(BackgroundFinish {
+            at: None,
+            status: BackgroundStatus::Stopped,
+            summary: None,
+        });
+        assert!(!work.is_running());
+        work.started_at = None;
+        assert!(!work.started_before(at("2030-01-01T00:00:00Z")));
+    }
+
+    #[test]
+    fn work_whose_end_may_not_be_recorded_is_never_running_only_maybe() {
+        let mut work = BackgroundWork {
+            id: "b1".into(),
+            kind: BackgroundKind::Task,
+            label: None,
+            started_at: None,
+            finished: None,
+            end_recording: EndRecording::Unknown,
+        };
+        assert!(!work.is_running() && work.may_be_running() && !work.has_ended());
+        assert_eq!(work.state(), BackgroundState::Unknown);
+        work.end_recording = EndRecording::Recorded;
+        assert!(work.is_running() && work.may_be_running());
+        assert_eq!(work.state(), BackgroundState::Running);
+        let finish = BackgroundFinish {
+            at: None,
+            status: BackgroundStatus::Completed,
+            summary: None,
+        };
+        let mut ended = work.clone();
+        ended.finished = Some(finish.clone());
+        ended.end_recording = EndRecording::Unknown;
+        assert_eq!(ended.state(), BackgroundState::Ended(&finish));
+        assert!(ended.has_ended());
+        // Recorded is the default, and is left out of the JSON.
+        let json = serde_json::to_value(&work).unwrap();
+        assert!(json.get("end_recording").is_none());
+        let back: BackgroundWork = serde_json::from_value(json).unwrap();
+        assert_eq!(back.end_recording, EndRecording::Recorded);
+        let mut view = sample_view();
+        work.end_recording = EndRecording::Unknown;
+        if let Item::Turn(turn) = &mut view.items[1] {
+            turn.tool_uses.push(background_call("c1", Some(work)));
+        }
+        assert_eq!(view.background_work().count(), 1);
+        assert_eq!(view.running_background_work().count(), 0);
+    }
+
+    #[test]
+    fn a_removal_names_its_turn() {
+        let removed = WatcherEvent::TurnRemoved("t9".into());
+        assert_eq!(removed.removed(), Some("t9"));
+        assert_eq!(removed.turn_id(), Some("t9"));
+        assert!(removed.as_turn().is_none() && !removed.is_update());
+    }
+
+    #[test]
+    fn a_view_lists_the_background_work_its_calls_started() {
+        let running = BackgroundWork {
+            id: "a1".into(),
+            kind: BackgroundKind::Delegation,
+            label: None,
+            started_at: None,
+            finished: None,
+            end_recording: EndRecording::Recorded,
+        };
+        let done = BackgroundWork {
+            id: "b1".into(),
+            kind: BackgroundKind::Task,
+            finished: Some(BackgroundFinish {
+                at: None,
+                status: BackgroundStatus::Completed,
+                summary: None,
+            }),
+            ..running.clone()
+        };
+        let mut view = sample_view();
+        if let Item::Turn(turn) = &mut view.items[1] {
+            turn.tool_uses.push(background_call("c1", Some(running)));
+            turn.tool_uses.push(background_call("c2", Some(done)));
+            turn.tool_uses.push(background_call("c3", None));
+        }
+        let all: Vec<&str> = view.background_work().map(|(c, _)| c.id.as_str()).collect();
+        assert_eq!(all, ["c1", "c2"]);
+        let running: Vec<(&str, &str)> = view
+            .running_background_work()
+            .map(|(c, w)| (c.id.as_str(), w.id.as_str()))
+            .collect();
+        assert_eq!(running, [("c1", "a1")]);
+    }
+
+    #[test]
+    fn a_derived_path_does_not_carry_background_work() {
+        let mut view = sample_view();
+        if let Item::Turn(turn) = &mut view.items[1] {
+            turn.tool_uses.push(background_call(
+                "c1",
+                Some(BackgroundWork {
+                    id: "a1".into(),
+                    kind: BackgroundKind::Delegation,
+                    label: Some("look".into()),
+                    started_at: Some(at("2026-01-01T00:00:01Z")),
+                    finished: None,
+                    end_recording: EndRecording::Recorded,
+                }),
+            ));
+        }
+        let path = derive_path(&view, &DeriveConfig::default());
+        let json = serde_json::to_string(&path).unwrap();
+        assert!(!json.contains("background"), "{json}");
+        let back = extract_conversation(&path);
+        let calls: Vec<&ToolInvocation> = back.turns().flat_map(|t| &t.tool_uses).collect();
+        assert!(calls.iter().any(|c| c.id == "c1"));
+        assert!(calls.iter().all(|c| c.background.is_none()));
+    }
+
+    #[test]
+    fn a_provider_reports_no_background_work_unless_it_says_so() {
+        struct Quiet;
+        impl ConversationProvider for Quiet {
+            fn list_conversations(&self, _: &str) -> Result<Vec<String>> {
+                Ok(vec![])
+            }
+            fn load_conversation(&self, _: &str, _: &str) -> Result<ConversationView> {
+                Ok(ConversationView::default())
+            }
+            fn load_metadata(&self, _: &str, _: &str) -> Result<ConversationMeta> {
+                Err(ConvoError::Provider("none".into()))
+            }
+            fn list_metadata(&self, _: &str) -> Result<Vec<ConversationMeta>> {
+                Ok(vec![])
+            }
+        }
+        assert!(!Quiet.reports_background_work());
     }
 
     #[test]
@@ -1007,6 +1657,7 @@ mod tests {
     #[test]
     fn test_turn_with_environment_and_delegations() {
         let turn = Turn {
+            provider: None,
             id: "t1".into(),
             parent_id: None,
             group_id: None,
@@ -1014,6 +1665,7 @@ mod tests {
             timestamp: "2026-01-01T00:00:00Z".into(),
             text: "Delegating...".into(),
             thinking: None,
+            thinking_signature: None,
             tool_uses: vec![],
             model: None,
             stop_reason: None,
@@ -1198,6 +1850,7 @@ mod tests {
     fn test_turn_is_content_empty() {
         // Turn has no Default; build a whitespace-only base and clone it.
         let base = Turn {
+            provider: None,
             id: "t1".into(),
             parent_id: None,
             group_id: None,
@@ -1205,6 +1858,7 @@ mod tests {
             timestamp: "2026-01-01T00:00:00Z".into(),
             text: "   ".into(), // whitespace-only counts as empty
             thinking: None,
+            thinking_signature: None,
             tool_uses: vec![],
             model: None,
             stop_reason: None,
@@ -1227,6 +1881,7 @@ mod tests {
         assert!(
             !Turn {
                 thinking: Some("…".into()),
+                thinking_signature: None,
                 ..base.clone()
             }
             .is_content_empty()

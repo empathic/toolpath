@@ -1,0 +1,307 @@
+{
+  "path": {
+    "id": "path-opencode-ses_mig",
+    "base": {
+      "uri": "file:///work/demo",
+      "ref": "proj"
+    },
+    "head": "msg_07"
+  },
+  "steps": [
+    {
+      "step": {
+        "id": "msg_01",
+        "actor": "human:user",
+        "timestamp": "1970-01-01T00:00:01.001+00:00"
+      },
+      "change": {
+        "opencode://ses_mig": {
+          "structural": {
+            "type": "conversation.append",
+            "role": "user",
+            "text": "Fix the greeting in hello.txt.",
+            "environment": {
+              "working_dir": "/work/demo"
+            }
+          }
+        }
+      }
+    },
+    {
+      "step": {
+        "id": "msg_02",
+        "parents": [
+          "msg_01"
+        ],
+        "actor": "agent:claude-sonnet-4-6",
+        "timestamp": "1970-01-01T00:00:01.010+00:00"
+      },
+      "change": {
+        "opencode://ses_mig": {
+          "structural": {
+            "type": "conversation.append",
+            "thinking": "Read it first.",
+            "environment": {
+              "working_dir": "/work/demo"
+            },
+            "text": "",
+            "stop_reason": "tool-calls",
+            "tool_uses": [
+              {
+                "category": "file_read",
+                "id": "call_read",
+                "input": {
+                  "filePath": "/work/demo/hello.txt"
+                },
+                "name": "read",
+                "result": {
+                  "content": "1: hello",
+                  "is_error": false
+                }
+              }
+            ],
+            "role": "assistant",
+            "token_usage": {
+              "breakdowns": {
+                "output": {
+                  "reasoning": 5
+                }
+              },
+              "input_tokens": 100,
+              "output_tokens": 25
+            }
+          }
+        }
+      }
+    },
+    {
+      "step": {
+        "id": "msg_03",
+        "parents": [
+          "msg_01"
+        ],
+        "actor": "agent:claude-sonnet-4-6",
+        "timestamp": "1970-01-01T00:00:01.051+00:00"
+      },
+      "change": {
+        "opencode://ses_mig": {
+          "structural": {
+            "type": "conversation.append",
+            "environment": {
+              "working_dir": "/work/demo"
+            },
+            "tool_uses": [
+              {
+                "category": "file_write",
+                "id": "call_edit",
+                "input": {
+                  "filePath": "/work/demo/hello.txt",
+                  "newString": "hello, world",
+                  "oldString": "hello"
+                },
+                "name": "edit",
+                "result": {
+                  "content": "Edit applied successfully.",
+                  "is_error": false
+                }
+              }
+            ],
+            "role": "assistant",
+            "text": "",
+            "token_usage": {
+              "cache_read_tokens": 100,
+              "input_tokens": 20,
+              "output_tokens": 30
+            },
+            "stop_reason": "tool-calls"
+          }
+        },
+        "hello.txt": {
+          "raw": "diff --git a/hello.txt b/hello.txt\nindex ce01362..4b5fa63 100644\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+hello, world\n",
+          "structural": {
+            "type": "file.write",
+            "tool": "edit",
+            "tool_id": "call_edit",
+            "operation": "update"
+          }
+        }
+      }
+    },
+    {
+      "step": {
+        "id": "msg_04",
+        "parents": [
+          "msg_01"
+        ],
+        "actor": "agent:claude-sonnet-4-6",
+        "timestamp": "1970-01-01T00:00:01.101+00:00"
+      },
+      "change": {
+        "opencode://ses_mig": {
+          "structural": {
+            "type": "conversation.append",
+            "environment": {
+              "working_dir": "/work/demo"
+            },
+            "token_usage": {
+              "cache_read_tokens": 150,
+              "input_tokens": 5,
+              "output_tokens": 10
+            },
+            "text": "Fixed the greeting.",
+            "role": "assistant",
+            "stop_reason": "stop"
+          }
+        }
+      }
+    },
+    {
+      "step": {
+        "id": "msg_05",
+        "actor": "human:user",
+        "timestamp": "1970-01-01T00:00:01.200+00:00"
+      },
+      "change": {
+        "opencode://ses_mig": {
+          "structural": {
+            "type": "conversation.append",
+            "environment": {
+              "working_dir": "/work/demo"
+            },
+            "role": "user",
+            "text": "Now write the build output, and a note."
+          }
+        }
+      }
+    },
+    {
+      "step": {
+        "id": "msg_06",
+        "parents": [
+          "msg_05"
+        ],
+        "actor": "agent:claude-sonnet-4-6",
+        "timestamp": "1970-01-01T00:00:01.210+00:00"
+      },
+      "change": {
+        "notes.md": {
+          "raw": "diff --git a/notes.md b/notes.md\nnew file mode 100644\nindex 0000000..519dd58\n--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1 @@\n+note\n",
+          "structural": {
+            "type": "file.write",
+            "operation": "add"
+          }
+        },
+        "opencode://ses_mig": {
+          "structural": {
+            "type": "conversation.append",
+            "stop_reason": "tool-calls",
+            "environment": {
+              "working_dir": "/work/demo"
+            },
+            "thinking": "build/ is ignored; the note is not.",
+            "role": "assistant",
+            "text": "",
+            "tool_uses": [
+              {
+                "category": "file_write",
+                "id": "call_write",
+                "input": {
+                  "content": "ok\n",
+                  "filePath": "/work/demo/build/out.txt"
+                },
+                "name": "write",
+                "result": {
+                  "content": "Wrote file successfully.",
+                  "is_error": false
+                }
+              },
+              {
+                "category": "shell",
+                "id": "call_bash",
+                "input": {
+                  "command": "echo note > notes.md",
+                  "description": "Write a note"
+                },
+                "name": "bash",
+                "result": {
+                  "content": "",
+                  "is_error": false
+                }
+              }
+            ],
+            "token_usage": {
+              "breakdowns": {
+                "output": {
+                  "reasoning": 12
+                }
+              },
+              "cache_read_tokens": 160,
+              "cache_write_tokens": 8,
+              "input_tokens": 40,
+              "output_tokens": 72
+            }
+          }
+        },
+        "build/out.txt": {
+          "structural": {
+            "type": "file.write",
+            "operation": "add",
+            "tool": "write",
+            "tool_id": "call_write"
+          }
+        }
+      }
+    },
+    {
+      "step": {
+        "id": "msg_07",
+        "parents": [
+          "msg_05"
+        ],
+        "actor": "agent:claude-sonnet-4-6",
+        "timestamp": "1970-01-01T00:00:01.261+00:00"
+      },
+      "change": {
+        "opencode://ses_mig": {
+          "structural": {
+            "type": "conversation.append",
+            "environment": {
+              "working_dir": "/work/demo"
+            },
+            "text": "Done.",
+            "role": "assistant",
+            "stop_reason": "stop",
+            "token_usage": {
+              "cache_read_tokens": 220,
+              "input_tokens": 6,
+              "output_tokens": 3
+            }
+          }
+        }
+      }
+    }
+  ],
+  "meta": {
+    "title": "opencode session: Fix the greeting",
+    "kind": "https://toolpath.net/kinds/agent-coding-session/v1.1.0",
+    "source": "opencode",
+    "actors": {
+      "human:user": {
+        "name": "user"
+      },
+      "agent:claude-sonnet-4-6": {
+        "name": "claude-sonnet-4-6",
+        "model": "claude-sonnet-4-6"
+      }
+    },
+    "files_changed": [
+      "hello.txt",
+      "notes.md",
+      "build/out.txt"
+    ],
+    "producer": {
+      "name": "opencode",
+      "version": "1.14.41"
+    }
+  }
+}

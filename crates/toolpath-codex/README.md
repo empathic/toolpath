@@ -47,6 +47,25 @@ let path = derive_path(&convo, &DeriveConfig::default());
 # Ok::<(), toolpath_codex::ConvoError>(())
 ```
 
+## Watching a session
+
+`watcher::ConversationWatcher` follows a rollout as Codex writes it:
+each poll reads only the complete lines appended since the last one, and
+a consumer that replaces turns by id on `TurnUpdated` holds what
+`to_view` gives. Work a call leaves running (a yielded `exec` cell, a
+unified-exec process, a subagent) is in `ToolInvocation.background`,
+with its end once the rollout records it.
+
+```rust,no_run
+use toolpath_codex::{CodexConvo, watcher::ConversationWatcher};
+
+let mut watcher = ConversationWatcher::new(CodexConvo::new(), "019dabc6".into());
+for event in watcher.poll()? {
+    println!("{event:?}");
+}
+# Ok::<(), toolpath_codex::ConvoError>(())
+```
+
 ## CLI
 
 ```bash

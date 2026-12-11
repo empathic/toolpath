@@ -45,3 +45,14 @@ for meta in manager.list_sessions("/Users/alex/project").unwrap() {
     );
 }
 ```
+
+## Watching a session
+
+`ConversationWatcher` (project + session id) follows a session file as
+Pi appends to it: each poll reads only the complete lines past its
+offset, through the same fold as a whole read, and sends `Turn`,
+`TurnUpdated` (a late tool result) and `TurnRemoved` (a turn a
+rewritten file no longer has). A line that is not JSON is skipped with a
+warning, as Pi skips it. Pi reports no background work
+(`reports_background_work()` is `false`): its own tools finish inside the
+call, but an extension's tool may not, and the session does not say.

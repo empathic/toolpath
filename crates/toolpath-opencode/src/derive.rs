@@ -53,6 +53,35 @@ pub fn derive_path_with_resolver(
     toolpath_convo::derive_path(&view, &cfg)
 }
 
+/// Derive a [`Path`] for the session `session_id` of `convo`'s store, from
+/// whichever schema holds it (see [`crate::ConvoIO::load_view`]). Equal to
+/// [`derive_path_with_resolver`] for a session only the older tables hold,
+/// and for one opencode copied into the current schema (a migrated store)
+/// and has not written to since; what it wrote after the copy follows.
+pub fn derive_session(
+    convo: &crate::OpencodeConvo,
+    session_id: &str,
+    config: &DeriveConfig,
+) -> crate::Result<Path> {
+    let meta = convo.io().read_metadata(session_id)?;
+    let view = convo
+        .io()
+        .load_view_with(session_id, !config.no_snapshot_diffs)?;
+    let base_uri = config.project_path.as_ref().map(|p| {
+        if p.starts_with('/') {
+            format!("file://{}", p)
+        } else {
+            p.clone()
+        }
+    });
+    let cfg = toolpath_convo::DeriveConfig {
+        base_uri,
+        title: Some(format!("opencode session: {}", meta.title)),
+        ..Default::default()
+    };
+    Ok(toolpath_convo::derive_path(&view, &cfg))
+}
+
 /// Derive a `Path` from multiple sessions.
 pub fn derive_project(sessions: &[Session], config: &DeriveConfig) -> Vec<Path> {
     sessions.iter().map(|s| derive_path(s, config)).collect()
@@ -201,9 +230,10 @@ mod tests {
         let file_step = p
             .steps
             .iter()
-            .find(|s| s.change.contains_key("/tmp/proj/main.cpp"))
+            .find(|s| s.change.contains_key("main.cpp"))
             .expect("no step carries the file artifact");
-        let change = &file_step.change["/tmp/proj/main.cpp"];
+        // keyed relative to the session's working directory (/tmp/proj)
+        let change = &file_step.change["main.cpp"];
         let structural = change.structural.as_ref().unwrap();
         assert_eq!(structural.change_type, "file.write");
         assert_eq!(structural.extra["operation"], "add");

@@ -7,9 +7,9 @@
 
 use crate::io::ConvoIO;
 use crate::paths::PathResolver;
-use crate::types::{CopilotEvent, Session};
+use crate::types::{CopilotEvent, EventLine, Session};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use toolpath_convo::{
     ConversationEvent, ConversationView, DelegatedWork, FileMutation, Item, ProducerInfo, Role,
     SessionBase, TokenUsage, ToolCategory, ToolInvocation, ToolResult, Turn,
@@ -135,30 +135,97 @@ pub(crate) fn merge_turn_usage(slot: &mut Option<TokenUsage>, add: Option<TokenU
 }
 
 /// Convert a parsed Copilot [`Session`] into a [`ConversationView`].
+///
+/// A whole read is the same fold the
+/// [`ConversationWatcher`](crate::watcher::ConversationWatcher) runs a poll
+/// at a time, so a watcher's turns come to what this gives for the same
+/// lines.
 pub fn to_view(session: &Session) -> ConversationView {
     let start = session.start();
-    let default_model = start.as_ref().and_then(|s| s.model.clone());
+    let mut fold = Fold::whole(start.as_ref().and_then(|s| s.model.clone()));
+    for line in &session.lines {
+        fold.line(line);
+    }
+    fold.finish(session)
+}
 
-    let mut turns: Vec<Turn> = Vec::new();
-    let mut current: Option<Turn> = None;
-    let mut events: Vec<ConversationEvent> = Vec::new();
-    // Copilot reports per-message tokens (`outputTokens`, and — on a projected
-    // session — `inputTokens`/cache). We set them per-turn and sum for the
-    // session total; `session.shutdown` (when present) is the fallback total.
-    let mut shutdown_usage: Option<TokenUsage> = None;
-    // `seq` numbers turns (stable across re-derivation); `aux_seq` numbers
-    // fallback tool/sub-agent ids so a turn's id never depends on how many
-    // tools preceded it (which would break parent-graph idempotency).
-    let mut seq: usize = 0;
-    let mut aux_seq: usize = 0;
+/// The fold over a session's `events.jsonl`, one line at a time.
+///
+/// A whole read ([`to_view`]) keeps every turn and event and assembles the
+/// view at the end ([`Fold::finish`]). A watcher keeps only the turns a
+/// later line can still change, and renders each as a whole read of the
+/// lines so far would show it ([`Fold::visible`]).
+#[derive(Debug, Default)]
+pub(crate) struct Fold {
+    /// The model `session.start` names, for turns that name none. A whole
+    /// read takes it from the session's first `session.start` up front; a
+    /// watcher when it reads that line, so turns made before it (never
+    /// seen: Copilot writes `session.start` first) do not get it.
+    default_model: Option<String>,
+    saw_start: bool,
+    /// Flushed turns still kept, by their position among every turn
+    /// flushed, which is their final id (`t<position>`).
+    turns: BTreeMap<usize, Turn>,
+    /// How many turns have been flushed: the position of the next one.
+    flushed: usize,
+    /// The assistant turn still being written.
+    current: Option<Turn>,
+    /// Usage of the turns a watcher let go of, for the session total the
+    /// shutdown remainder is measured against.
+    released_usage: Option<TokenUsage>,
+    /// Delegations a `subagent.completed` closed, by agent id.
+    closed: HashSet<String>,
+    /// Copilot reports per-message tokens (`outputTokens`, and — on a
+    /// projected session — `inputTokens`/cache). We set them per-turn and
+    /// sum for the session total; `session.shutdown` (when present) is the
+    /// fallback total.
+    shutdown_usage: Option<TokenUsage>,
+    /// `seq` numbers turns (stable across re-derivation); `aux_seq` numbers
+    /// fallback tool/sub-agent ids so a turn's id never depends on how many
+    /// tools preceded it (which would break parent-graph idempotency).
+    seq: usize,
+    aux_seq: usize,
+    /// Lines read, for event ids.
+    lines: usize,
+    /// Events, kept by a whole read only.
+    events: Vec<ConversationEvent>,
+    keep_events: bool,
+}
 
-    for (i, line) in session.lines.iter().enumerate() {
+impl Fold {
+    /// A fold for a whole read, whose default model is known up front.
+    fn whole(default_model: Option<String>) -> Self {
+        Self {
+            default_model,
+            saw_start: true,
+            keep_events: true,
+            ..Self::default()
+        }
+    }
+
+    /// A fold for a watcher: it keeps no events.
+    pub(crate) fn live() -> Self {
+        Self::default()
+    }
+
+    /// Read one line. Returns the event it is, when it is one (a whole read
+    /// keeps it too).
+    pub(crate) fn line(&mut self, line: &EventLine) -> Option<ConversationEvent> {
+        let i = self.lines;
+        self.lines += 1;
         let ts = line.timestamp.clone().unwrap_or_default();
-        match line.event() {
-            CopilotEvent::SessionStart(_) => {}
+        let default_model = self.default_model.clone();
+        let event = match line.event() {
+            CopilotEvent::SessionStart(s) => {
+                if !self.saw_start {
+                    self.saw_start = true;
+                    self.default_model = s.model;
+                }
+                None
+            }
             CopilotEvent::SessionShutdown(s) => {
                 if s.input_tokens.is_some() || s.output_tokens.is_some() {
-                    shutdown_usage = Some(TokenUsage {
+                    self.shutdown_usage = Some(TokenUsage {
                         input_tokens: s.input_tokens,
                         output_tokens: s.output_tokens,
                         cache_read_tokens: s.cache_read_tokens,
@@ -166,24 +233,63 @@ pub fn to_view(session: &Session) -> ConversationView {
                         breakdowns: Default::default(),
                     });
                 }
+                None
             }
             CopilotEvent::UserMessage(m) => {
-                flush(&mut turns, &mut current);
-                seq += 1;
-                let mut t = empty_turn(format!("u{seq}"), Role::User, ts);
+                self.flush();
+                self.seq += 1;
+                let mut t = empty_turn(format!("u{}", self.seq), Role::User, ts);
                 t.text = m.text;
-                turns.push(t);
+                self.push(t);
+                None
+            }
+            CopilotEvent::SystemMessage(m) => {
+                self.flush();
+                self.seq += 1;
+                let mut t = empty_turn(format!("s{}", self.seq), Role::System, ts);
+                t.text = m.text;
+                self.push(t);
+                None
             }
             CopilotEvent::AssistantTurnStart => {
-                flush(&mut turns, &mut current);
-                seq += 1;
-                let mut t = empty_turn(format!("a{seq}"), Role::Assistant, ts);
-                t.model = default_model.clone();
-                current = Some(t);
+                self.flush();
+                self.seq += 1;
+                let mut t = empty_turn(format!("a{}", self.seq), Role::Assistant, ts);
+                t.model = default_model;
+                self.current = Some(t);
+                None
             }
             CopilotEvent::AssistantMessage(m) => {
                 let usage = m.token_usage();
-                let cur = ensure_assistant(&mut current, &mut seq, &default_model, &ts);
+                // A sub-agent's own message belongs to its delegation, not to the parent turn.
+                // Its tokens stay in the dispatching turn's usage too (a step's usage is what the
+                // session spent while that step ran, so steps still sum to the total); the
+                // delegation turn keeps its own figure and the writer subtracts it again.
+                if let Some(pid) = m.parent_tool_call_id.as_deref()
+                    && let Some(parent) = self
+                        .open_turns()
+                        .find(|t| t.delegations.iter().any(|d| d.agent_id == pid))
+                {
+                    merge_turn_usage(&mut parent.token_usage, usage.clone());
+                    let d = parent
+                        .delegations
+                        .iter_mut()
+                        .rev()
+                        .find(|d| d.agent_id == pid)
+                        .expect("found above");
+                    let mut t = empty_turn(
+                        format!("{}-{}", d.agent_id, d.turns.len()),
+                        Role::Assistant,
+                        ts,
+                    );
+                    t.text = m.text;
+                    t.thinking = m.reasoning;
+                    t.model = m.model.or(default_model);
+                    t.token_usage = usage;
+                    d.turns.push(t);
+                    return None;
+                }
+                let cur = self.assistant(&ts);
                 merge_turn_usage(&mut cur.token_usage, usage);
                 append_text(&mut cur.text, &m.text);
                 if let Some(r) = &m.reasoning {
@@ -196,16 +302,21 @@ pub fn to_view(session: &Session) -> ConversationView {
                     }
                 }
                 if cur.model.is_none() {
-                    cur.model = m.model.clone().or_else(|| default_model.clone());
+                    cur.model = m.model.clone().or(default_model);
                 }
+                None
             }
             CopilotEvent::AssistantTurnEnd => {
-                flush(&mut turns, &mut current);
+                self.flush();
+                None
             }
             CopilotEvent::ToolStart(te) => {
-                let cur = ensure_assistant(&mut current, &mut seq, &default_model, &ts);
-                aux_seq += 1;
-                let tool_id = te.id.clone().unwrap_or_else(|| format!("tool{aux_seq}"));
+                self.aux_seq += 1;
+                let tool_id = te
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| format!("tool{}", self.aux_seq));
+                let cur = self.assistant(&ts);
                 if let Some(fm) = file_mutation_for(&tool_id, &te.name, &te.args) {
                     cur.file_mutations.push(fm);
                 }
@@ -215,7 +326,9 @@ pub fn to_view(session: &Session) -> ConversationView {
                     input: te.args,
                     result: None,
                     category: tool_category(&te.name),
+                    background: None,
                 });
+                None
             }
             CopilotEvent::ToolComplete(te) => {
                 // Native edit/create completes carry the REAL file-state diff
@@ -225,23 +338,33 @@ pub fn to_view(session: &Session) -> ConversationView {
                 if let (Some(id), Some(det)) = (te.id.as_deref(), te.detailed.as_deref())
                     && det.contains("@@")
                 {
-                    upgrade_mutation_diff(&mut current, &mut turns, id, det);
+                    upgrade_mutation_diff(self.open_turns(), id, det);
                 }
-                let result = ToolResult {
-                    content: te.output.clone().unwrap_or_default(),
-                    is_error: te.success == Some(false),
+                // A failed call carries no `result`, only `error.message`;
+                // that message is what the model saw, so it is the result.
+                // (An errored result with empty content is also rejected by
+                // the Anthropic Messages API when a projection replays it.)
+                let is_error = te.success == Some(false);
+                let content = match (te.output.clone(), is_error) {
+                    (Some(out), _) if !out.is_empty() => out,
+                    (_, true) => te.error.clone().unwrap_or_default(),
+                    (out, false) => out.unwrap_or_default(),
                 };
+                let result = ToolResult { content, is_error };
                 if !attach_tool_result(
-                    &mut current,
-                    &mut turns,
+                    &mut self.current,
+                    &mut self.turns,
                     te.id.as_deref(),
                     &te.name,
                     result.clone(),
                 ) {
                     // No matching start seen — synthesize a carrier invocation.
-                    let cur = ensure_assistant(&mut current, &mut seq, &default_model, &ts);
-                    aux_seq += 1;
-                    let tool_id = te.id.clone().unwrap_or_else(|| format!("tool{aux_seq}"));
+                    self.aux_seq += 1;
+                    let tool_id = te
+                        .id
+                        .clone()
+                        .unwrap_or_else(|| format!("tool{}", self.aux_seq));
+                    let cur = self.assistant(&ts);
                     if let Some(fm) = file_mutation_for(&tool_id, &te.name, &te.args) {
                         cur.file_mutations.push(fm);
                     }
@@ -251,156 +374,320 @@ pub fn to_view(session: &Session) -> ConversationView {
                         input: te.args,
                         result: Some(result),
                         category: tool_category(&te.name),
+                        background: None,
                     });
                 }
+                None
             }
             CopilotEvent::SubagentStarted(s) => {
-                let cur = ensure_assistant(&mut current, &mut seq, &default_model, &ts);
-                aux_seq += 1;
+                self.aux_seq += 1;
+                let agent_id =
+                    s.id.clone()
+                        .unwrap_or_else(|| format!("sub{}", self.aux_seq));
+                let cur = self.assistant(&ts);
                 cur.delegations.push(DelegatedWork {
-                    agent_id: s.id.clone().unwrap_or_else(|| format!("sub{aux_seq}")),
+                    agent_id,
                     prompt: s.prompt.unwrap_or_default(),
                     turns: Vec::new(),
                     result: s.result,
                 });
+                None
             }
             CopilotEvent::SubagentCompleted(s) => {
-                backfill_delegation_result(&mut current, &mut turns, s.id.as_deref(), s.result);
+                // Closed only while a turn holds the delegation: a
+                // completion repeated after a watcher let its turn go would
+                // otherwise stay in `closed` for good.
+                if let Some(id) = s.id.as_deref()
+                    && self
+                        .open_turns()
+                        .any(|t| t.delegations.iter().any(|d| d.agent_id == id))
+                {
+                    self.closed.insert(id.to_string());
+                }
+                backfill_delegation_result(self.open_turns(), s.id.as_deref(), s.result);
+                None
             }
-            CopilotEvent::SkillInvoked(p) => {
-                events.push(make_event(i, "skill.invoked", &ts, p));
-            }
-            CopilotEvent::Hook { kind, payload } => {
-                events.push(make_event(i, &kind, &ts, payload));
-            }
-            CopilotEvent::Abort(p) => events.push(make_event(i, "abort", &ts, p)),
+            CopilotEvent::SkillInvoked(p) => Some(make_event(i, "skill.invoked", &ts, p)),
+            CopilotEvent::Hook { kind, payload } => Some(make_event(i, &kind, &ts, payload)),
+            CopilotEvent::Abort(p) => Some(make_event(i, "abort", &ts, p)),
             CopilotEvent::CompactionComplete(p) => {
-                events.push(make_event(i, "session.compaction_complete", &ts, p));
+                Some(make_event(i, "session.compaction_complete", &ts, p))
             }
             CopilotEvent::SessionOther { kind, payload } => {
-                events.push(make_event(i, &kind, &ts, payload));
+                Some(make_event(i, &kind, &ts, payload))
             }
-            CopilotEvent::Unknown { kind, payload } => {
-                events.push(make_event(i, &kind, &ts, payload));
-            }
-        }
-    }
-    flush(&mut turns, &mut current);
-
-    // Renumber turns by final position so ids don't depend on how many turns
-    // were created-then-dropped as empty (which differs across re-derivation
-    // and would break parent-graph idempotency). Turn ids are only used for the
-    // step DAG; tool/delegation pairing keys off tool/agent ids, not turn ids.
-    // Parents are stitched during `items` assembly below.
-    for (i, t) in turns.iter_mut().enumerate() {
-        t.id = format!("t{i}");
-    }
-
-    // Session total = field-wise sum of per-turn usage (Σ turns = session
-    // total). Per-turn usage only carries `output` (Copilot's
-    // `assistant.message` reports only `outputTokens`), so the session's real
-    // input/cache totals live on `session.shutdown`. When both are present,
-    // take `output` from the per-message sum and fill input/cache from the
-    // shutdown — otherwise ~all of the session's input + cache tokens (222k in
-    // the real fixture) get dropped. Fall back to whichever exists alone.
-    let mut summed: Option<TokenUsage> = None;
-    for t in &turns {
-        if let Some(u) = &t.token_usage {
-            merge_turn_usage(&mut summed, Some(u.clone()));
-        }
-    }
-    let total_usage = match (summed, shutdown_usage) {
-        (Some(mut s), Some(sd)) => {
-            s.input_tokens = s.input_tokens.or(sd.input_tokens);
-            s.cache_read_tokens = s.cache_read_tokens.or(sd.cache_read_tokens);
-            s.cache_write_tokens = s.cache_write_tokens.or(sd.cache_write_tokens);
-            s.output_tokens = s.output_tokens.or(sd.output_tokens);
-            Some(s)
-        }
-        (s, sd) => s.or(sd),
-    };
-
-    // Files changed, in first-touch order, deduped.
-    let mut files_changed: Vec<String> = Vec::new();
-    for t in &turns {
-        for fm in &t.file_mutations {
-            if !files_changed.contains(&fm.path) {
-                files_changed.push(fm.path.clone());
-            }
-        }
-    }
-
-    // Base: `session.start`'s `context` is primary; `workspace.yaml` is the
-    // fallback for anything it lacks.
-    let ws = session.workspace.as_ref();
-    let s = start.as_ref();
-    let working_dir = s
-        .and_then(|s| s.cwd.clone())
-        .or_else(|| s.and_then(|s| s.git_root.clone()))
-        .or_else(|| ws.and_then(|w| w.git_root.clone()));
-    let vcs_branch = s
-        .and_then(|s| s.branch.clone())
-        .or_else(|| ws.and_then(|w| w.branch.clone()));
-    let vcs_revision = s
-        .and_then(|s| s.revision.clone())
-        .or_else(|| ws.and_then(|w| w.revision.clone()));
-    let vcs_remote = s
-        .and_then(|s| s.repository.clone())
-        .or_else(|| ws.and_then(|w| w.repository.clone()));
-    let base = if working_dir.is_some()
-        || vcs_branch.is_some()
-        || vcs_revision.is_some()
-        || vcs_remote.is_some()
-    {
-        Some(SessionBase {
-            working_dir,
-            vcs_revision,
-            vcs_branch,
-            vcs_remote,
-        })
-    } else {
-        None
-    };
-
-    let mut items: Vec<Item> = turns
-        .into_iter()
-        .map(Item::Turn)
-        .chain(events.into_iter().map(Item::Event))
-        .collect();
-
-    // Copilot records no linkage on the wire, so the chain is the event log
-    // order: each item parents on the one emitted before it.
-    let mut prev: Option<String> = None;
-    for item in &mut items {
-        let (id, parent_id) = match item {
-            Item::Turn(t) => (&t.id, &mut t.parent_id),
-            Item::Event(e) => (&e.id, &mut e.parent_id),
+            CopilotEvent::Unknown { kind, payload } => Some(make_event(i, &kind, &ts, payload)),
         };
-        *parent_id = prev.take();
-        prev = Some(id.clone());
+        if self.keep_events
+            && let Some(e) = &event
+        {
+            self.events.push(e.clone());
+        }
+        event
     }
 
-    ConversationView {
-        id: session.id.clone(),
-        started_at: session.started_at(),
-        last_activity: session.last_activity(),
-        items,
-        total_usage,
-        provider_id: Some(PROVIDER_ID.to_string()),
-        files_changed,
-        session_ids: Vec::new(),
-        base,
-        producer: Some(ProducerInfo {
-            name: PRODUCER_NAME.to_string(),
-            version: session.version(),
-        }),
+    /// The open turn, then the kept turns newest first: the order every
+    /// lookup by id walks.
+    fn open_turns(&mut self) -> impl Iterator<Item = &mut Turn> {
+        self.current.iter_mut().chain(self.turns.values_mut().rev())
     }
+
+    /// The open assistant turn, opened if there is none.
+    fn assistant(&mut self, ts: &str) -> &mut Turn {
+        if self.current.is_none() {
+            self.seq += 1;
+            let mut t = empty_turn(format!("a{}", self.seq), Role::Assistant, ts.to_string());
+            t.model = self.default_model.clone();
+            self.current = Some(t);
+        }
+        self.current.as_mut().unwrap()
+    }
+
+    fn push(&mut self, turn: Turn) {
+        self.turns.insert(self.flushed, turn);
+        self.flushed += 1;
+    }
+
+    /// Close the open turn: kept if it says anything, dropped if not.
+    fn flush(&mut self) {
+        if let Some(t) = self.current.take()
+            && turn_has_content(&t)
+        {
+            self.push(t);
+        }
+    }
+
+    /// The positions of the flushed turns still kept.
+    #[cfg(test)]
+    pub(crate) fn kept_positions(&self) -> Vec<usize> {
+        self.turns.keys().copied().collect()
+    }
+
+    /// How many delegations are marked closed.
+    #[cfg(test)]
+    pub(crate) fn closed_count(&self) -> usize {
+        self.closed.len()
+    }
+
+    /// How many turns a whole read of the lines so far shows.
+    pub(crate) fn turn_count(&self) -> usize {
+        self.flushed + usize::from(self.current.as_ref().is_some_and(turn_has_content))
+    }
+
+    /// The kept turns and the open one (when it says anything), by
+    /// position, before renumbering and the shutdown remainder.
+    fn shown(&self) -> impl Iterator<Item = (usize, &Turn)> {
+        self.turns.iter().map(|(&k, t)| (k, t)).chain(
+            self.current
+                .as_ref()
+                .filter(|t| turn_has_content(t))
+                .map(|t| (self.flushed, t)),
+        )
+    }
+
+    /// The position of the turn the shutdown remainder lands on: the last
+    /// assistant turn shown.
+    fn last_assistant(&self) -> Option<usize> {
+        self.shown()
+            .filter(|(_, t)| t.role == Role::Assistant)
+            .map(|(k, _)| k)
+            .last()
+    }
+
+    /// Every counter no turn reports, taken from the shutdown: the session
+    /// total's part that no message owns. See [`Fold::finish`].
+    fn remainder(&self) -> Option<TokenUsage> {
+        let sd = self.shutdown_usage.as_ref()?;
+        let mut summed = self.released_usage.clone();
+        for (_, t) in self.shown() {
+            if let Some(u) = &t.token_usage {
+                merge_turn_usage(&mut summed, Some(u.clone()));
+            }
+        }
+        let unreported = |own: fn(&TokenUsage) -> Option<u32>, from_shutdown: Option<u32>| {
+            from_shutdown.filter(|_| summed.as_ref().and_then(own).is_none())
+        };
+        let remainder = TokenUsage {
+            input_tokens: unreported(|u| u.input_tokens, sd.input_tokens),
+            output_tokens: unreported(|u| u.output_tokens, sd.output_tokens),
+            cache_read_tokens: unreported(|u| u.cache_read_tokens, sd.cache_read_tokens),
+            cache_write_tokens: unreported(|u| u.cache_write_tokens, sd.cache_write_tokens),
+            breakdowns: Default::default(),
+        };
+        (remainder != TokenUsage::default()).then_some(remainder)
+    }
+
+    /// The turns a watcher still holds, each as a whole read of the lines
+    /// so far shows it, by position.
+    pub(crate) fn visible(&self) -> Vec<(usize, Turn)> {
+        let remainder = self.remainder();
+        let last = self.last_assistant();
+        self.shown()
+            .map(|(k, t)| {
+                let mut t = t.clone();
+                t.id = turn_id(k);
+                t.parent_id = k.checked_sub(1).map(turn_id);
+                if Some(k) == last
+                    && let Some(r) = &remainder
+                {
+                    merge_turn_usage(&mut t.token_usage, Some(r.clone()));
+                }
+                (k, t)
+            })
+            .collect()
+    }
+
+    /// Let go of the kept turns no later line can change: every call has
+    /// its result, every delegation has closed, and the turn is not the
+    /// last assistant turn (a shutdown's remainder lands there). A turn
+    /// whose call never completes is held for as long as the fold lives.
+    /// Returns the positions let go of.
+    pub(crate) fn release_settled(&mut self) -> Vec<usize> {
+        let last = self.last_assistant();
+        let done: Vec<usize> = self
+            .turns
+            .iter()
+            .filter(|&(&k, t)| {
+                Some(k) != last
+                    && t.tool_uses.iter().all(|c| c.result.is_some())
+                    && t.delegations
+                        .iter()
+                        .all(|d| self.closed.contains(&d.agent_id))
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        for k in &done {
+            if let Some(t) = self.turns.remove(k) {
+                merge_turn_usage(&mut self.released_usage, t.token_usage);
+                for d in &t.delegations {
+                    self.closed.remove(&d.agent_id);
+                }
+            }
+        }
+        done
+    }
+
+    /// Assemble the view of a whole read.
+    fn finish(mut self, session: &Session) -> ConversationView {
+        self.flush();
+        let start = session.start();
+        // Renumber turns by final position so ids don't depend on how many
+        // turns were created-then-dropped as empty (which differs across
+        // re-derivation and would break parent-graph idempotency). Turn ids
+        // are only used for the step DAG; tool/delegation pairing keys off
+        // tool/agent ids, not turn ids. Parents are stitched during `items`
+        // assembly below.
+        //
+        // Session total = field-wise sum of per-turn usage (Σ turns = session
+        // total, the agent-coding-session accounting contract). Copilot's
+        // `assistant.message` reports only `outputTokens`; the session's input
+        // and cache totals exist only on `session.shutdown`, settled once for
+        // the whole session and attributable to no message. Every counter no
+        // turn reports is taken from the shutdown and put on the session's LAST
+        // assistant turn, where the session settles (as Codex puts a round's
+        // total on the round's final turn), so the document's steps sum to the
+        // session total and every projection carries it. The value is verbatim
+        // from the shutdown; it is the session's, not that message's own spend.
+        // A counter any turn reports stays the per-turn sum (the shutdown's is
+        // ignored, never added twice). Without an assistant turn there is no
+        // step to carry it, and the total alone keeps it.
+        let remainder = self.remainder();
+        let turns: Vec<Turn> = self.visible().into_iter().map(|(_, t)| t).collect();
+        let mut total_usage: Option<TokenUsage> = None;
+        for t in &turns {
+            if let Some(u) = &t.token_usage {
+                merge_turn_usage(&mut total_usage, Some(u.clone()));
+            }
+        }
+        if remainder.is_some() && !turns.iter().any(|t| t.role == Role::Assistant) {
+            merge_turn_usage(&mut total_usage, remainder);
+        }
+
+        // Files changed, in first-touch order, deduped.
+        let mut files_changed: Vec<String> = Vec::new();
+        for t in &turns {
+            for fm in &t.file_mutations {
+                if !files_changed.contains(&fm.path) {
+                    files_changed.push(fm.path.clone());
+                }
+            }
+        }
+
+        // Base: `session.start`'s `context` is primary; `workspace.yaml` is the
+        // fallback for anything it lacks.
+        let ws = session.workspace.as_ref();
+        let s = start.as_ref();
+        let working_dir = s
+            .and_then(|s| s.cwd.clone())
+            .or_else(|| s.and_then(|s| s.git_root.clone()))
+            .or_else(|| ws.and_then(|w| w.git_root.clone()));
+        let vcs_branch = s
+            .and_then(|s| s.branch.clone())
+            .or_else(|| ws.and_then(|w| w.branch.clone()));
+        let vcs_revision = s
+            .and_then(|s| s.revision.clone())
+            .or_else(|| ws.and_then(|w| w.revision.clone()));
+        let vcs_remote = s
+            .and_then(|s| s.repository.clone())
+            .or_else(|| ws.and_then(|w| w.repository.clone()));
+        let base = if working_dir.is_some()
+            || vcs_branch.is_some()
+            || vcs_revision.is_some()
+            || vcs_remote.is_some()
+        {
+            Some(SessionBase {
+                working_dir,
+                vcs_revision,
+                vcs_branch,
+                vcs_remote,
+            })
+        } else {
+            None
+        };
+
+        // Copilot records no linkage on the wire, so the chain is the event
+        // log order: each item parents on the one emitted before it. The
+        // turns already chain (`visible`); the events follow the last turn.
+        let mut prev: Option<String> = turns.last().map(|t| t.id.clone());
+        let mut events = std::mem::take(&mut self.events);
+        for e in &mut events {
+            e.parent_id = prev.take();
+            prev = Some(e.id.clone());
+        }
+        let items: Vec<Item> = turns
+            .into_iter()
+            .map(Item::Turn)
+            .chain(events.into_iter().map(Item::Event))
+            .collect();
+
+        ConversationView {
+            id: session.id.clone(),
+            started_at: session.started_at(),
+            last_activity: session.last_activity(),
+            items,
+            total_usage,
+            provider_id: Some(PROVIDER_ID.to_string()),
+            files_changed,
+            session_ids: Vec::new(),
+            base,
+            producer: Some(ProducerInfo {
+                name: PRODUCER_NAME.to_string(),
+                version: session.version(),
+            }),
+        }
+    }
+}
+
+/// A turn's id: its position among the turns a whole read shows.
+pub(crate) fn turn_id(position: usize) -> String {
+    format!("t{position}")
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
 fn empty_turn(id: String, role: Role, timestamp: String) -> Turn {
     Turn {
+        provider: None,
         id,
         parent_id: None,
         group_id: None,
@@ -408,6 +695,7 @@ fn empty_turn(id: String, role: Role, timestamp: String) -> Turn {
         timestamp,
         text: String::new(),
         thinking: None,
+        thinking_signature: None,
         tool_uses: Vec::new(),
         model: None,
         stop_reason: None,
@@ -417,21 +705,6 @@ fn empty_turn(id: String, role: Role, timestamp: String) -> Turn {
         delegations: Vec::new(),
         file_mutations: Vec::new(),
     }
-}
-
-fn ensure_assistant<'a>(
-    current: &'a mut Option<Turn>,
-    seq: &mut usize,
-    model: &Option<String>,
-    ts: &str,
-) -> &'a mut Turn {
-    if current.is_none() {
-        *seq += 1;
-        let mut t = empty_turn(format!("a{seq}"), Role::Assistant, ts.to_string());
-        t.model = model.clone();
-        *current = Some(t);
-    }
-    current.as_mut().unwrap()
 }
 
 fn append_text(buf: &mut String, more: &str) {
@@ -452,14 +725,6 @@ fn turn_has_content(t: &Turn) -> bool {
         || t.thinking.is_some()
 }
 
-fn flush(turns: &mut Vec<Turn>, current: &mut Option<Turn>) {
-    if let Some(t) = current.take()
-        && turn_has_content(&t)
-    {
-        turns.push(t);
-    }
-}
-
 /// Attach a `tool.execution_complete` result to its matching invocation.
 ///
 /// The Copilot `events.jsonl` schema is unverified, and the reverse-engineering
@@ -476,7 +741,7 @@ fn flush(turns: &mut Vec<Turn>, current: &mut Option<Turn>) {
 /// Returns whether a match was found.
 fn attach_tool_result(
     current: &mut Option<Turn>,
-    turns: &mut [Turn],
+    turns: &mut BTreeMap<usize, Turn>,
     id: Option<&str>,
     name: &str,
     result: ToolResult,
@@ -488,7 +753,7 @@ fn attach_tool_result(
             inv.result = Some(result);
             return true;
         }
-        for t in turns.iter_mut().rev() {
+        for t in turns.values_mut().rev() {
             if let Some(inv) = t.tool_uses.iter_mut().rev().find(|t| t.id == id) {
                 inv.result = Some(result);
                 return true;
@@ -517,43 +782,29 @@ fn attach_tool_result(
 
 /// Replace the arg-derived `raw_diff` on the mutation created by tool call
 /// `id` with the native file-state diff from `result.detailedContent`.
-fn upgrade_mutation_diff(current: &mut Option<Turn>, turns: &mut [Turn], id: &str, diff: &str) {
-    let hit = |t: &mut Turn| {
-        t.file_mutations
+fn upgrade_mutation_diff<'a>(open: impl Iterator<Item = &'a mut Turn>, id: &str, diff: &str) {
+    for t in open {
+        if let Some(m) = t
+            .file_mutations
             .iter_mut()
             .rev()
             .find(|m| m.tool_id.as_deref() == Some(id))
-            .map(|m| m.raw_diff = Some(diff.to_string()))
-            .is_some()
-    };
-    if let Some(cur) = current.as_mut()
-        && hit(cur)
-    {
-        return;
-    }
-    for t in turns.iter_mut().rev() {
-        if hit(t) {
+        {
+            m.raw_diff = Some(diff.to_string());
             return;
         }
     }
 }
 
-fn backfill_delegation_result(
-    current: &mut Option<Turn>,
-    turns: &mut [Turn],
+/// Fill in the result of the delegation `id` (the open turn's first, then
+/// the kept turns', newest first), if it has none yet.
+fn backfill_delegation_result<'a>(
+    open: impl Iterator<Item = &'a mut Turn>,
     id: Option<&str>,
     result: Option<String>,
 ) {
     let Some(id) = id else { return };
-    if let Some(cur) = current.as_mut()
-        && let Some(d) = cur.delegations.iter_mut().rev().find(|d| d.agent_id == id)
-    {
-        if d.result.is_none() {
-            d.result = result;
-        }
-        return;
-    }
-    for t in turns.iter_mut().rev() {
+    for t in open {
         if let Some(d) = t.delegations.iter_mut().rev().find(|d| d.agent_id == id) {
             if d.result.is_none() {
                 d.result = result;
@@ -756,6 +1007,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_tool_call_keeps_its_error_message_as_the_result() {
+        // Shaped after copilot 1.0.68: a failed `view` has no `result`, only
+        // `error.message`. That text is the result the model saw; an errored
+        // result with empty content is also rejected by the Anthropic API
+        // when a projection replays it.
+        let body = [
+            r#"{"type":"session.start","timestamp":"2026-06-30T10:00:00.000Z","data":{"copilotVersion":"1.0.68","producer":"copilot-agent","context":{"cwd":"/tmp/proj"}}}"#,
+            r#"{"type":"user.message","timestamp":"2026-06-30T10:00:01.000Z","data":{"content":"read a missing file"}}"#,
+            r#"{"type":"assistant.message","timestamp":"2026-06-30T10:00:03.000Z","data":{"content":"Reading.","model":"claude-haiku-4.5"}}"#,
+            r#"{"type":"tool.execution_start","timestamp":"2026-06-30T10:00:04.000Z","data":{"toolCallId":"c1","toolName":"view","arguments":{"path":"/tmp/proj/does-not-exist.txt"}}}"#,
+            r#"{"type":"tool.execution_complete","timestamp":"2026-06-30T10:00:05.000Z","data":{"toolCallId":"c1","success":false,"error":{"message":"Path does not exist","code":"failure"}}}"#,
+        ]
+        .join("\n");
+        let view = to_view(&parse(&body));
+        let result = view.turns().nth(1).unwrap().tool_uses[0]
+            .result
+            .as_ref()
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.content, "Path does not exist");
+    }
+
+    #[test]
     fn builds_user_and_assistant_turns() {
         let view = to_view(&parse(&body()));
         assert_eq!(view.turns().count(), 2);
@@ -858,6 +1132,52 @@ mod tests {
         let u = view.total_usage.unwrap();
         assert_eq!(u.input_tokens, Some(1200));
         assert_eq!(u.output_tokens, Some(340));
+    }
+
+    #[test]
+    fn shutdown_totals_settle_on_the_last_assistant_turn() {
+        // The accounting contract: the turns' usage sums to the session
+        // total. Input/cache are reported only by session.shutdown, so they
+        // sit on the last assistant turn (verbatim); each turn keeps its own
+        // output, and the shutdown's output (already reported per message)
+        // is not added again.
+        let body = [
+            r#"{"type":"user.message","timestamp":"2026-06-30T10:00:01.000Z","data":{"content":"go"}}"#,
+            r#"{"type":"assistant.turn_start","data":{}}"#,
+            r#"{"type":"assistant.message","timestamp":"2026-06-30T10:00:03.000Z","data":{"content":"a","outputTokens":50}}"#,
+            r#"{"type":"assistant.turn_end","data":{}}"#,
+            r#"{"type":"user.message","timestamp":"2026-06-30T10:00:05.000Z","data":{"content":"more"}}"#,
+            r#"{"type":"assistant.turn_start","data":{}}"#,
+            r#"{"type":"assistant.message","timestamp":"2026-06-30T10:00:08.000Z","data":{"content":"b","outputTokens":20}}"#,
+            r#"{"type":"assistant.turn_end","data":{}}"#,
+            r#"{"type":"user.message","timestamp":"2026-06-30T10:00:09.000Z","data":{"content":"thanks"}}"#,
+            r#"{"type":"session.shutdown","timestamp":"2026-06-30T10:00:10.000Z","data":{"tokenDetails":{"input":{"tokenCount":800},"cache_read":{"tokenCount":9000},"cache_write":{"tokenCount":1500},"output":{"tokenCount":70}}}}"#,
+        ]
+        .join("\n");
+        let view = to_view(&parse(&body));
+        let usage: Vec<_> = view.turns().map(|t| t.token_usage.clone()).collect();
+        let first = usage[1].as_ref().expect("first assistant turn");
+        assert_eq!(
+            (
+                first.output_tokens,
+                first.input_tokens,
+                first.cache_read_tokens
+            ),
+            (Some(50), None, None)
+        );
+        let last = usage[3].as_ref().expect("last assistant turn");
+        assert_eq!(last.output_tokens, Some(20));
+        assert_eq!(last.input_tokens, Some(800));
+        assert_eq!(last.cache_read_tokens, Some(9000));
+        assert_eq!(last.cache_write_tokens, Some(1500));
+        assert!(usage[4].is_none(), "the trailing user turn carries none");
+
+        let mut summed = None;
+        for u in usage.into_iter().flatten() {
+            merge_turn_usage(&mut summed, Some(u));
+        }
+        assert_eq!(summed, view.total_usage);
+        assert_eq!(view.total_usage.unwrap().output_tokens, Some(70));
     }
 
     #[test]

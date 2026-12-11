@@ -7,7 +7,25 @@ on disk plus cross-checking with Gemini's own internal documentation
 (`cli/session-management.md`, `cli/checkpointing.md`,
 `cli/settings.md`, and the tool reference). The Gemini team does not
 publish a stable schema, so treat this as observed behaviour as of
-**2026-04-24** — forward-compat guards matter.
+**2026-04-24** — forward-compat guards matter. The baseline's recording
+(`test-fixtures/gemini/convo.jsonl`, a 0.47 record stream) does not
+record the version; every field per record kind is generated in
+[observed/gemini.md](observed/gemini.md).
+
+> **Observed 2026-10-15 on gemini-cli 0.47.0 (not yet folded into the
+> sections below).** Chat files are now JSONL: a header record
+> (`sessionId, projectHash, startTime, lastUpdated, kind, directories`),
+> one record per message, then `{"$set": …}` patch records; on resume the
+> CLI leaves a projected `.json` untouched and writes a `.jsonl` twin plus
+> a new `session-<now>-<short>.jsonl` per launch. `getMatchingSessionFiles`
+> accepts `-<short>.json` or `.jsonl`; toolpath-gemini reads both (see
+> "0.47 record stream" below). `GEMINI_CLI_HOME` replaces `os.homedir()` (the
+> CLI appends `.gemini`). Slots: a `ProjectRegistry` (`projects.json`)
+> migrates `tmp/<sha256>` to `tmp/<slug>`; an existing hash slot is
+> adopted as the slug. `gemini --resume <id>` renders a projected session
+> before authentication. Evidence:
+> `<scratchpad>/review/resume-matrix-v4-gemini.md`; qualifier record in
+> `crates/toolpath-gemini/src/.qual`.
 
 ## Storage root
 
@@ -118,8 +136,29 @@ paths — stem match first, then scan-and-match on inner `sessionId`.
 
 ## Chat file schema
 
-One JSON object per file (not JSONL). Serialized verbatim on every
-turn — Gemini rewrites the whole file rather than appending.
+Before 0.47: one JSON object per file (not JSONL), serialized verbatim
+on every turn — Gemini rewrites the whole file rather than appending.
+0.47 appends a record stream instead (next section); the fields below are
+the same in both.
+
+### 0.47 record stream (`session-*.jsonl`)
+
+One JSON record per line, replayed in order (gemini-cli's
+`loadConversationRecord`, `packages/core/src/services/chatRecordingService.ts`):
+
+- **metadata** — has `sessionId` and `projectHash` strings: merged into
+  the header; a `messages` array in it is upserted.
+- **message** — has a string `id`: upserted by id. A message is appended
+  again when its tool calls complete, and the later record replaces the
+  earlier one in its original position.
+- **`{"$set": {...}}`** — merged into the header (`lastUpdated` on every
+  turn); a `messages` array in it replaces every message so far.
+- **`{"$rewindTo": "<id>"}`** — drops that message and everything after
+  it (everything, when the id is unknown).
+
+A line that is not JSON is skipped. When a `.json` and a `.jsonl` share a
+stem (a projected session 0.47 resumed), the `.jsonl` is the live one.
+`toolpath_gemini::ConversationReader::read_chat_file` reads both shapes.
 
 ### Top level
 
@@ -412,11 +451,11 @@ observed `toolCalls[].name` values. Keep in sync with
 | `write_file` | FileWrite | `file_path`, `content` |
 | `replace` | FileWrite | `file_path`, `old_string`, `new_string`, `instruction` |
 | `edit` | FileWrite | alias for `replace` in some versions |
-| `run_shell_command` | Shell | `command`, `description` |
+| `run_shell_command` | Shell | `command`, `description`, `is_background` (see [Background shell commands](#background-shell-commands)) |
 | `web_fetch` | Network | `url` |
 | `google_web_search` | Network | `query` |
 | `task` | Delegation | `prompt`, `subagent_type` — spawns a sub-agent chat |
-| `activate_skill` | Delegation | skill id — loads a skill pack |
+| `activate_skill` | — (none) | skill id — loads a skill's instructions into the context; no other model runs, so not a delegation |
 | `enter_plan_mode` | Planning | — |
 | `exit_plan_mode` | Planning | — |
 | `write_todos` | Planning | todo list |
@@ -434,6 +473,45 @@ observed `toolCalls[].name` values. Keep in sync with
 
 Tool names are case-sensitive. Unknown tools should leave the
 `ToolCategory` as `None` rather than crashing.
+
+## Background shell commands
+
+Gemini delegates synchronously (a `task` call's result is the
+sub-agent's answer, written once the sub-agent has ended), but a
+`run_shell_command` can outlive its call
+([`packages/core/src/tools/shell.ts`](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/tools/shell.ts)):
+
+- called with `is_background: true`, its result is `Command is running
+  in background. PID: <pid>. Initial output: …`;
+- moved to the background while it runs (Ctrl+B), its result is
+  `Command moved to background (PID: <pid>). Output hidden. …`.
+
+The end is written only when the setting
+`tools.shell.backgroundCompletionBehavior` is `inject` or `notify`: a
+later message then carries `[Background command completed successfully.
+Output saved to <dir>/background-<pid>.log]` (or `… completed with
+error: <message>. …`). The default, `silent`, writes nothing, so a
+background command's end is usually not in the chat at all.
+`toolpath-gemini` reads the transcript, not the settings files (they say
+how the CLI is set now, not when the session ran). Only a note in a turn
+that is not the model's counts (an assistant turn may quote one). A note
+shows the process that wrote it had ends on, so each launch in a chat
+holding one is `end_recording: Recorded`; a resumed chat can span
+processes, so consumers should scope by `started_at`. In a chat holding
+none, the chat does not say whether an end would be written: each launch
+is `Unknown`.
+
+`toolpath-gemini` reads the launch into `ToolInvocation.background`
+(`Task`, id = the PID, label = the call's `description` or `command`)
+and the first later completion note naming the PID as its end
+(`Completed`, or `Failed` with the error as summary).
+`reports_background_work()` is `true`. The polling `ConversationWatcher`
+reads the session as a whole read does each poll (Gemini rewrites the
+JSON whole) and sends the whole read's turns: `Turn`, `TurnUpdated` (the
+launching turn again when its end arrives) and `TurnRemoved`.
+
+Checked against the Gemini CLI source only; no local chat ran a
+background command.
 
 ## Sub-agents
 

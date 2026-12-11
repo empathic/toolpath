@@ -116,7 +116,7 @@ Gemini CLI tool names are mapped to `ToolCategory`:
 | `write_file`, `replace`, `edit` | `FileWrite` |
 | `run_shell_command` | `Shell` |
 | `web_fetch`, `google_web_search` | `Network` |
-| `task`, `activate_skill` | `Delegation` |
+| `task`, `invoke_agent` | `Delegation` |
 
 Unrecognized tools get `category: None` — consumers still have `name`
 and `input`.
@@ -128,6 +128,18 @@ in the same session UUID directory. When you load a conversation, those
 sub-agent chats are folded into `DelegatedWork` on the parent `task` tool
 invocation with `turns` populated (unlike `toolpath-claude`, which leaves
 sub-agent turns empty because they live in separate session files).
+
+### Background work
+
+Delegation is synchronous, so a `task` call is never left running. A
+background `run_shell_command` is: its launch is
+`ToolInvocation.background` (id = the PID), ended by the CLI's
+`[Background command completed …]` note when the user's settings make it
+write one (`reports_background_work()` is `true`). Its `end_recording` is
+`Recorded` when the chat holds a completion note outside an assistant
+turn and `Unknown` otherwise: the settings are not read. A note shows the
+process that wrote it had ends on; a resumed chat can span processes, so
+scope by `started_at`.
 
 ### Environment context
 

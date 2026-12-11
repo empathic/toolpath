@@ -1,43 +1,41 @@
-//! Polling-based watcher for Gemini CLI conversation files.
+//! Polling watcher for Gemini CLI conversations.
 //!
-//! Gemini rewrites the chat JSON on every turn rather than appending,
-//! so there's no byte-offset tail to follow. Instead, each `poll()`:
+//! Gemini rewrites a chat file whole on every turn (or, in its newer JSONL
+//! form, appends to it), and a session's sub-agents write sibling files,
+//! so each [`ConversationWatcher::poll`] reads the session as a whole read
+//! does ([`crate::GeminiConvo::read_conversation`]: the main chat and every
+//! sub-agent file) and builds the view a whole read builds. It then sends:
 //!
-//! 1. Re-parses the main chat file and every sibling sub-agent file.
-//! 2. Diffs `messages[]` length against the last-seen per-file state,
-//!    emitting `WatcherEvent::Turn` for any new messages.
-//! 3. Checks `toolCalls[].status` transitions on previously-emitted
-//!    messages and emits `WatcherEvent::TurnUpdated` when a status
-//!    flips (e.g. `pending` → `success`).
-//! 4. Detects new sub-agent chat files and emits
-//!    `WatcherEvent::Progress { kind: "subagent_started" }`; when a
-//!    sub-agent's `summary` appears, emits
-//!    `WatcherEvent::Progress { kind: "subagent_complete" }`.
+//! - [`WatcherEvent::Turn`] for a turn not sent before;
+//! - [`WatcherEvent::TurnUpdated`] for one whose rendering changed (a tool
+//!   call's status, a sub-agent's answer folded into the turn that
+//!   delegated, a background command's end);
+//! - [`WatcherEvent::TurnRemoved`] for one the session no longer has;
+//! - [`WatcherEvent::Progress`] `subagent_started` when a sub-agent file
+//!   first appears, and `subagent_complete` when its `summary` does
+//!   (`data`: the sub-agent's `session_id`, as `session_id` and
+//!   `chat_name`, and its `summary`).
 //!
-//! The watcher is deliberately polling-based in v1 — consumers drive
-//! the cadence. A push-based `notify`-powered async variant can layer
-//! on top later.
+//! A consumer that keeps the turns it is sent holds what a whole read
+//! gives. A poll first stats the files a read could take in (the project's
+//! chat files, the session's sub-agent folder); when
+//! no size or modification time changed it reads nothing. Otherwise it
+//! costs a whole read of the session's files, which Gemini leaves no
+//! cheaper way to follow (it rewrites the chat JSON whole); the watcher
+//! keeps only a hash per turn sent. Two turns with the same id (Gemini
+//! sometimes splits one message over two entries with one id) are sent
+//! under that id, in order: a consumer that keeps turns by id holds the
+//! later one.
 
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use crate::GeminiConvo;
-use crate::error::Result;
-use crate::provider::{to_turn, to_view};
-use crate::types::{ChatFile, GeminiMessage};
-use toolpath_convo::WatcherEvent;
+use crate::error::{ConvoError, Result};
+use toolpath_convo::{ConversationView, WatcherEvent};
 
-/// Per-file state: how many messages we've emitted and a snapshot of
-/// tool-call statuses for cheap diff on the next poll.
-#[derive(Debug, Clone, Default)]
-struct FileState {
-    seen_messages: usize,
-    /// `message.id` → (tool_call.id → status)
-    tool_statuses: HashMap<String, HashMap<String, String>>,
-    summary_emitted: bool,
-    existed: bool,
-}
-
-/// Watches a Gemini conversation for new turns and tool-call updates.
+/// Watches a Gemini conversation for new, changed and removed turns.
 ///
 /// # Example
 ///
@@ -56,6 +54,7 @@ struct FileState {
 ///     match event {
 ///         WatcherEvent::Turn(t) => println!("new: {}", t.text),
 ///         WatcherEvent::TurnUpdated(t) => println!("updated: {}", t.id),
+///         WatcherEvent::TurnRemoved(id) => println!("removed: {id}"),
 ///         WatcherEvent::Progress { kind, data } => println!("{}: {}", kind, data),
 ///     }
 /// }
@@ -65,10 +64,16 @@ pub struct ConversationWatcher {
     manager: GeminiConvo,
     project: String,
     session_uuid: String,
-    /// Per-chat-file state, keyed by file stem.
-    state: HashMap<String, FileState>,
-    /// Total number of turns (across all files) we've emitted.
-    seen_total: usize,
+    /// The hash of each turn as last sent, by its id and which occurrence
+    /// of the id it is (Gemini may give two turns one id).
+    sent: HashMap<(String, usize), u64>,
+    /// Sub-agents seen, by session id, and whether their end was sent.
+    sub_agents: HashMap<String, bool>,
+    /// The size and modification time of every file the last read could
+    /// have read: when none changed, a poll reads nothing.
+    stamp: Option<Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)>>,
+    /// The main chat's own session id, once read: its sub-agents' folder.
+    inner_id: Option<String>,
 }
 
 impl ConversationWatcher {
@@ -77,8 +82,10 @@ impl ConversationWatcher {
             manager,
             project,
             session_uuid,
-            state: HashMap::new(),
-            seen_total: 0,
+            sent: HashMap::new(),
+            sub_agents: HashMap::new(),
+            stamp: None,
+            inner_id: None,
         }
     }
 
@@ -90,146 +97,167 @@ impl ConversationWatcher {
         &self.session_uuid
     }
 
-    /// Total turns emitted so far across all chat files in this session.
+    /// Turns sent (or skipped) so far, and not removed since.
     pub fn seen_count(&self) -> usize {
-        self.seen_total
+        self.sent.len()
     }
 
     /// Reset state so the next poll returns all messages from scratch.
     pub fn reset(&mut self) {
-        self.state.clear();
-        self.seen_total = 0;
+        self.sent.clear();
+        self.sub_agents.clear();
+        self.stamp = None;
     }
 
     /// Poll for new events.
     ///
-    /// On the first call, emits one `Turn` event per existing message,
-    /// plus one `subagent_started`/`subagent_complete` per pre-existing
-    /// sub-agent file. Subsequent calls emit only new messages, status
-    /// updates, and new sub-agent files.
+    /// On the first call, emits one `Turn` per turn of the session, plus
+    /// one `subagent_started`/`subagent_complete` per sub-agent file
+    /// already there. Later calls emit what changed.
     pub fn poll(&mut self) -> Result<Vec<WatcherEvent>> {
+        Ok(self.read(false)?.map(|(_, e)| e).unwrap_or_default())
+    }
+
+    /// Take in the session as it is without sending it: the next poll
+    /// sends only what changes from here. Returns how many turns it took.
+    pub fn skip_existing(&mut self) -> Result<usize> {
+        self.poll()?;
+        Ok(self.sent.len())
+    }
+
+    /// Poll, and return the whole view the poll read along with the
+    /// events. Errors when the session does not exist (yet).
+    pub fn poll_with_view(&mut self) -> Result<(ConversationView, Vec<WatcherEvent>)> {
+        self.read(true)?.ok_or_else(|| {
+            ConvoError::ConversationNotFound(format!("{}/{}", self.project, self.session_uuid))
+        })
+    }
+
+    /// The size and modification time of every file a read of the session
+    /// could take in: the project's chat files, the session's folders
+    /// (sub-agents). Stats only.
+    fn files_stamp(&self) -> Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> {
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(chats) = self.manager.resolver().chats_dir(&self.project) {
+            let mut dirs = vec![chats.clone(), chats.join(&self.session_uuid)];
+            if let Some(inner) = &self.inner_id {
+                dirs.push(chats.join(inner));
+            }
+            for dir in dirs {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    files.extend(entries.flatten().map(|e| e.path()));
+                }
+            }
+        }
+        files.sort();
+        files
+            .into_iter()
+            .map(|f| {
+                let meta = std::fs::metadata(&f).ok();
+                let len = meta.as_ref().map_or(0, |m| m.len());
+                let modified = meta.and_then(|m| m.modified().ok());
+                (f, len, modified)
+            })
+            .collect()
+    }
+
+    /// The view and the events; `None` while the session does not exist,
+    /// or when nothing it is read from changed since the last read
+    /// (unless `force`).
+    fn read(&mut self, force: bool) -> Result<Option<(ConversationView, Vec<WatcherEvent>)>> {
+        let stamp = self.files_stamp();
+        if !force && self.stamp.as_ref() == Some(&stamp) {
+            return Ok(None);
+        }
+        let convo = match self
+            .manager
+            .read_conversation(&self.project, &self.session_uuid)
+        {
+            Ok(convo) => convo,
+            Err(ConvoError::ConversationNotFound(_) | ConvoError::ProjectNotFound(_)) => {
+                return Ok(None);
+            }
+            Err(ConvoError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if self.inner_id.as_deref() != Some(convo.main.session_id.as_str()) {
+            // Its sub-agents' folder is now known: stamp it too.
+            self.inner_id = Some(convo.main.session_id.clone());
+            self.stamp = None;
+        } else {
+            self.stamp = Some(stamp);
+        }
         let mut events: Vec<WatcherEvent> = Vec::new();
-
-        let resolver = self.manager.resolver();
-        let chat_stems = resolver.list_chat_files(&self.project, &self.session_uuid)?;
-
-        // If the session dir doesn't exist yet, emit nothing.
-        if chat_stems.is_empty() {
-            return Ok(events);
-        }
-
-        let io = self.manager.io();
-
-        // Determine main vs sub-agent up-front so we can emit stable
-        // sub-agent Progress events.
-        let mut chats: Vec<(String, ChatFile)> = Vec::with_capacity(chat_stems.len());
-        for stem in &chat_stems {
-            match io.read_chat(&self.project, &self.session_uuid, stem) {
-                Ok(chat) => chats.push((stem.clone(), chat)),
-                Err(e) => {
-                    eprintln!("Warning: failed to read chat {}: {}", stem, e);
-                }
-            }
-        }
-
-        let main_idx = chats
-            .iter()
-            .position(|(_, c)| c.kind.as_deref() != Some("subagent"))
-            .unwrap_or(0);
-
-        // Process the main chat first so its `Turn`s land before the
-        // sub-agents' (matching the batch-load order).
-        let mut order: Vec<usize> = (0..chats.len()).collect();
-        if main_idx != 0 {
-            order.remove(main_idx);
-            order.insert(0, main_idx);
-        }
-
-        for idx in order {
-            let (stem, chat) = &chats[idx];
-            let is_subagent = chat.kind.as_deref() == Some("subagent");
-            let state = self.state.entry(stem.clone()).or_default();
-            let first_time = !state.existed;
-            state.existed = true;
-
-            // Emit subagent_started when we see a sub-agent file for
-            // the first time.
-            if is_subagent && first_time {
-                events.push(WatcherEvent::Progress {
-                    kind: "subagent_started".into(),
-                    data: serde_json::json!({
-                        "session_id": chat.session_id,
-                        "chat_name": stem,
-                    }),
+        let mut subs: Vec<&crate::types::ChatFile> = convo.sub_agents.iter().collect();
+        subs.sort_by_key(|s| s.start_time);
+        for sub in subs {
+            let done = self
+                .sub_agents
+                .entry(sub.session_id.clone())
+                .or_insert_with(|| {
+                    events.push(WatcherEvent::Progress {
+                        kind: "subagent_started".into(),
+                        data: serde_json::json!({
+                            "session_id": sub.session_id,
+                            "chat_name": sub.session_id,
+                        }),
+                    });
+                    false
                 });
-            }
-
-            // Diff message count for new-turn events.
-            for (i, msg) in chat.messages.iter().enumerate() {
-                if i < state.seen_messages {
-                    continue;
-                }
-                events.push(WatcherEvent::Turn(Box::new(to_turn(msg))));
-                state
-                    .tool_statuses
-                    .insert(msg.id.clone(), snapshot_statuses(msg));
-                self.seen_total += 1;
-            }
-
-            // Detect status transitions on messages we've already emitted.
-            let limit = state.seen_messages.min(chat.messages.len());
-            for msg in chat.messages.iter().take(limit) {
-                let current = snapshot_statuses(msg);
-                let prev = state
-                    .tool_statuses
-                    .get(&msg.id)
-                    .cloned()
-                    .unwrap_or_default();
-                if current != prev {
-                    events.push(WatcherEvent::TurnUpdated(Box::new(to_turn(msg))));
-                    state.tool_statuses.insert(msg.id.clone(), current);
-                }
-            }
-
-            state.seen_messages = chat.messages.len();
-
-            // Sub-agent completion is signalled by `summary` appearing.
-            if is_subagent && !state.summary_emitted && chat.summary.is_some() {
+            if !*done && sub.summary.is_some() {
+                *done = true;
                 events.push(WatcherEvent::Progress {
                     kind: "subagent_complete".into(),
                     data: serde_json::json!({
-                        "session_id": chat.session_id,
-                        "chat_name": stem,
-                        "summary": chat.summary,
+                        "session_id": sub.session_id,
+                        "chat_name": sub.session_id,
+                        "summary": sub.summary,
                     }),
                 });
-                state.summary_emitted = true;
             }
         }
-
-        Ok(events)
-    }
-
-    /// Re-read the full session and return a fresh `ConversationView`
-    /// along with the new events emitted since the last poll.
-    ///
-    /// Useful when consumers need both the delta and the full state.
-    pub fn poll_with_view(
-        &mut self,
-    ) -> Result<(toolpath_convo::ConversationView, Vec<WatcherEvent>)> {
-        let events = self.poll()?;
-        let convo = self
-            .manager
-            .read_conversation(&self.project, &self.session_uuid)?;
-        Ok((to_view(&convo), events))
+        let view = crate::provider::conversation_to_view(&convo);
+        let mut present: HashSet<(String, usize)> = HashSet::new();
+        let mut repeats: HashMap<&str, usize> = HashMap::new();
+        for turn in view.turns() {
+            let n = repeats.entry(turn.id.as_str()).or_insert(0);
+            let key = (turn.id.clone(), *n);
+            *n += 1;
+            let h = hash(turn);
+            present.insert(key.clone());
+            match self.sent.insert(key, h) {
+                None => events.push(WatcherEvent::Turn(Box::new(turn.clone()))),
+                Some(old) if old != h => {
+                    events.push(WatcherEvent::TurnUpdated(Box::new(turn.clone())))
+                }
+                Some(_) => {}
+            }
+        }
+        let mut gone: Vec<(String, usize)> = self
+            .sent
+            .keys()
+            .filter(|k| !present.contains(*k))
+            .cloned()
+            .collect();
+        gone.sort();
+        for key in gone {
+            self.sent.remove(&key);
+            // A repeat of an id gone while the id is still sent removes
+            // nothing the consumer holds by id.
+            if !present.iter().any(|(id, _)| *id == key.0) {
+                events.push(WatcherEvent::TurnRemoved(key.0));
+            }
+        }
+        Ok(Some((view, events)))
     }
 }
 
-fn snapshot_statuses(msg: &GeminiMessage) -> HashMap<String, String> {
-    msg.tool_calls()
-        .iter()
-        .map(|t| (t.id.clone(), t.status.clone()))
-        .collect()
+fn hash(turn: &toolpath_convo::Turn) -> u64 {
+    let mut h = DefaultHasher::new();
+    serde_json::to_vec(turn).unwrap_or_default().hash(&mut h);
+    h.finish()
 }
 
 // ── toolpath_convo::ConversationWatcher impl ────────────────────────
@@ -242,6 +270,13 @@ impl toolpath_convo::ConversationWatcher for ConversationWatcher {
 
     fn seen_count(&self) -> usize {
         ConversationWatcher::seen_count(self)
+    }
+
+    /// See the provider's `reports_background_work`: a background shell
+    /// command's end, written in a later message, comes as a
+    /// `TurnUpdated` of the turn that launched it.
+    fn reports_background_work(&self) -> bool {
+        true
     }
 }
 
@@ -521,7 +556,9 @@ mod tests {
         let mut w = ConversationWatcher::new(mgr, "/abs/myrepo".into(), "session-uuid".into());
         let _ = w.poll().unwrap();
 
-        // Status flips to cancelled — must still produce TurnUpdated.
+        // Status flips to cancelled. The turn a whole read gives does not
+        // change (a cancelled call has no result, as a pending one), so
+        // there is nothing to send.
         write_main(
             &dir,
             r#"{"sessionId":"s","projectHash":"","messages":[
@@ -531,8 +568,7 @@ mod tests {
 ]}"#,
         );
         let events = w.poll().unwrap();
-        assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], WatcherEvent::TurnUpdated(_)));
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[test]
@@ -593,7 +629,8 @@ mod tests {
             "expected subagent_started, got {:?}",
             events.len()
         );
-        assert!(has_turn, "expected the sub-agent's first turn");
+        // A sub-agent's turns are its delegation's, not the session's.
+        assert!(!has_turn, "{events:?}");
     }
 
     #[test]
@@ -649,6 +686,50 @@ mod tests {
             .count();
         assert_eq!(started_count, 0);
         assert_eq!(complete_count, 1);
+    }
+
+    // ── Background shell commands ───────────────────────────────────
+
+    #[test]
+    fn a_background_command_s_end_updates_the_turn_that_launched_it() {
+        let (_t, mgr, dir) = setup();
+        let launch = r#"{"id":"m1","timestamp":"2026-11-01T10:00:00Z","type":"gemini","content":"","toolCalls":[
+    {"id":"t1","name":"run_shell_command","args":{"command":"npm run dev","is_background":true},"status":"success","timestamp":"2026-11-01T10:00:00Z","result":[{"functionResponse":{"id":"t1","name":"run_shell_command","response":{"output":"Command is running in background. PID: 4242. Initial output:\nready"}}}]}
+  ]}"#;
+        write_main(
+            &dir,
+            &format!(r#"{{"sessionId":"s","projectHash":"","messages":[{launch}]}}"#),
+        );
+        let mut w = ConversationWatcher::new(mgr, "/abs/myrepo".into(), "session-uuid".into());
+        assert!(toolpath_convo::ConversationWatcher::reports_background_work(&w));
+        let events = w.poll().unwrap();
+        let work = events[0].as_turn().unwrap().tool_uses[0]
+            .background
+            .clone()
+            .expect("a background command");
+        assert!(work.may_be_running());
+
+        let ended = r#"{"id":"m2","timestamp":"2026-11-01T10:05:00Z","type":"user","content":[{"text":"[Background command completed successfully. Output saved to /tmp/g/background-4242.log]"}]}"#;
+        write_main(
+            &dir,
+            &format!(r#"{{"sessionId":"s","projectHash":"","messages":[{launch},{ended}]}}"#),
+        );
+        let events = w.poll().unwrap();
+        let updated = events
+            .iter()
+            .find(|e| e.is_update())
+            .and_then(|e| e.as_turn())
+            .expect("the launching turn is updated");
+        assert_eq!(updated.id, "m1");
+        let finish = updated.tool_uses[0]
+            .background
+            .as_ref()
+            .unwrap()
+            .finished
+            .as_ref()
+            .unwrap();
+        assert_eq!(finish.status, toolpath_convo::BackgroundStatus::Completed);
+        assert!(w.poll().unwrap().is_empty());
     }
 
     // ── Unknown role survives watcher path ─────────────────────────

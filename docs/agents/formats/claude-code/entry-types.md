@@ -22,6 +22,7 @@ a large fraction of the file.
 | `agent-name`            | no             | no          | Agent name for the session. |
 | `mode`                  | no             | no          | Active mode. Only `"normal"` observed. |
 | `atis-latch`            | no             | no          | Opaque latch value. Purpose unknown. |
+| `cost-state`            | no             | no          | The session's running cost and usage per model. Seen in 2.1.285. |
 | `pr-link`               | no             | no          | Pull request linked to the session. |
 | `frame-link`            | no             | no          | Frame URL linked to a local file. |
 | `relocated`             | no             | no          | New working directory for the session. |
@@ -227,6 +228,31 @@ is loaded into the active set.
 }
 ```
 
+A second case is `type: "queued_command"`: input that reached Claude
+Code while the agent was mid-turn, recorded when it is handed to the
+model. Most of these are task notifications (the end of a background
+subagent or command, see [tools.md](tools.md#background-work)): the
+text is under `attachment.prompt` (a string, or content blocks whose
+`text` parts join), and `attachment.origin.kind` is
+`"task-notification"`.
+
+```json
+{
+  "type": "attachment",
+  "attachment": {
+    "type": "queued_command",
+    "prompt": "<task-notification>\n<task-id>b222</task-id>\n<status>completed</status>\n…</task-notification>",
+    "commandMode": "task-notification",
+    "origin": {"kind": "task-notification", "producer": "session-task"}
+  },
+  ...
+}
+```
+
+Other attachment types (`prompt_snapshot`, …) can quote the same
+markup in tool descriptions; only `queued_command` carries a real
+notification.
+
 ---
 
 ## `file-history-snapshot`
@@ -355,6 +381,17 @@ string, or a ~190-character string. Its purpose is unknown.
 ```json
 {"type": "atis-latch", "atis": "", "sessionId": "..."}
 ```
+
+### `cost-state`
+
+The session's running totals, written once near the end of the 2.1.285
+capture: `totalCostUSD`, `totalAPIDuration`, `totalAPIDurationWithoutRetries`,
+`totalDuration`, `totalToolDuration`, `totalLinesAdded`, `totalLinesRemoved`,
+`hasUnknownModelCost`, `startTime`, and `modelUsage` keyed by model id
+(`inputTokens`, `outputTokens`, `cacheReadInputTokens`,
+`cacheCreationInputTokens`, `thinkingTokens`, `webSearchRequests`, `costUSD`).
+Not a conversation entry; toolpath carries it as a session event.
+Field list from [observed/claude.md](../observed/claude.md).
 
 ### `pr-link`
 

@@ -241,21 +241,19 @@ pub(crate) fn derive_opencode_session_with(
     session: &str,
     no_snapshot_diffs: bool,
 ) -> Result<DerivedDoc> {
+    // Either schema: current opencode writes `session_v2`, older wrote
+    // `session`.
     let modified = manager
         .io()
-        .list_sessions(None)
+        .read_metadata(session)
         .ok()
-        .and_then(|sessions| sessions.into_iter().find(|s| s.id == session))
-        .and_then(|s| s.last_activity());
+        .and_then(|m| m.last_activity);
     let config = toolpath_opencode::derive::DeriveConfig {
         no_snapshot_diffs,
         ..Default::default()
     };
-    let s = manager
-        .read_session(session)
+    let path = toolpath_opencode::derive::derive_session(manager, session, &config)
         .map_err(|e| anyhow::anyhow!("{}", e))?;
-    let path =
-        toolpath_opencode::derive::derive_path_with_resolver(&s, &config, manager.resolver());
     let cache_id = make_id(ArtifactType::Opencode.name(), &path.path.id);
     Ok(DerivedDoc {
         cache_id,
@@ -368,13 +366,14 @@ pub(crate) fn derive_pi_session_with(
 /// document. Used by `path import pathbase` and `path resume <url>`.
 #[cfg(not(target_os = "emscripten"))]
 pub(crate) fn pathbase_fetch_to_doc(target: &str, url_flag: Option<&str>) -> Result<DerivedDoc> {
-    use crate::cmd_pathbase::{credentials_path, graphs_download, load_session, resolve_url};
+    use crate::cmd_pathbase::{
+        credentials_path, graphs_download, load_session_for, resolve_session_url,
+    };
 
     let (base, ref_) = parse_pathbase_ref(target, url_flag)?;
-    let stored = load_session(&credentials_path()?)?;
-    let base_url = base
-        .or_else(|| stored.as_ref().map(|s| s.url.clone()))
-        .unwrap_or_else(|| resolve_url(None));
+    let base_url = base.unwrap_or_else(|| resolve_session_url(None));
+    // Only this server's login: another server's token is never sent.
+    let stored = load_session_for(&credentials_path()?, &base_url)?;
 
     let token = stored.as_ref().map(|s| s.token.as_str());
 
@@ -677,6 +676,7 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "emscripten"))]
     fn pathbase_fetch_to_doc_url_input() {
+        let _env = crate::config::FakeCredentials::new();
         use crate::cmd_pathbase::tests::MockServer;
         let body = r#"{"graph":{"id":"g1"},"paths":[{"path":{"id":"p1","head":"s1"},"steps":[{"step":{"id":"s1","actor":"agent:claude-code","timestamp":"2026-01-01T00:00:00Z"},"change":{}}]}]}"#;
         let server = MockServer::start("HTTP/1.1 200 OK", body);
@@ -686,5 +686,55 @@ mod tests {
 
         assert_eq!(derived.cache_id, format!("pathbase-alex-pathstash-{UUID}"));
         assert!(derived.doc.into_single_path().is_some());
+    }
+
+    /// A session only opencode's current schema (`session_v2`) holds is
+    /// listed, so it must derive: through the view, not the older tables.
+    #[cfg(not(target_os = "emscripten"))]
+    #[test]
+    fn an_opencode_session_in_the_current_schema_derives() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let data = temp.path().join("opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        let conn = rusqlite::Connection::open(data.join("opencode.db")).unwrap();
+        let ddl = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../toolpath-opencode/tests/fixtures/current_schema.sql"),
+        )
+        .unwrap();
+        conn.execute_batch(&ddl).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('proj', '/w', 1, 1, '[]');
+               INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
+                 VALUES ('ses_v2', 'proj', 's', '/w', 'Current', '2.0.0', 1000, 2000);
+               INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                 VALUES ('msg_1', 'ses_v2', 'user', 1, 1000, 1000, '{"text":"hi","files":[],"agents":[],"skills":[],"time":{"created":1000}}');
+               INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+                 VALUES ('msg_2', 'ses_v2', 'assistant', 2, 1100, 1100, '{"agent":"build","model":{"id":"m","providerID":"p"},"content":[],"time":{"created":1100}}');
+               INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data)
+                 VALUES ('msg_2', 'ses_v2', 0, 'text', 1100, 1100, '{"type":"text","text":"hello"}');"#,
+        )
+        .unwrap();
+        let manager = toolpath_opencode::OpencodeConvo::with_resolver(
+            toolpath_opencode::PathResolver::new()
+                .with_home(temp.path())
+                .with_data_dir(&data),
+        );
+        let listed: Vec<String> = manager
+            .io()
+            .list_session_metadata(None)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(listed, ["ses_v2"]);
+        let derived = derive_opencode_session_with(&manager, "ses_v2", false).unwrap();
+        let path = derived.doc.into_single_path().unwrap();
+        assert_eq!(path.steps.len(), 2);
+        assert_eq!(
+            path.meta.as_ref().and_then(|m| m.title.as_deref()),
+            Some("opencode session: Current")
+        );
+        assert!(derived.provenance.unwrap().modified.is_some());
     }
 }

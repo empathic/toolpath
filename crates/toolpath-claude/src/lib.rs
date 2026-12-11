@@ -2,6 +2,7 @@
 
 #[cfg(feature = "watcher")]
 pub mod async_watcher;
+mod background;
 pub(crate) mod chain;
 mod constants;
 pub mod derive;

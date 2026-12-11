@@ -13,11 +13,27 @@ from:
    (the drizzle table definitions and the Zod Part/Message schemas).
 3. The snapshot subsystem in `packages/opencode/src/snapshot/index.ts`.
 
+The baseline's recording (`test-fixtures/opencode/convo.json`, an
+`opencode export` of opencode 1.14.41) carries the fields generated in
+[observed/opencode.md](observed/opencode.md).
+
 Unlike Codex or Gemini, opencode **does not use JSONL**. Conversations
-live in a SQLite database (`opencode.db`). Every session, message,
-and part is a row; message/part payloads are JSON text columns.
+live in a SQLite database (`opencode.db` for the published builds and
+older releases, `opencode-stable.db` for a stable-channel build — see
+[Database file name](#database-file-name)).
+Every session, message, and part is a row; message/part payloads are
+JSON text columns.
 Per-step filesystem snapshots live in a sibling bare git repository
 addressed by content hash.
+
+> **Two schemas.** Everything below up to [The current schema](#the-current-schema-session_v2)
+> describes the `session` / `message` / `part` tables opencode wrote
+> through mid-2026. Current releases write `session_v2` /
+> `session_message` / `session_part` instead and copy older sessions
+> into them under the same ids, keeping the older tables;
+> `toolpath-opencode` reads a session from whichever schema has it, and a
+> session both have from the older tables, then from the current schema
+> for what was written after the copy (see [Migrated sessions](#migrated-sessions)).
 
 Date: **2026-04-21**. Revisit when the schema migrations advance past
 `0010` (tracked in `__drizzle_migrations`), the opencode minor
@@ -31,9 +47,10 @@ opencode follows XDG base-dir conventions. On macOS and Linux:
 ```
 $XDG_DATA_HOME/opencode/           (defaults to ~/.local/share/opencode/)
   auth.json                         OAuth + API-key credentials per provider (sensitive)
-  opencode.db                       Primary SQLite DB — sessions, messages, parts, projects
+  opencode.db                       Primary SQLite DB (published builds, older releases) — sessions, messages, parts, projects
   opencode.db-shm                   SQLite WAL shared-memory sidecar
   opencode.db-wal                   SQLite WAL journal
+  opencode-stable.db                The same DB as written by a stable-channel build (not migrated; may coexist)
   log/
     YYYY-MM-DDThhmmss.log           Per-run process logs (rotating)
     dev.log                         Long-running dev-mode log
@@ -78,6 +95,45 @@ OAuth tokens and API keys, keyed by provider id:
 
 A reader should **never** ingest this file into a derived Toolpath
 document — the tokens are live credentials.
+
+## Database file name
+
+The file name depends on the release and on the build's channel. The
+witnesses:
+
+- opencode `1.3.10` (the session inspected for this document) and the
+  `opencode.db` dated 2026-09-01 on this machine: **`opencode.db`**.
+- opencode `1.18.18` (2026-10-15). Decoded from the bundled source, it
+  resolves the path as:
+  1. `$OPENCODE_DB` if set — as is when absolute, else under the data dir;
+  2. `opencode.db` when the build's channel is `latest`, `beta` or
+     `prod`, or `$OPENCODE_DISABLE_CHANNEL_DB` is `1`/`true`;
+  3. otherwise `opencode-<channel>.db`.
+
+  The `1.18.18` builds published on npm, as a GitHub release (Linux
+  and macOS) and in Homebrew carry channel `latest`: **`opencode.db`**.
+  A build whose channel is `stable` (the one first inspected on this
+  machine): **`opencode-stable.db`**.
+
+  Neither migrates or reads the other's file, so a machine that has
+  run both holds both and only one is live.
+  The `1.18.18` file also carries more tables (`workspace`,
+  `session_message`, `account`, …), extra nullable `session` columns
+  (`path`, `metadata`, `cost`, `tokens_*`, `agent`, `model`) and
+  foreign keys; the `project` / `session` / `message` / `part` columns
+  toolpath writes exist in both.
+
+The release that introduced the channel name is not pinned here.
+
+`toolpath-opencode` (`crates/toolpath-opencode/src/paths.rs`)
+follows the files, since it cannot see the installed build's channel:
+`$OPENCODE_DB` pins the file; otherwise it takes whichever of
+`opencode.db`, `opencode-stable.db` exists, the one written most
+recently (the file or its `-wal` journal) when both do, and names
+`opencode.db` when neither does. `path resume --harness opencode`
+therefore writes the file the installed `opencode` opens, and
+`path p derive opencode` reads the one opencode shows. The two files are
+never kept in sync.
 
 ## `opencode.db` — SQLite layout
 
@@ -603,6 +659,32 @@ as expected. Recover the wall-clock millis via
 `Identifier.timestamp(id)` on ascending IDs; for descending ones
 (`ses_*`) invert the bits first.
 
+### Projected IDs
+
+`toolpath-opencode`'s projector (`project.rs`, `mint_id`) mints ids in
+exactly this shape — 12-hex time field from the turn's timestamp plus
+the projector's running counter, 14 base62 chars — but draws the tail
+from the SHA-1 of a seed (`<view id>`, `<session>-msg-<n>`,
+`<session>-prt-<n>`) instead of `randomBytes`, so a projection is
+deterministic. A view id that already starts with `ses_` is kept
+verbatim.
+
+The shape is load-bearing, not cosmetic. On every call to the
+`opencode` provider (OpenCode Zen, `https://opencode.ai/zen/v1`)
+opencode sends `x-opencode-session: <session id>`,
+`x-opencode-request: <user message id>`, `x-opencode-project` and
+`x-opencode-client`. Zen's **free tier** rejects a request whose
+session id is not opencode-shaped with
+`403 {"type":"FreeTierError","message":"OpenCode's free tier can only
+be used from within OpenCode…"}` before any model work. Established
+2026-10-15 (opencode 1.18.18, `opencode/big-pickle`) by replaying
+captured requests: the projected body — foreign `<environment_context>`
+user turns, consecutive user turns, tool turns, `version`
+`0.0.0-projected`, user-message `model` `anthropic/unknown` — was
+accepted unchanged once the header carried a 26-char id; a 24-hex id
+(the previous minting) was refused. The time field is not checked for
+recency (a May-2026 time passed in October).
+
 ## Logs
 
 Plain-text files under `$data/log/`. Format:
@@ -677,6 +759,234 @@ Pitfalls for anyone parsing and re-emitting the format:
     but their `snapshot` references only resolve under the old
     gitdir.
 
+## Background tasks
+
+The `task` tool (`packages/opencode/src/tool/task.ts`, read at
+`7624c4f7`, the last commit before `packages/opencode` was removed in
+favour of the v2 storage this crate does not read) runs a subagent in a
+child session (`session.parent_id` = the caller's session). By default
+it is **synchronous**: the call's part stays `running` until the
+subagent is done and completes with
+`<task id="<child session>" state="completed">…<task_result>…`. With
+`background: true` in its input, or when a running foreground task is
+moved to the background, the call completes at once with a receipt:
+
+```json
+{ "status": "completed",
+  "title": "<description>",
+  "metadata": { "parentSessionId": "…", "sessionId": "ses_child",
+                "background": true, "jobId": "ses_child", "model": {…} },
+  "output": "<task id=\"ses_child\" state=\"running\">\n<summary>Background task started</summary>\n<task_result>…</task_result>\n</task>",
+  "time": { "start": …, "end": … } }
+```
+
+(`<summary>Background task already running</summary>` when the same
+`task_id` is still running.) When the subagent ends, opencode prompts
+the **parent** session with a new user message whose one text part is
+`synthetic: true`:
+
+```
+<task id="ses_child" state="completed">     (or state="error")
+<summary>Background task completed: <description></summary>   (or "failed")
+<task_result>                                (or <task_error>)
+…
+</task_result>
+</task>
+```
+
+A background task that is cancelled gets no such message
+(`notifyBackgroundResult` injects one only for a job whose status is
+`completed` or `error`). No other tool (shell included) outlives its
+call.
+
+`toolpath-opencode` reads a receipt as `ToolInvocation.background`
+(`kind: Delegation`, `id` = the child session id, `label` = the
+description, `started_at` = the call's `time.end`) and a synthetic
+`<task …state="completed|error">` part as the end (`Completed` /
+`Failed`, `at` = the message's `time_created`, `summary` = the
+`<summary>`) of every run of that task still running before it. Since
+a cancelled task's end is never written, a run with no end has
+`end_recording: Unknown` (`state()` is `Unknown`, not `Running`): it may
+be running or cancelled. `reports_background_work()` is `true`. In the
+current schema every end opencode settles, cancellation included, is
+written, so work there is `Recorded`.
+
+## The current schema (`session_v2`)
+
+From the opencode source (`packages/core/src/session/sql.ts`,
+`packages/schema/src/session-message.ts`), not a local capture:
+
+```sql
+CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text NOT NULL,
+  parent_id text, slug text NOT NULL, directory text NOT NULL, title text,
+  version text NOT NULL, …, time_created integer NOT NULL,
+  time_updated integer NOT NULL, …);
+CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL,
+  type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL,
+  time_updated integer NOT NULL, data text NOT NULL);       -- unique (session_id, seq)
+CREATE TABLE session_part (message_id text NOT NULL, session_id text NOT NULL,
+  ordinal integer NOT NULL, type text NOT NULL, call_id text,
+  time_created integer NOT NULL, time_updated integer NOT NULL,
+  data text NOT NULL, PRIMARY KEY (message_id, ordinal));
+```
+
+A message's `type` is `user` (`data.text`), `assistant` (`agent`,
+`model {id, providerID}`, `tokens {input, output, reasoning, cache
+{read, write}}`, `finish`, content items), `synthetic`, `system`,
+`skill` (text opencode put before the model), `shell` (a command the
+user ran), `compaction`, `idle`, `agent-switched`, `model-switched`,
+`location-switched`; `data` is the message less `type` and `id`. An
+assistant's content items (`text`, `reasoning`, `tool {id, name, state
+{status: streaming|running|completed|error, input, content, metadata,
+error}}`) are `session_part` rows by `ordinal`; a row written before the
+split keeps them inline in `data.content`. `toolpath-opencode` maps
+`user` to a user turn, `assistant` to an assistant turn, `synthetic` /
+`system` / `skill` to system turns and the rest to events, in `seq`
+order, each chained to the item before it.
+
+An assistant message records the snapshots of its step as `snapshot
+{start, end, files}` (`session/message-updater.ts`: `start` when the step
+begins, `end` and `files` when it ends; opencode's own turn diff,
+`session/diff.ts`, compares a range's first `start` with its last `end`).
+They are trees in the same snapshot repository as the older tables'
+(`snapshot/<project-id>/<hash(worktree)>`, `snapshot.ts`).
+`toolpath-opencode` diffs them exactly as it diffs the older tables' step
+snapshots: from the snapshot the previous assistant message ended on
+(`end`, else `start`) — this message's `start` for the first, or when the
+repository does not hold that snapshot (one written in another
+repository) — to this message's last, through the same resolution of the repository from the
+session's `project_id` and `directory`.
+
+In both schemas, each file-writing call (`write`, `edit`, `multiedit`,
+`patch`, `delete`: `ToolCategory::FileWrite`) is matched to the diff's
+change of the file its input names (`filePath`, `file_path` or `path`,
+absolute or relative, taken relative to the turn's working directory as
+the derived document keys files) and that change is attributed to it
+(`tool_id`); a file it names that the diff does not cover (a gitignored
+path, no snapshot repository) gets a change from the call alone
+(`operation` from the tool: `write` → `add`, `edit` → `update`). Reads,
+searches, listings and shell calls make no change of their own; what a
+shell command wrote shows in the diff, unattributed.
+
+### Migrated sessions
+
+opencode's one-time migration (`database/v1-migration.bun.ts`,
+`transformSession`) copies each older session under the same ids,
+`seq` from 0 in `(time_created, id)` order, and keeps the older tables.
+The copy is lossy: an assistant message loses its `parentID`, its step
+parts (per-step snapshots, reasons and tokens; the first `step-start`
+snapshot becomes `snapshot.start`, the last `step-finish` one
+`snapshot.end`, `patch` files `snapshot.files`) and its file, agent and
+retry parts; a user message's synthetic text parts move to a `synthetic`
+message of their own; subtask-only user messages and compaction summaries
+are dropped; and when the history calls a tool that was renamed (`bash`,
+`task`, `apply_patch`) or whose input changed (`read`, `edit`, `write`,
+`skill`) or that was removed (`todowrite`), a `system` notice closes the
+copy. Rows the migration adds are named `syntheticID(<row before>)`: the
+first 16 characters of that id, then 14 base-62 digits of
+`sha256("v1-synthetic:<id>")` (a `:<salt>` is appended on a collision).
+
+So `toolpath-opencode` reads a session both schemas hold from the older
+tables, exactly as it read them before the current schema existed, and
+reads from the current schema only the rows after the copy: the copy is
+every row up to the last one that is either a row whose id the older
+tables hold or a row named `syntheticID` of the row before it (all rows
+are scanned, so the copy still ends at the migration's own rows if the
+older tables have since lost their last copied message). The rows after
+it continue from the copy's last row the older tables hold: they chain
+to that message's turn (or the last turn before it), and their snapshot
+diffs start from the snapshot the last older assistant turn up to there
+ended on. A derived document of a migrated session is the one derived
+before the upgrade, followed by what was written after it. Any write the
+current schema makes to a copied row after the upgrade is not seen (the
+older tables keep the row as it was); a revert that removes copied rows
+leaves their turns in place, and the rows written after it continue from
+the last copied row that survives, so the reverted turns end up as dead
+ends. Without the older tables, the copy alone gives the
+same file changes as long as each assistant message is one step, as
+opencode wrote them (its `start` and `end` are then the snapshots the
+older tables' diff was taken between); its conversation steps differ
+(no `parentID`, the added rows).
+
+Background work in this schema: a subagent always runs in the
+background (its call's result says `The subagent is working in the
+background (sessionID: <child>)`, `metadata.sessionID`); a shell command
+with `background: true`, or moved there by its timeout, returns
+`metadata.shellID` with `metadata.status: "running"`; a job — a Code
+Mode script started in or moved to the background (`codemode/job.ts`:
+`Script <id> started in the background. …` / `Script <id> is still
+running after 2 minutes and moved to the background. …`), an image or
+video generation (`tool/plugin/{image,video}-generate.ts`) — returns
+`metadata.jobID` with a result saying it went to the background. Each end
+is a `synthetic` message whose text opens `<background-result
+kind="subagent|shell|codemode|image|video" (sessionID|id)="…" state="completed|error|cancelled|running" …>`
+(`running`: a subagent idle with work of its own still going, not an
+end); `toolpath-opencode` reads the first such message after a launch
+naming its work as the end (`Completed`, `Failed`, `Stopped`). opencode
+writes a command or a description into the tag unescaped, so a value may
+hold a quote: the work is named by the message's `metadata` (`childID`
+for a subagent, `shellID` for a shell command, `jobID` otherwise), which
+opencode always writes, falling back to the tag's `sessionID` / `id`; the
+state by the tag's `state` (a subagent with work of its own still running
+says `running` there and its finished status in `metadata.state`), else
+`metadata.state`. Only the attributes before the first value that does
+not read are taken (a `>` inside a quoted value does not close the tag). Content items are read part rows first, then
+inline content, as opencode's `withParts` does. opencode writes no end
+notice when the session that would hear it is torn down, and may not
+when it has a revert staged; such work reads as running.
+
+## Watching a session
+
+`toolpath_opencode::ConversationWatcher` polls one session, in the
+schema a whole read takes it from, in one read transaction (with a 2 s
+busy timeout against opencode's writes). Each row carries
+`time_updated` (milliseconds; drizzle's `$onUpdate` stamps it on every
+upsert, so a part rewritten in place from `running` to `completed` gets
+a new stamp). A poll:
+
+- asks for every message row of the session (`id`, its place, its
+  `time_updated`) and every part row (`message_id`, its key in the message
+  — `id` in `part`, `ordinal` in `session_part` — and its `time_updated`),
+  selecting no `data`, and compares them row by row with the rows the
+  poll before read: a row added or deleted, or with another stamp than it
+  had, is found whatever the stamp is (stamps are compared only for
+  equality, so a row rewritten with an old stamp, or after the clock
+  stepped back, is found, and no two writes can cancel out); a message
+  gone or parts deleted (a revert) show there too;
+- reloads the messages that are new or whose rows or place changed, and
+  once more on the next poll each message that changed (a
+  second write in the same millisecond keeps a row's stamp), and renders
+  them with the same per-message code as a whole read, plus any message
+  whose rendering depends on them (a launch a later message ended, a
+  snapshot diff starting from a changed snapshot, the item a turn chains
+  to).
+
+New turns arrive as `Turn`, changed ones as `TurnUpdated`, turns whose
+message is gone as `TurnRemoved`, non-turn items as `Progress`. A poll
+that fails keeps nothing it read.
+
+Cost: two queries per schema per poll, walking the session's message
+and part rows through their `session_id` indexes and reading each row's
+key and `time_updated` (they precede `data`, so no `data` page is read):
+page walks over the session, decoding no JSON, as the stamp filter they
+replace did. A message whose rows match is compared in place, without
+copying a row; the rows opencode copied from the older tables, which a
+migrated session reads from those, are skipped the same way. On 2,000 messages of 25 parts (`tests/watcher_bench.rs`,
+release, minimum of 50 polls) an idle, streaming or appending poll
+takes 8.5–13 ms in the older schema and 15–20 ms in the current one on a
+busy laptop: the same, within its noise, as the fingerprint of per-message
+counts and sums it replaces (10–14 and 14–19 ms). An idle poll reloads no
+message. Between polls the watcher keeps a small record per message, not
+the turns; for each part row, two integers (`ordinal`, stamp) in the
+current schema, its `id` and a stamp in the older one.
+
+Limit: a write that leaves a row with the key and stamp it had (a second
+write to the row in the same millisecond: an update, or a delete and an
+insert under the same key) is not seen by the comparison. Reading each
+changed message once more on the next poll catches it, unless the second
+write commits after that next poll began; then the turn stays as it was
+until the message's next write.
+
 ## What a `toolpath-opencode` provider needs
 
 Minimum viable mapping, if we follow the Pi-style approach (build a
@@ -698,6 +1008,7 @@ Minimum viable mapping, if we follow the Pi-style approach (build a
 | `patch` part | file-artifact sibling `ArtifactChange.raw` from `git diff <from> <to>` |
 | `step-finish.tokens` | `Turn.token_usage` (delta) + summed into `ConversationView.total_usage` |
 | `subtask` part | `Turn.delegations[]`, with sub-session linked via `session.parent_id` |
+| `task` tool part completed with `metadata.background: true` | `ToolInvocation.background` (running); ended by a later synthetic `<task … state="completed\|error">` user text part |
 | `compaction` part | `ConversationEvent { event_type: "part.compaction" }` |
 | `retry` part | `ConversationEvent { event_type: "part.retry" }` |
 | `todo` row | `ConversationEvent { event_type: "todo" }` or top-level path meta |

@@ -146,7 +146,7 @@ export default function (eleventyConfig) {
         file: "path-05-continuation.path.json",
         name: "Path: continuation & delegation",
       },
-      { file: "graph-01-release.json", name: "Graph: parallel agent attempts" },
+      { file: "graph-01-release.json", name: "Graph: three harnesses" },
     ];
     return examples.map((e) => ({
       name: e.name,

@@ -22,3 +22,6 @@ pub mod project;
 pub use project::CopilotProjector;
 
 pub mod derive;
+
+pub mod watcher;
+pub use watcher::ConversationWatcher;

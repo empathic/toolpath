@@ -8,6 +8,14 @@ use crate::types::{MessageData, PartData, Project, Session, SessionMetadata};
 use chrono::{TimeZone, Utc};
 use std::path::PathBuf;
 
+/// A session's header: what tells whether it changed.
+#[derive(Debug, Clone)]
+pub struct SessionHead {
+    pub id: String,
+    pub directory: PathBuf,
+    pub last_activity: Option<chrono::DateTime<Utc>>,
+}
+
 /// The facade most consumers want. Wraps a `PathResolver` and lazily
 /// opens the database on demand.
 pub struct ConvoIO {
@@ -53,19 +61,73 @@ impl ConvoIO {
         db.list_projects()
     }
 
-    /// List every session, optionally filtered by project id.
+    /// List every session of the older tables (none when the store has
+    /// only the current schema), optionally filtered by project id.
     pub fn list_sessions(&self, project_id: Option<&str>) -> Result<Vec<Session>> {
         let db = self.open_db()?;
+        if !crate::v2::has_table(db.conn(), "session")? {
+            return Ok(Vec::new());
+        }
         db.list_sessions(project_id)
     }
 
-    /// Lightweight per-session metadata. One DB query per session
-    /// header + one aggregated query per session for the message
-    /// count — cheap enough for interactive listing.
+    /// Every session's id, directory and last activity, from both schemas
+    /// (the current one's copy of a migrated session wins): header rows
+    /// only, no messages read. For change detection.
+    pub fn list_session_heads(&self) -> Result<Vec<SessionHead>> {
+        let db = self.open_db()?;
+        let mut out: Vec<SessionHead> = crate::v2::list_sessions(db.conn())?
+            .into_iter()
+            .map(|s| SessionHead {
+                id: s.id,
+                directory: PathBuf::from(s.directory),
+                last_activity: Utc.timestamp_millis_opt(s.time_updated).single(),
+            })
+            .collect();
+        if crate::v2::has_table(db.conn(), "session")? {
+            let current: std::collections::HashSet<String> =
+                out.iter().map(|h| h.id.clone()).collect();
+            for s in db.list_sessions(None)? {
+                if !current.contains(&s.id) {
+                    out.push(SessionHead {
+                        last_activity: s.last_activity(),
+                        id: s.id,
+                        directory: s.directory,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lightweight per-session metadata, from both schemas (the current
+    /// one's copy of a migrated session wins), newest first. One DB query
+    /// per session header + one aggregated query per session for the
+    /// message count — cheap enough for interactive listing.
     pub fn list_session_metadata(&self, project_id: Option<&str>) -> Result<Vec<SessionMetadata>> {
         let db = self.open_db()?;
-        let sessions = db.list_sessions(project_id)?;
-        let mut out = Vec::with_capacity(sessions.len());
+        // The current schema's sessions first; the older tables only for a
+        // session not copied into it.
+        let mut out: Vec<SessionMetadata> = Vec::new();
+        for s in crate::v2::list_sessions(db.conn())? {
+            if project_id.is_some_and(|p| p != s.project_id) {
+                continue;
+            }
+            out.push(v2_metadata(&db, &s)?);
+        }
+        if !crate::v2::has_table(db.conn(), "session")? {
+            return Ok(out);
+        }
+        let current: std::collections::HashSet<String> = out.iter().map(|m| m.id.clone()).collect();
+        let sessions: Vec<Session> = db
+            .list_sessions(project_id)?
+            .into_iter()
+            .filter(|s| !current.contains(&s.id))
+            .collect();
+        if sessions.is_empty() {
+            return Ok(out);
+        }
+        out.reserve(sessions.len());
         for s in sessions {
             let full = match db.load_session(&s.id) {
                 Ok(f) => f,
@@ -89,6 +151,8 @@ impl ConvoIO {
                 summary_files: full.summary_files,
             });
         }
+        // Both schemas' sessions, newest first.
+        out.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
         Ok(out)
     }
 
@@ -98,9 +162,104 @@ impl ConvoIO {
         db.load_session(session_id)
     }
 
+    /// The whole read of one session: from the older tables when they hold
+    /// it, then from the current schema for what opencode wrote there
+    /// after copying it (a migrated store); from the current schema alone
+    /// when only it holds the session.
+    pub fn load_view(&self, session_id: &str) -> Result<toolpath_convo::ConversationView> {
+        self.load_view_with(session_id, true)
+    }
+
+    /// [`Self::load_view`], with or without snapshot diffs (git IO).
+    pub fn load_view_with(
+        &self,
+        session_id: &str,
+        snapshot_diffs: bool,
+    ) -> Result<toolpath_convo::ConversationView> {
+        let db = self.open_db()?;
+        let legacy = |db: &DbReader| -> Result<Option<Session>> {
+            if !crate::v2::has_table(db.conn(), "session")? || db.get_session(session_id)?.is_none()
+            {
+                return Ok(None);
+            }
+            db.load_session(session_id).map(Some)
+        };
+        let legacy_view = |session: &Session| {
+            if snapshot_diffs {
+                crate::provider::to_view_with_resolver(session, &self.resolver)
+            } else {
+                crate::provider::to_view(session)
+            }
+        };
+        let Some(s) = crate::v2::get_session(db.conn(), session_id)? else {
+            return Ok(legacy_view(&db.load_session(session_id)?));
+        };
+        let rows = crate::v2::messages(db.conn(), session_id)?;
+        let repo = snapshot_diffs
+            .then(|| crate::v2::open_snapshot_repo(&s, &self.resolver))
+            .flatten();
+        let Some(old) = legacy(&db)? else {
+            return Ok(crate::v2::view(
+                &s,
+                &rows,
+                repo.as_ref(),
+                crate::v2::Start::default(),
+            ));
+        };
+        // A migrated session: the older tables, then what opencode wrote
+        // after its copy.
+        let mut view = legacy_view(&old);
+        let ids: std::collections::HashSet<String> =
+            old.messages.iter().map(|m| m.id.clone()).collect();
+        let copy = crate::v2::copy_of(rows.iter().map(|r| r.id.as_str()), &ids);
+        let since: Vec<crate::v2::Row> = rows
+            .into_iter()
+            .filter(|r| !copy.rows.contains(&r.id))
+            .collect();
+        if since.is_empty() {
+            return Ok(view);
+        }
+        // What came after continues from the copy's last row the older
+        // tables hold: older turns after it (reverted, or rewritten since
+        // the upgrade) are left as dead ends.
+        let upto = copy
+            .boundary
+            .as_deref()
+            .and_then(|b| old.messages.iter().position(|m| m.id == b))
+            .map_or(0, |i| i + 1);
+        let before = &old.messages[..upto];
+        let start = crate::v2::Start {
+            parent: before
+                .iter()
+                .rev()
+                .find(|m| !matches!(m.data, MessageData::Other))
+                .map(|m| m.id.clone()),
+            prev_snapshot: before
+                .iter()
+                .rev()
+                .filter(|m| matches!(m.data, MessageData::Assistant(_)))
+                .find_map(|m| crate::provider::last_snapshot(&m.parts)),
+        };
+        let more = crate::v2::view(&s, &since, repo.as_ref(), start);
+        view.items.extend(more.items);
+        if let Some(u) = more.total_usage {
+            crate::v2::add(view.total_usage.get_or_insert_with(Default::default), &u);
+        }
+        for path in more.files_changed {
+            if !view.files_changed.contains(&path) {
+                view.files_changed.push(path);
+            }
+        }
+        view.last_activity = view.last_activity.max(more.last_activity);
+        Ok(view)
+    }
+
     /// Return one session's metadata by id.
     pub fn read_metadata(&self, session_id: &str) -> Result<SessionMetadata> {
         let db = self.open_db()?;
+        if let Some(s) = crate::v2::get_session(db.conn(), session_id)? {
+            return v2_metadata(&db, &s);
+        }
         let s = db.load_session(session_id)?;
         Ok(SessionMetadata {
             id: s.id.clone(),
@@ -163,6 +322,47 @@ impl ConvoIO {
         }
         Ok(counts)
     }
+}
+
+/// The listing record of a current-schema session.
+/// How many messages a whole read of a current-schema session reads: for
+/// a migrated one, the older tables' messages and the rows after the copy
+/// (not the copy's own rows, which a whole read does not read). Ids only.
+fn v2_message_count(db: &DbReader, session: &str) -> Result<usize> {
+    let ids = |sql: &str| -> Result<Vec<String>> {
+        let mut stmt = db.conn().prepare(sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params![session], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    if !crate::v2::has_table(db.conn(), "session")? || db.get_session(session)?.is_none() {
+        return crate::v2::message_count(db.conn(), session);
+    }
+    let older: std::collections::HashSet<String> =
+        ids("SELECT id FROM message WHERE session_id = ?1")?
+            .into_iter()
+            .collect();
+    let rows = ids("SELECT id FROM session_message WHERE session_id = ?1 ORDER BY seq ASC")?;
+    let copy = crate::v2::copy_of(rows.iter().map(String::as_str), &older);
+    Ok(older.len() + rows.iter().filter(|id| !copy.rows.contains(*id)).count())
+}
+
+fn v2_metadata(db: &DbReader, s: &crate::v2::SessionV2) -> Result<SessionMetadata> {
+    Ok(SessionMetadata {
+        id: s.id.clone(),
+        project_id: s.project_id.clone(),
+        directory: PathBuf::from(&s.directory),
+        title: s.title.clone().unwrap_or_default(),
+        version: s.version.clone(),
+        started_at: Utc.timestamp_millis_opt(s.time_created).single(),
+        last_activity: Utc.timestamp_millis_opt(s.time_updated).single(),
+        message_count: v2_message_count(db, &s.id)?,
+        first_user_message: crate::v2::first_user_text(db.conn(), &s.id)?,
+        summary_additions: None,
+        summary_deletions: None,
+        summary_files: None,
+    })
 }
 
 #[cfg(test)]

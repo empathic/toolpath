@@ -104,6 +104,20 @@ Sessions also carry pass-through names from MCP/custom tools (`task`,
 | `hook.start` / `hook.end` | — | `[reverse-eng]` Not yet observed. → `ConversationView.events`. |
 | `abort` | — | `[reverse-eng]` Not yet observed. |
 
+### Background work `[observed, 1.0.68: sync only]`
+
+The observed `task` call carries `mode: "sync"`: the sub-agent runs inside
+the call, `subagent.completed` comes before the call's
+`tool.execution_complete`, and the call's result is the sub-agent's
+answer. A `bash` result ends with a shell marker
+(`<shellId: 0 completed with exit code 0>`), which suggests shells the CLI
+can keep running and come back to. Neither a `task` call that does not wait
+nor a shell left running has been seen in a session, so how such work's
+launch and end are written is not known. `toolpath-copilot` therefore fills
+in no `ToolInvocation.background`, and its watcher's
+`reports_background_work()` is `false`: a call's result says nothing about
+whether work outlived it.
+
 ### A conflicting source
 
 A DeepWiki page rendered some names differently (`message`, `call_tool`,
@@ -126,7 +140,7 @@ note, all `[inferred]` pending a sample):
 | `subagent.started`/`completed` | `Turn.delegations` (`DelegatedWork`) |
 | `skill.invoked` | a `Delegation`-category `ToolInvocation`, or a `ConversationEvent` |
 | `hook.*`, `abort` | `ConversationView.events` |
-| `session.shutdown`, `session.compaction_complete` | `TokenUsage` (see token-accounting caveats in [known-gaps](known-gaps-and-sourcing.md)) |
+| `session.shutdown`, `session.compaction_complete` | `TokenUsage`: every counter no `assistant.message` reports (input, cache) goes, verbatim, on the last assistant turn's `token_usage`, so Σ turns = `total_usage` (see token-accounting caveats in [known-gaps](known-gaps-and-sourcing.md)) |
 
 The single biggest unknown for this mapping is **where tool result content and
 file edits live** — covered next in [file-fidelity.md](file-fidelity.md).

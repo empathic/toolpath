@@ -8,6 +8,7 @@ pub mod project;
 pub mod provider;
 pub mod reader;
 pub mod types;
+pub mod watcher;
 
 pub use derive::{derive_graph, derive_path, derive_project};
 pub use error::{PiError, Result};
@@ -18,6 +19,7 @@ pub use toolpath_convo::DeriveConfig;
 pub use types::{
     AgentMessage, ContentBlock, CostBreakdown, Entry, EntryBase, SessionHeader, Usage,
 };
+pub use watcher::ConversationWatcher;
 
 use toolpath_convo::ConversationView;
 

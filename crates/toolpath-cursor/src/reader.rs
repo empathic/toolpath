@@ -16,8 +16,17 @@ pub const COMPOSER_DATA_PREFIX: &str = "composerData:";
 pub const BUBBLE_PREFIX: &str = "bubbleId:";
 /// Prefix for content-addressed file blobs.
 pub const CONTENT_PREFIX: &str = "composer.content.";
-/// Cross-workspace composer index key (in `ItemTable`).
+/// `cursorDiskKV` key prefix of Cursor 3.x model-history blobs; the rest of
+/// the key is the SHA-256 (hex) of the blob, which is one AI SDK message.
+pub const AGENT_BLOB_PREFIX: &str = "agentKv:blob:";
+/// Cross-workspace composer index key (in `ItemTable`). Cursor 3.24
+/// migrates it into the [`HEADERS_TABLE`] table at launch and deletes
+/// the key.
 pub const HEADERS_KEY: &str = "composer.composerHeaders";
+/// The composer index as a table (Cursor 3.24+; `cursorDiskKV`
+/// `composer.composerHeaders.migratedToTable = 1`): one row per head,
+/// the head's JSON in `value`.
+pub const HEADERS_TABLE: &str = "composerHeaders";
 
 /// Thin wrapper around a rusqlite connection opened read-only against
 /// Cursor's `state.vscdb`.
@@ -47,9 +56,60 @@ impl DbReader {
         &self.path
     }
 
-    /// Read `ItemTable.composer.composerHeaders`. Returns the parsed
-    /// blob, or an empty `ComposerHeaders` when the key is missing.
+    /// Every composer head: the rows of the `composerHeaders` table
+    /// (Cursor 3.24+), most recent first, then any head in the legacy
+    /// `ItemTable.composer.composerHeaders` blob the table does not
+    /// already hold (a head written before Cursor next migrates it).
+    /// Empty when neither exists.
     pub fn read_composer_headers(&self) -> Result<ComposerHeaders> {
+        let mut headers = self.read_headers_table()?;
+        let legacy = self.read_headers_blob()?;
+        for head in legacy.all_composers {
+            if !headers
+                .all_composers
+                .iter()
+                .any(|h| h.composer_id == head.composer_id)
+            {
+                headers.all_composers.push(head);
+            }
+        }
+        Ok(headers)
+    }
+
+    /// The `composerHeaders` table's heads, most recent first; empty
+    /// when the table does not exist (Cursor before 3.24).
+    fn read_headers_table(&self) -> Result<ComposerHeaders> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![HEADERS_TABLE],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(ComposerHeaders::default());
+        }
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT composerId, value FROM {HEADERS_TABLE} ORDER BY recency DESC, composerId"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut all_composers = Vec::new();
+        for row in rows {
+            let (id, value) = row?;
+            let Some(value) = value else { continue };
+            let head: ComposerHead =
+                serde_json::from_str(&value).map_err(|e| CursorError::MalformedPayload {
+                    what: format!("{HEADERS_TABLE}:{id}"),
+                    detail: e.to_string(),
+                })?;
+            all_composers.push(head);
+        }
+        Ok(ComposerHeaders { all_composers })
+    }
+
+    /// `ItemTable.composer.composerHeaders`, or empty when the key is
+    /// missing.
+    fn read_headers_blob(&self) -> Result<ComposerHeaders> {
         let raw: Option<String> = self
             .conn
             .query_row(
@@ -70,8 +130,8 @@ impl DbReader {
         }
     }
 
-    /// All composer ids known to the DB, in the order they appear in
-    /// `composer.composerHeaders.allComposers`. Composers with no
+    /// All composer ids known to the DB, in [`Self::read_composer_headers`]
+    /// order. Composers with no
     /// bubbles are included — call [`Self::composer_has_bubbles`] to filter
     /// drafts.
     pub fn list_composer_ids(&self) -> Result<Vec<String>> {
@@ -94,63 +154,161 @@ impl DbReader {
 
     /// Read `cursorDiskKV.composerData:<composer_id>`.
     pub fn read_composer_data(&self, composer_id: &str) -> Result<Option<ComposerData>> {
-        let key = format!("{COMPOSER_DATA_PREFIX}{composer_id}");
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM cursorDiskKV WHERE key = ?1",
-                params![key],
-                |r| r.get(0),
-            )
-            .or_else(|e| {
-                if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
-                    Ok(None)
-                } else {
-                    Err(e)
-                }
-            })?;
-        match raw {
-            Some(s) => {
-                serde_json::from_str(&s)
-                    .map(Some)
-                    .map_err(|e| CursorError::MalformedPayload {
-                        what: format!("composerData:{composer_id}"),
-                        detail: e.to_string(),
-                    })
-            }
-            None => Ok(None),
-        }
+        self.read_composer_data_raw(composer_id)?
+            .map(|s| parse_composer_data(composer_id, &s))
+            .transpose()
     }
 
     /// Read a single bubble by composer + bubble id. `None` when the
     /// row is absent (drafts referenced by header but never saved
     /// fall in this case).
     pub fn read_bubble(&self, composer_id: &str, bubble_id: &str) -> Result<Option<Bubble>> {
-        let key = format!("{BUBBLE_PREFIX}{composer_id}:{bubble_id}");
-        let raw: Option<String> = self
+        Ok(self
+            .read_bubble_raw(composer_id, bubble_id)?
+            .and_then(|s| parse_bubble(composer_id, bubble_id, &s)))
+    }
+
+    /// `composerData:<composer_id>` as stored, unparsed: what a watcher
+    /// compares from one poll to the next.
+    pub(crate) fn read_composer_data_raw(&self, composer_id: &str) -> Result<Option<String>> {
+        self.read_text(&format!("{COMPOSER_DATA_PREFIX}{composer_id}"))
+    }
+
+    /// One bubble's row as stored, unparsed.
+    pub(crate) fn read_bubble_raw(
+        &self,
+        composer_id: &str,
+        bubble_id: &str,
+    ) -> Result<Option<String>> {
+        self.read_text(&format!("{BUBBLE_PREFIX}{composer_id}:{bubble_id}"))
+    }
+
+    /// Every bubble row of a composer, as `(bubble id, stored size in
+    /// bytes, rowid)`, in row order (the order [`Self::load_session`] meets
+    /// its leftovers in). A range over the key index: no bubble body is
+    /// read, since `octet_length` takes the size from the record header and
+    /// the index holds the rowid. A row written again with `INSERT` (which
+    /// the table's `ON CONFLICT REPLACE` turns into a delete and an insert)
+    /// takes a new rowid; one changed with `UPDATE` keeps it. Which Cursor
+    /// does is assumed (`INSERT`, as VS Code writes `ItemTable`), not
+    /// verified.
+    pub(crate) fn bubble_rows(&self, composer_id: &str) -> Result<Vec<(String, i64, i64)>> {
+        let lo = format!("{BUBBLE_PREFIX}{composer_id}:");
+        let hi = format!("{BUBBLE_PREFIX}{composer_id};");
+        let mut stmt = self.conn.prepare(
+            "SELECT key, octet_length(value), rowid FROM cursorDiskKV \
+             WHERE key >= ?1 AND key < ?2 ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map(params![lo, hi], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, size, rowid)| {
+                let id = k.get(lo.len()..).filter(|id| !id.is_empty())?;
+                Some((id.to_string(), size.unwrap_or(0), rowid))
+            })
+            .collect())
+    }
+
+    /// One composer's head from the `composerHeaders` table, by its key:
+    /// `None` when the table or the row is missing, for the caller to
+    /// fall back to the legacy index as [`Self::read_composer_headers`]
+    /// does.
+    pub(crate) fn read_head_row(&self, composer_id: &str) -> Result<Option<ComposerHead>> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![HEADERS_TABLE],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                &format!("SELECT value FROM {HEADERS_TABLE} WHERE composerId = ?1"),
+                params![composer_id],
+                |r| r.get(0),
+            )
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?;
+        let Some(value) = value else { return Ok(None) };
+        serde_json::from_str(&value)
+            .map(Some)
+            .map_err(|e| CursorError::MalformedPayload {
+                what: format!("{HEADERS_TABLE}:{composer_id}"),
+                detail: e.to_string(),
+            })
+    }
+
+    /// The stored size of the legacy `ItemTable` composer index, which
+    /// holds every composer's head: a watcher parses it again only when
+    /// this changes.
+    pub(crate) fn legacy_headers_size(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT octet_length(value) FROM ItemTable WHERE key = ?1",
+                params![HEADERS_KEY],
+                |r| r.get(0),
+            )
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?)
+    }
+
+    /// One composer's head in the legacy `ItemTable` composer index.
+    pub(crate) fn read_legacy_head(&self, composer_id: &str) -> Result<Option<ComposerHead>> {
+        Ok(self
+            .read_headers_blob()?
+            .all_composers
+            .into_iter()
+            .find(|h| h.composer_id == composer_id))
+    }
+
+    /// A model-history blob (`agentKv:blob:<hash>`), read as
+    /// [`Self::load_session`] reads it.
+    pub(crate) fn read_agent_blob(&self, hash: &str) -> Result<Option<String>> {
+        Ok(self
+            .read_value_bytes(&format!("{AGENT_BLOB_PREFIX}{hash}"))?
+            .map(|b| String::from_utf8_lossy(&b).into_owned()))
+    }
+
+    /// Run `f` in one read transaction, so every read it makes sees the
+    /// same state of the database.
+    pub(crate) fn snapshot<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN")?;
+        let out = f(self);
+        // A read transaction has nothing to keep: end it either way.
+        let end = self.conn.execute_batch("COMMIT");
+        let out = out?;
+        end?;
+        Ok(out)
+    }
+
+    /// One `cursorDiskKV` value as text; `None` when the row is absent.
+    fn read_text(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
             .conn
             .query_row(
                 "SELECT value FROM cursorDiskKV WHERE key = ?1",
                 params![key],
                 |r| r.get(0),
             )
-            .or_else(|e| {
-                if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
-                    Ok(None)
-                } else {
-                    Err(e)
-                }
-            })?;
-        match raw {
-            Some(s) => match serde_json::from_str::<Bubble>(&s) {
-                Ok(b) => Ok(Some(b)),
-                Err(e) => {
-                    eprintln!("Warning: bubble {composer_id}:{bubble_id} malformed: {e}; skipping");
-                    Ok(None)
-                }
-            },
-            None => Ok(None),
-        }
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?)
     }
 
     /// All bubble ids stored for a composer. The order from this
@@ -282,13 +440,41 @@ impl DbReader {
             }
         }
 
+        // Load the model-history blobs `conversationState` lists (Cursor 3.24).
+        let mut agent_blobs = std::collections::HashMap::new();
+        for hash in data.model_history_hashes() {
+            if let Some(body) = self.read_value_bytes(&format!("{AGENT_BLOB_PREFIX}{hash}"))? {
+                agent_blobs.insert(hash, String::from_utf8_lossy(&body).into_owned());
+            }
+        }
+
         Ok(crate::types::CursorSession {
             head,
             data,
             bubbles,
             content_blobs,
+            agent_blobs,
             transcript_path: None,
         })
+    }
+}
+
+/// Parse a `composerData` row.
+pub(crate) fn parse_composer_data(composer_id: &str, raw: &str) -> Result<ComposerData> {
+    serde_json::from_str(raw).map_err(|e| CursorError::MalformedPayload {
+        what: format!("composerData:{composer_id}"),
+        detail: e.to_string(),
+    })
+}
+
+/// Parse a bubble row; a malformed one is skipped with a warning.
+pub(crate) fn parse_bubble(composer_id: &str, bubble_id: &str, raw: &str) -> Option<Bubble> {
+    match serde_json::from_str::<Bubble>(raw) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            eprintln!("Warning: bubble {composer_id}:{bubble_id} malformed: {e}; skipping");
+            None
+        }
     }
 }
 
@@ -332,6 +518,58 @@ pub(crate) mod tests {
           ('composer.content.e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', ''),
           ('composer.content.ABC', 'fn main() {}');
     "#;
+
+    /// The Cursor 3.24 shape: the head lives in the `composerHeaders`
+    /// table (schema as Cursor 3.24.12 creates it), the ItemTable key
+    /// is gone, and `cursorDiskKV` records the migration.
+    pub(crate) const HEADERS_TABLE_3_24: &str = r#"
+        CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, workspaceId TEXT, createdAt INTEGER, lastUpdatedAt INTEGER, isArchived INTEGER, isSubagent INTEGER, recency INTEGER, checkpointAt INTEGER, subagentTypeName TEXT, value TEXT);
+        CREATE INDEX idx_composerHeaders_0 ON composerHeaders (workspaceId, isSubagent, isArchived, recency);
+        CREATE INDEX idx_composerHeaders_1 ON composerHeaders (recency, composerId);
+        INSERT INTO composerHeaders (composerId, workspaceId, createdAt, lastUpdatedAt, isArchived, isSubagent, recency, value)
+          SELECT json_extract(h.value, '$.composerId'), json_extract(h.value, '$.workspaceIdentifier.id'),
+                 json_extract(h.value, '$.createdAt'), json_extract(h.value, '$.lastUpdatedAt'), 0, 0,
+                 json_extract(h.value, '$.lastUpdatedAt'), h.value
+          FROM ItemTable, json_each(ItemTable.value, '$.allComposers') AS h
+          WHERE ItemTable.key = 'composer.composerHeaders';
+        DELETE FROM ItemTable WHERE key = 'composer.composerHeaders';
+        INSERT INTO cursorDiskKV (key, value) VALUES ('composer.composerHeaders.migratedToTable', '1');
+    "#;
+
+    #[test]
+    fn reads_heads_from_the_3_24_table() {
+        let f = fixture_db(&format!("{BASIC_FIXTURE}{HEADERS_TABLE_3_24}"));
+        let r = DbReader::open(f.path()).unwrap();
+        assert_eq!(r.list_composer_ids().unwrap(), vec!["c1"]);
+        let head = r.read_composer_head("c1").unwrap().unwrap();
+        assert_eq!(head.name.as_deref(), Some("T"));
+        let s = r.load_session("c1").unwrap();
+        assert_eq!(s.bubbles.len(), 3);
+        assert_eq!(s.head.unwrap().composer_id, "c1");
+    }
+
+    #[test]
+    fn table_heads_come_first_and_the_legacy_blob_fills_in() {
+        // A head toolpath wrote to the blob after Cursor migrated (c2),
+        // plus a stale blob copy of a migrated head (c1): table wins.
+        let setup = format!(
+            r#"{BASIC_FIXTURE}{HEADERS_TABLE_3_24}
+            INSERT INTO ItemTable (key, value) VALUES ('composer.composerHeaders',
+              '{{"allComposers":[{{"composerId":"c2","name":"new"}},{{"composerId":"c1","name":"stale"}}]}}');"#
+        );
+        let f = fixture_db(&setup);
+        let r = DbReader::open(f.path()).unwrap();
+        assert_eq!(r.list_composer_ids().unwrap(), vec!["c1", "c2"]);
+        let c1 = r.read_composer_head("c1").unwrap().unwrap();
+        assert_eq!(c1.name.as_deref(), Some("T"));
+    }
+
+    #[test]
+    fn no_table_and_no_blob_is_empty() {
+        let f = fixture_db("");
+        let r = DbReader::open(f.path()).unwrap();
+        assert!(r.list_composer_ids().unwrap().is_empty());
+    }
 
     #[test]
     fn opens_and_lists_composers() {
@@ -399,6 +637,47 @@ pub(crate) mod tests {
         // Both before + after blobs cached.
         assert_eq!(s.content_blobs.len(), 2);
         assert_eq!(s.content_blob("ABC"), Some("fn main() {}"));
+    }
+
+    #[test]
+    fn load_session_reads_the_model_history_blobs_and_its_system_text() {
+        use sha2::{Digest, Sha256};
+        let body = r#"{"role":"system","content":"be terse"}"#;
+        let user = r#"{"role":"user","content":[{"type":"text","text":"hello"}]}"#;
+        let (mut proto, mut rows) = (Vec::new(), Vec::new());
+        for b in [body, user] {
+            let digest: [u8; 32] = Sha256::digest(b.as_bytes()).into();
+            crate::proto::put_bytes(&mut proto, 1, &digest);
+            rows.push(format!(
+                "('{AGENT_BLOB_PREFIX}{}', '{b}')",
+                crate::project::hex_lower(&digest)
+            ));
+        }
+        let hash = crate::project::hex_lower(&Sha256::digest(body.as_bytes()));
+        let state = format!("~{}", crate::project::base64_std(&proto));
+        let f = fixture_db(&format!(
+            "{BASIC_FIXTURE}
+            UPDATE cursorDiskKV SET value = json_set(value, '$.conversationState', '{state}')
+              WHERE key = 'composerData:c1';
+            INSERT INTO cursorDiskKV (key, value) VALUES {};",
+            rows.join(", ")
+        ));
+        let s = DbReader::open(f.path())
+            .unwrap()
+            .load_session("c1")
+            .unwrap();
+        assert_eq!(s.agent_blobs.len(), 2);
+        assert_eq!(s.agent_blobs.get(&hash).map(String::as_str), Some(body));
+        let view = crate::session_to_view(&s);
+        assert_eq!(
+            view.turns().next().unwrap().role,
+            toolpath_convo::Role::System
+        );
+        assert_eq!(view.turns().next().unwrap().text, "be terse");
+        assert_eq!(
+            view.turns().nth(1).unwrap().parent_id.as_deref(),
+            Some(view.turns().next().unwrap().id.as_str())
+        );
     }
 
     #[test]

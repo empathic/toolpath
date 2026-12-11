@@ -101,10 +101,19 @@ impl PathResolver {
     ///   (resolved without walking the tree — the stem's date names its
     ///   `YYYY/MM/DD` bucket)
     /// - A bare session UUID (suffix match): `019dabc6-8fef-7681-a054-b5bb75fcb97d`
+    ///   (a UUIDv7 is looked for first in the buckets of the day it was made
+    ///   and the day either side, then by walking the tree)
     /// - A short UUID prefix: `019dabc6` (resolves if unique)
     pub fn find_rollout_file(&self, session_id: &str) -> Result<PathBuf> {
         if let Some(direct) = self.rollout_file_for_stem(session_id)? {
             return Ok(direct);
+        }
+        if let Some(day) = uuid_v7_day(session_id)
+            && let [found] = self
+                .rollout_files_in_days(&[day], ends_with_id(session_id))?
+                .as_slice()
+        {
+            return Ok(found.clone());
         }
         let all = self.list_rollout_files()?;
         // Exact filename stem match first.
@@ -134,6 +143,77 @@ impl PathResolver {
                 matches.len()
             ))),
         }
+    }
+
+    /// Look for the rollout of `session_id` only where a rollout written
+    /// from now on lands: the date bucket of today and, for a full session
+    /// UUID, of the id's own time (a UUIDv7 carries the time it was made),
+    /// each with the day either side, since Codex names buckets by local
+    /// date. A full filename stem is looked up at its own path; a partial
+    /// id matches the stems in today's buckets that contain it, and is
+    /// found only when exactly one does. Lists at most six directories and
+    /// walks nothing; `None` when it is not there. A watcher waiting for a
+    /// session's file asks this after its first poll's walk.
+    pub fn find_recent_rollout_file(&self, session_id: &str) -> Result<Option<PathBuf>> {
+        if let Some(direct) = self.rollout_file_for_stem(session_id)? {
+            return Ok(Some(direct));
+        }
+        let today = chrono::Utc::now().date_naive();
+        if !is_uuid_shape(session_id) {
+            let found = self.rollout_files_in_days(&[today], |stem| stem.contains(session_id))?;
+            return Ok(match found.as_slice() {
+                [found] => Some(found.clone()),
+                _ => None,
+            });
+        }
+        let mut days = vec![today];
+        days.extend(uuid_v7_day(session_id));
+        match self
+            .rollout_files_in_days(&days, ends_with_id(session_id))?
+            .as_slice()
+        {
+            [] => Ok(None),
+            [found] => Ok(Some(found.clone())),
+            // More than one file with the id (`p export codex --project` can
+            // write one beside Codex's own): the walk says it is ambiguous.
+            _ => self.find_rollout_file(session_id).map(Some),
+        }
+    }
+
+    /// The rollouts whose stems `matches`, in the date buckets of `days`
+    /// and the day either side of each.
+    fn rollout_files_in_days(
+        &self,
+        days: &[chrono::NaiveDate],
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<Vec<PathBuf>> {
+        let root = self.sessions_root()?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut found = Vec::new();
+        for day in days {
+            for d in [day.pred_opt(), Some(*day), day.succ_opt()]
+                .into_iter()
+                .flatten()
+            {
+                if !seen.insert(d) {
+                    continue;
+                }
+                let dir = root.join(d.format("%Y/%m/%d").to_string());
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".jsonl"))
+                        && stem.starts_with("rollout-")
+                        && matches(stem)
+                    {
+                        found.push(entry.path());
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Direct lookup for a full filename stem: `rollout-<YYYY-MM-DD>T…`
@@ -211,6 +291,24 @@ fn is_uuid_shape(s: &str) -> bool {
         }
     }
     true
+}
+
+/// The UTC day a UUIDv7 was made on: its first 48 bits are Unix
+/// milliseconds. `None` for any other id.
+/// Whether a rollout stem ends with the full session UUID `id`.
+fn ends_with_id(id: &str) -> impl Fn(&str) -> bool + '_ {
+    move |stem| {
+        stem.strip_suffix(id)
+            .is_some_and(|rest| rest.ends_with('-'))
+    }
+}
+
+fn uuid_v7_day(id: &str) -> Option<chrono::NaiveDate> {
+    if !is_uuid_shape(id) || id.as_bytes()[14] != b'7' {
+        return None;
+    }
+    let ms = i64::from_str_radix(&format!("{}{}", &id[..8], &id[9..13]), 16).ok()?;
+    Some(chrono::DateTime::from_timestamp_millis(ms)?.date_naive())
 }
 
 /// Recursively collect `rollout-*.jsonl` files under `root`.
@@ -381,6 +479,59 @@ mod tests {
         fs::write(day.join(format!("{}.jsonl", stem)), "{}").unwrap();
         let p = r.find_rollout_file(stem).unwrap();
         assert_eq!(p.file_stem().unwrap(), stem);
+    }
+
+    #[test]
+    fn a_v7_uuid_is_found_in_its_own_day_without_a_walk() {
+        let (_t, r) = setup();
+        // 0x019dabc68fef ms is 2026-04-20T16:43:30Z; the bucket is the
+        // local day, which may be the next.
+        let id = "019dabc6-8fef-7681-a054-b5bb75fcb97d";
+        assert_eq!(uuid_v7_day(id).unwrap().to_string(), "2026-04-20");
+        assert_eq!(uuid_v7_day("019dabc6"), None);
+        assert_eq!(
+            uuid_v7_day("019dabc6-8fef-4681-a054-b5bb75fcb97d"),
+            None,
+            "a v4 carries no time"
+        );
+        let day = r.sessions_root().unwrap().join("2026/04/21");
+        fs::create_dir_all(&day).unwrap();
+        let file = day.join(format!("rollout-2026-04-21T00-43-30-{id}.jsonl"));
+        fs::write(&file, "").unwrap();
+        assert_eq!(r.find_recent_rollout_file(id).unwrap(), Some(file.clone()));
+        assert_eq!(r.find_rollout_file(id).unwrap(), file);
+        // A partial id is looked for in today's buckets only.
+        assert_eq!(r.find_recent_rollout_file("019dabc6").unwrap(), None);
+    }
+
+    #[test]
+    fn two_files_with_one_id_in_adjacent_days_are_ambiguous() {
+        let (_t, r) = setup();
+        let id = "019dabc6-8fef-7681-a054-b5bb75fcb97d";
+        for (dir, stem) in [
+            ("2026/04/20", "rollout-2026-04-20T16-43-30"),
+            ("2026/04/21", "rollout-2026-04-21T00-43-30"),
+        ] {
+            let day = r.sessions_root().unwrap().join(dir);
+            fs::create_dir_all(&day).unwrap();
+            fs::write(day.join(format!("{stem}-{id}.jsonl")), "").unwrap();
+        }
+        let ambiguous =
+            |e: ConvoError| matches!(e, ConvoError::SessionNotFound(m) if m.contains("ambiguous"));
+        assert!(ambiguous(r.find_rollout_file(id).unwrap_err()));
+        assert!(ambiguous(r.find_recent_rollout_file(id).unwrap_err()));
+    }
+
+    #[test]
+    fn a_recent_lookup_does_not_find_a_file_in_another_bucket() {
+        let (_t, r) = setup();
+        let id = "019dabc6-8fef-7681-a054-b5bb75fcb97d";
+        let day = r.sessions_root().unwrap().join("2025/01/01");
+        fs::create_dir_all(&day).unwrap();
+        let file = day.join(format!("rollout-2025-01-01T00-00-00-{id}.jsonl"));
+        fs::write(&file, "").unwrap();
+        assert_eq!(r.find_recent_rollout_file(id).unwrap(), None);
+        assert_eq!(r.find_rollout_file(id).unwrap(), file, "the walk finds it");
     }
 
     #[test]

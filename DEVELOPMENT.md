@@ -35,6 +35,7 @@ The `examples` gate validates every document under `examples/` with
 ## Other recipes
 
 ```bash
+just install              # install the path CLI from this checkout
 just site                 # site dev server (eleventy + wasm watcher)
 just refresh-openapi      # re-fetch the Pathbase OpenAPI spec into pathbase-client
 just test-pathbase-live   # live smoke test against a Pathbase deployment

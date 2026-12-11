@@ -5,7 +5,10 @@ consumed by `toolpath-pi`. Pi calls itself a terminal coding agent and
 writes sessions as JSONL files. This doc captures the format observed
 in real Pi sessions plus the schema as defined in
 `crates/toolpath-pi/src/types.rs`. Treat it as observed behaviour as
-of **2026-04-27** (format version 3).
+of **2026-04-27** (format version 3). The baseline's recording
+(`test-fixtures/pi/convo.jsonl`, format version 3) does not record the
+pi version that wrote it; every field it carries is generated in
+[observed/pi.md](observed/pi.md).
 
 ## Storage root
 
@@ -184,6 +187,19 @@ Names are case-insensitive on classification; canonical native names
 emitted by `toolpath-pi::provider::native_name` are lowercase
 (`bash`, `read`, `edit`, etc.).
 
+
+### Background work
+
+Pi's own tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`)
+all finish before their `toolResult` is written: `bash` waits for the
+shell and kills the process group it leaves behind. Pi has no delegation
+or background tool of its own. Extensions can register any tool, though,
+and the session file does not say whether one left work running (the
+subagent extension in Pi's examples runs its agents to completion inside
+the call). `toolpath-pi` therefore fills no `ToolInvocation.background`
+and reports `reports_background_work() == false`: a call with a result
+says nothing either way.
+
 ## Session resolution
 
 `path p import pi --session <id>` resolves `<id>` against:
@@ -218,6 +234,39 @@ constraint; Pi reads any `*.jsonl` file in the project directory.
    `/foo-bar/baz` encodes the same as `/foo/bar/baz`. Pi accepts the
    ambiguity; round-tripping a session with such a cwd may land it in
    a different project directory than it came from.
+
+## Watching a session
+
+`toolpath_pi::ConversationWatcher` (project + session id) follows one
+session file as it grows. Pi appends one line per entry, so each poll
+reads only the bytes past the last one it read: complete lines only (a
+line still being written waits for the next poll), checked against the
+session header so that a rewrite (Pi rewrites the whole file when it
+migrates an older version, which changes the header's `version`) or a
+file that shrank is read again from its start, and a turn the rewritten
+file no longer has is sent as `TurnRemoved` (transiently, when a poll
+catches Pi mid-rewrite: the next poll sends the turns again). The header
+is told by its `id`, `version` and `timestamp`; a rewrite that keeps all
+three and is no shorter is not told from an append (Pi is not known to
+write one; pinned by a test). A line that is not JSON (one
+a crash tore, which Pi ends with a newline when it reopens the session)
+is skipped with a warning, by the watcher and a whole read alike, as Pi
+skips it. A poll costs one `stat`, a read of the header line and the
+parse of the new lines; the directory is scanned for the file only until
+it is found, by file name first and only then by each file's header (Pi
+creates the file once the session holds its first user or assistant
+message, `_hasConversation`, so a session not written yet polls as
+empty).
+
+The watcher runs the same per-entry fold as a whole read
+(`provider::Fold`), so a consumer that replaces its turns by id ends up
+with the turns `load_conversation` gives. It holds a turn while a call
+on it has no result, and after that until the next user turn, and sends
+a `TurnUpdated` when a result's entry is read (a second result for the
+same call too, as a whole read takes it); a result written before its
+call waits for the call. A second result written after the next user
+turn is not reported (Pi writes one result per call). Model changes, thinking-level changes and labels arrive as
+`Progress` events (`kind` = the entry type, `data.pi` = the entry).
 
 ## References
 

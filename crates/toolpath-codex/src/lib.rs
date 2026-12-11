@@ -18,7 +18,9 @@ pub use types::{
     TokenCountEvent, TokenCountInfo, TokenUsage, TurnContext,
 };
 
+pub(crate) mod background;
 pub mod provider;
+pub mod watcher;
 pub use provider::{CodexConvo, to_turn, to_view, tool_category};
 
 pub mod derive;

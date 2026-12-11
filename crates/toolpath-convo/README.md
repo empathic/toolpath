@@ -101,9 +101,47 @@ let writes: Vec<_> = turn.tool_uses.iter()
     .collect();
 ```
 
+## Background work
+
+Some harnesses answer a call at once with a receipt and carry on with the
+work out of the model's sight: a subagent launched in the background, a
+shell command left running. `ToolInvocation.background` records that work
+on the call that started it, `BackgroundWork { id, kind, label, started_at,
+finished }`, and fills in `finished` (when, how, and the harness's summary)
+once the transcript records the end. `kind` is `Delegation` for a subagent
+and `Task` for anything else.
+
+```rust,ignore
+let running: Vec<_> = view.running_background_work().collect();
+let subagents = running.iter()
+    .filter(|(_, work)| work.kind == BackgroundKind::Delegation)
+    .count();
+```
+
+Running means no end recorded. A transcript cannot say whether the
+process that ran the work is alive, so work launched by a process that
+has since ended reads as running for ever: a consumer that knows when the
+current process began drops work `started_before` it. A provider whose
+`reports_background_work()` is `false` leaves `background` at `None`
+everywhere, which then says nothing; for one that reports it, `None` on a
+call with a result means the call launched nothing. A watcher that
+reports it delivers a launch and an end as a `TurnUpdated` of the turn
+whose call started the work.
+
+Some harnesses write a launch but not always its end (only under a
+setting, or only if the model asks after the work).
+`BackgroundWork::end_recording` says which: `Recorded` (the default) or
+`Unknown`. Read `state()`: `Running` (no end, and ends
+are recorded), `Ended(finish)`, or `Unknown` (no end, and the transcript
+may never show one). Show `Unknown` work as "launched, outcome unknown",
+scoped by `started_at`, or not at all; never read `is_running() == false`
+as ended. `running_background_work()` lists only `Running` work.
+
 ## Watching
 
-Dispatch on `WatcherEvent` with `match` — three variants, exhaustive:
+Dispatch on `WatcherEvent` with `match` — four variants, exhaustive. A
+consumer that adds on `Turn`, replaces by id on `TurnUpdated` and drops
+by id on `TurnRemoved` holds the turns a whole read gives:
 
 ```rust,ignore
 use toolpath_convo::{ConversationWatcher, WatcherEvent};
@@ -112,6 +150,7 @@ for event in watcher.poll()? {
     match &event {
         WatcherEvent::Turn(turn) => ui.add_turn(turn),
         WatcherEvent::TurnUpdated(turn) => ui.replace_turn(turn),
+        WatcherEvent::TurnRemoved(id) => ui.remove_turn(id),
         WatcherEvent::Progress { kind, data } => ui.show_progress(kind, data),
     }
 }
