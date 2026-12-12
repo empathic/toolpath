@@ -16,12 +16,12 @@ members = [
     "crates/toolpath-pi",
     "crates/pathbase-client",
     "crates/path-cli",
+    "crates/xtask",
     "crates/toolpath-golden",
     "crates/toolpath-goldens",
     "crates/toolpath-webmock",
     "crates/toolpath-model",
     "crates/toolpath-harness-mock",
-    "crates/xtask",
     "crates/toolpath-agents",
 ]
 exclude = ["crates/toolpath-cli"]
