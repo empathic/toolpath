@@ -1,0 +1,214 @@
+[fridge]
+never = ["pr/**", ".qual", "crates/path-cli/src/.qual", "crates/path-cli/src/projection/.qual", "crates/pathbase-client/.qual", "crates/toolpath-claude/.qual", "crates/toolpath-claude/src/.qual", "crates/toolpath-codex/.qual", "crates/toolpath-codex/src/.qual", "crates/toolpath-convo/.qual", "crates/toolpath-convo/src/.qual", "crates/toolpath-copilot/.qual", "crates/toolpath-copilot/src/.qual", "crates/toolpath-cursor/.qual", "crates/toolpath-cursor/src/.qual", "crates/toolpath-dot/.qual", "crates/toolpath-gemini/.qual", "crates/toolpath-gemini/src/.qual", "crates/toolpath-git/.qual", "crates/toolpath-github/.qual", "crates/toolpath-md/.qual", "crates/toolpath-opencode/.qual", "crates/toolpath-pi/.qual", "crates/toolpath-pi/src/.qual", "crates/toolpath-webmock/cassettes/.qual", "crates/toolpath-webmock/src/.qual", "crates/toolpath/.qual", "crates/toolpath/src/.qual", "docs/agents/formats/.qual", "examples/.qual", "site/.qual", "site/kinds/.qual", "site/kinds/agent-coding-session/v1.1.0/.qual", "site/pages/.qual", "CLAUDE.md~qualifier", "cake/live/**"]
+take = ["cake/live/**", "demo/13-15-utc-run-sheet.sh", "demo/show-multi-fixture.txt", "demo/show-plain-fixture.txt", "demo/show-tool-fixture.txt", ".cargo/config.toml", ".github/workflows/replay.yml", ".gitignore", ".qual", "CHANGELOG.md", "ci/act.lock", "ci/squid.conf", "crates/path-cli/src/agents.rs", "crates/path-cli/src/cmd_develop.rs", "crates/path-cli/src/projection/.qual", "crates/path-cli/tests/cli_surface.rs", "crates/path-cli/tests/codex_home_copy.rs", "crates/path-cli/tests/core_types.rs", "crates/path-cli/tests/examples_generated.rs", "crates/path-cli/tests/integration.rs", "crates/path-cli/tests/query_every_session.rs", "crates/path-cli/tests/query.rs", "crates/path-cli/tests/resume.rs", "crates/path-cli/tests/snapshots/behaviour@auth-status.snap", "crates/path-cli/tests/snapshots/behaviour@kind.snap", "crates/path-cli/tests/snapshots/behaviour@p-import-git.snap", "crates/path-cli/tests/snapshots/behaviour@p-merge.snap", "crates/path-cli/tests/snapshots/behaviour@p-render-dot.snap", "crates/path-cli/tests/snapshots/behaviour@p-track.snap", "crates/path-cli/tests/snapshots/behaviour@p-validate.snap", "crates/path-cli/tests/snapshots/behaviour@per-harness.snap", "crates/path-cli/tests/snapshots/behaviour@query-exploration.snap", "crates/path-cli/tests/snapshots/behaviour@writers-and-cache.snap", "crates/path-cli/tests/snapshots/cli_page_vs_binary.snap", "crates/path-cli/tests/snapshots/codex_home_copy__rollout_path.snap", "crates/path-cli/tests/snapshots/core_types__core_types@dag.snap", "crates/path-cli/tests/snapshots/core_types__core_types@validate.snap", "crates/path-cli/tests/snapshots/help@auth.snap", "crates/path-cli/tests/snapshots/help@config.snap", "crates/path-cli/tests/snapshots/help@d.snap", "crates/path-cli/tests/snapshots/help@haiku.snap", "crates/path-cli/tests/snapshots/help@kind.snap", "crates/path-cli/tests/snapshots/help@p-cache.snap", "crates/path-cli/tests/snapshots/help@p-derive.snap", "crates/path-cli/tests/snapshots/help@p-export.snap", "crates/path-cli/tests/snapshots/help@p-import.snap", "crates/path-cli/tests/snapshots/help@p-incept.snap", "crates/path-cli/tests/snapshots/help@p-list.snap", "crates/path-cli/tests/snapshots/help@p-merge.snap", "crates/path-cli/tests/snapshots/help@p-project.snap", "crates/path-cli/tests/snapshots/help@p-query.snap", "crates/path-cli/tests/snapshots/help@p-render.snap", "crates/path-cli/tests/snapshots/help@p-track.snap", "crates/path-cli/tests/snapshots/help@p-validate.snap", "crates/path-cli/tests/snapshots/help@p.snap", "crates/path-cli/tests/snapshots/help@path.snap", "crates/path-cli/tests/snapshots/help@query.snap", "crates/path-cli/tests/snapshots/help@resume.snap", "crates/path-cli/tests/snapshots/help@share.snap", "crates/path-cli/tests/snapshots/help@show.snap", "crates/path-cli/tests/snapshots/query_every_session__query@cache-sync.snap", "crates/path-cli/tests/snapshots/query_every_session__query@site-example.snap", "crates/path-cli/tests/snapshots/render_md_snapshots__render_md_graph_01_release.snap", "crates/path-cli/tests/snapshots/render_md_snapshots__render_md_path_01_pr.snap", "crates/path-cli/tests/snapshots/render_md_snapshots__render_md_path_02_local_session.snap", "crates/pathbase-client/.qual", "crates/pathbase-client/Cargo.toml", "crates/toolpath-claude/.qual", "crates/toolpath-cli/Cargo.toml", "crates/toolpath-codex/.qual", "crates/toolpath-convo/.qual", "crates/toolpath-convo/src/.qual", "crates/toolpath-copilot/.qual", "crates/toolpath-cursor/.qual", "crates/toolpath-cursor/src/.qual", "crates/toolpath-dot/.qual", "crates/toolpath-dot/Cargo.toml", "crates/toolpath-gemini/.qual", "crates/toolpath-gemini/src/.qual", "crates/toolpath-git/.qual", "crates/toolpath-git/Cargo.toml", "crates/toolpath-git/tests/snapshots/vcs@mapping.snap", "crates/toolpath-git/tests/vcs_mapping.rs", "crates/toolpath-github/.qual", "crates/toolpath-github/Cargo.toml", "crates/toolpath-harness-mock/Cargo.toml", "crates/toolpath-harness-mock/src/claude.rs", "crates/toolpath-harness-mock/src/lib.rs", "crates/toolpath-harness-mock/tests/claude.rs", "crates/toolpath-md/.qual", "crates/toolpath-md/Cargo.toml", "crates/toolpath-model/Cargo.toml", "crates/toolpath-model/src/lib.rs", "crates/toolpath-model/src/main.rs", "crates/toolpath-model/tests/claims.rs", "crates/toolpath-model/tests/model.rs", "crates/toolpath-opencode/.qual", "crates/toolpath-pi/.qual", "crates/toolpath-pi/src/.qual", "crates/toolpath-webmock/cassettes/.qual", "crates/toolpath-webmock/cassettes/claude/**", "crates/toolpath-webmock/cassettes/codex/**", "crates/toolpath-webmock/cassettes/copilot/**", "crates/toolpath-webmock/cassettes/gemini/**", "crates/toolpath-webmock/cassettes/opencode/**", "crates/toolpath-webmock/cassettes/pi/**", "crates/toolpath-webmock/cassettes/README.md", "crates/toolpath-webmock/tests/replay_agents.rs", "crates/toolpath-webmock/tests/secret_headers.rs", "crates/toolpath-webmock/tests/tls.rs", "crates/toolpath/.qual", "crates/toolpath/Cargo.toml", "crates/toolpath/src/.qual", "crates/toolpath/src/lib.rs", "crates/toolpath/src/sign.rs", "crates/toolpath/tests/jcs-vectors/input/arrays.json", "crates/toolpath/tests/jcs-vectors/input/french.json", "crates/toolpath/tests/jcs-vectors/input/structures.json", "crates/toolpath/tests/jcs-vectors/input/unicode.json", "crates/toolpath/tests/jcs-vectors/input/values.json", "crates/toolpath/tests/jcs-vectors/input/weird.json", "crates/toolpath/tests/jcs-vectors/LICENSE", "crates/toolpath/tests/jcs-vectors/output/arrays.json", "crates/toolpath/tests/jcs-vectors/output/french.json", "crates/toolpath/tests/jcs-vectors/output/structures.json", "crates/toolpath/tests/jcs-vectors/output/unicode.json", "crates/toolpath/tests/jcs-vectors/output/values.json", "crates/toolpath/tests/jcs-vectors/output/weird.json", "crates/toolpath/tests/jcs-vectors/SOURCE.md", "crates/toolpath/tests/jcs.rs", "crates/toolpath/tests/signatures.rs", "DEVELOPMENT.md", "docs/agents/feature-elicit-extended.md", "docs/agents/feature-elicit-extended.prompt.txt", "docs/agents/formats/.qual", "docs/agents/formats/README.md#236440536f54", "docs/agents/formats/README.md#cbb4fe52c1ae", "docs/agents/SUPPORT.md", "docs/agents/support.toml", "docs/baseline/compacted-resume.md", "docs/baseline/compaction.md", "docs/baseline/deletion-sensitivity.md", "docs/baseline/pinning.md", "docs/baseline/resume-results.md", "docs/findings.md", "docs/ideas/2026-07-25-toolpath-capture-gaps-and-checkpoint.md", "docs/mock-harness.md", "docs/model/claims.json", "docs/model/feedback/goldens-demo.threads.json", "docs/model/model.json", "docs/model/model.schema.json", "docs/model/README.md", "docs/shipped-fidelity-bugs.md", "docs/webmock-prior-art.md", "examples/.qual", "examples/graph-01-release.json", "examples/path-01-pr.path.json", "examples/path-01-pr.path.jsonl", "examples/path-02-local-session.path.json", "examples/path-02-local-session.path.jsonl", "examples/README.md", "examples/step-01-minimal.json", "FAQ.md", "flake.lock", "flake.nix", "justfile", "modules/toolpath.nix", "notes/agent-sandbox-landscape.md", "pr/**", "scripts/gen-examples.sh", "scripts/replay-cells.sh", "scripts/test-quickstart.sh", "test-fixtures/codex/state_5-threads-0.162.1.sql", "CLAUDE.md#1a0605892420", ".gitattributes:+1", "Cargo.lock", "Cargo.toml#72879450f801", "crates/path-cli/Cargo.toml#0b9142c7938d", "crates/path-cli/tests/cli_surface.rs#d1f7ac8ce18b", "docs/agents/formats/README.md#f8193e3f5e33"]
+why = "HOLD.md: not in any PR"
+
+[meta]
+base = "origin/main"
+head_prefix = ""
+trunk = "main"
+
+[[slice]]
+draft = true
+id = "pr/12-goldens-all-harnesses"
+base = "main"
+outcome = "Goldens cover all seven agents"
+prose = """
+## Why
+toolpath.net lists seven harnesses as Read and Write; the insta goldens pinned four. The kind spec (agent-coding-session v1.1.0) states an accounting contract (usage on exactly one step per group, Σ steps = session totals) that no test asserted, which is how `breakdowns` was lost silently; and `path p validate` was never run over the goldens' documents.
+
+## What changes
+- `Agent` has seven variants. Fixture-backed sets read `test-fixtures/<agent>/convo.*` directly (one fixture location; `goldens/` keeps only the live capture and the derived compacted set). 9 sets × 6 targets: 54 projections and 54 round trips, every pair compared. Cursor's projection is pinned with sorted keys (its flattened extra maps reorder per run).
+- `validate@<set>`: base schema plus the bundled kind schemas over each document and every round trip. All valid.
+- The accounting invariant, asserted per set with the differing field named: per-step usage (four counters and breakdowns, class by class) equals the IR total from the provider and the total extracted back. Holds for six sets; three real gaps are pinned as known defects: copilot (input and cache totals exist only on `session.shutdown`, which has no step), gemini and opencode (their provider-side `sum_usage`/`accumulate_total` drop per-turn breakdowns, the twin of `c65a6b6`).
+- Five drifted qualifier anchors re-recorded; four new concerns for the gaps above.
+- The cursor and gemini sets in `tests/goldens.rs`, with every snapshot they make.
+- The whole-set tests: `classification.rs` and the `docs/baseline/classification.md` / `unexplained.md` tables it regenerates (91 recording × target pairs), `formats.rs`, `kind_v1_2_0.rs`, `share_body.rs`, `transforms_schema.rs`, with the `formats@` and `validate_transforms@` snapshots they make.
+- The opencode and opencode-forced `ir`, `document` and `shed` snapshots record file paths relative to the project, as the opencode adapter has since #390; the ones #362 landed still hold the absolute temp paths of the machine that captured them.
+- `.gitattributes`: `*.snap` files are marked generated, so GitHub folds them in review."""
+take = [".gitattributes:+2", "crates/toolpath-goldens/**", "crates/toolpath-goldens/tests/goldens.rs:+69-70", "crates/toolpath-goldens/snapshots/formats@claude-compacted.snap", "crates/toolpath-goldens/snapshots/formats@claude-forced.snap", "crates/toolpath-goldens/snapshots/formats@claude-session.snap", "crates/toolpath-goldens/snapshots/formats@claude.snap", "crates/toolpath-goldens/snapshots/formats@codex-forced.snap", "crates/toolpath-goldens/snapshots/formats@codex.snap", "crates/toolpath-goldens/snapshots/formats@copilot.snap", "crates/toolpath-goldens/snapshots/formats@cursor.snap", "crates/toolpath-goldens/snapshots/formats@examples.snap", "crates/toolpath-goldens/snapshots/formats@gemini.snap", "crates/toolpath-goldens/snapshots/formats@opencode-forced.snap", "crates/toolpath-goldens/snapshots/formats@opencode.snap", "crates/toolpath-goldens/snapshots/formats@pi-forced.snap", "crates/toolpath-goldens/snapshots/formats@pi.snap", "crates/toolpath-goldens/snapshots/projection@cursor@cursor-agent.snap", "crates/toolpath-goldens/snapshots/projection@gemini@cursor-agent.snap", "crates/toolpath-goldens/snapshots/round_trip@cursor@cursor-agent.snap", "crates/toolpath-goldens/snapshots/round_trip@gemini@cursor-agent.snap", "crates/toolpath-goldens/snapshots/twice_around@cursor@claude.snap", "crates/toolpath-goldens/snapshots/twice_around@cursor@codex.snap", "crates/toolpath-goldens/snapshots/twice_around@cursor@copilot.snap", "crates/toolpath-goldens/snapshots/twice_around@cursor@cursor-agent.snap", "crates/toolpath-goldens/snapshots/twice_around@cursor@gemini.snap", "crates/toolpath-goldens/snapshots/twice_around@cursor@opencode.snap", "crates/toolpath-goldens/snapshots/twice_around@cursor@pi.snap", "crates/toolpath-goldens/snapshots/twice_around@gemini@claude.snap", "crates/toolpath-goldens/snapshots/twice_around@gemini@codex.snap", "crates/toolpath-goldens/snapshots/twice_around@gemini@copilot.snap", "crates/toolpath-goldens/snapshots/twice_around@gemini@cursor-agent.snap", "crates/toolpath-goldens/snapshots/twice_around@gemini@cursor.snap", "crates/toolpath-goldens/snapshots/twice_around@gemini@opencode.snap", "crates/toolpath-goldens/snapshots/twice_around@gemini@pi.snap", "crates/toolpath-goldens/snapshots/validate_transforms@claude-compacted.snap", "crates/toolpath-goldens/snapshots/validate_transforms@claude-forced.snap", "crates/toolpath-goldens/snapshots/validate_transforms@claude-session.snap", "crates/toolpath-goldens/snapshots/validate_transforms@claude.snap", "crates/toolpath-goldens/snapshots/validate_transforms@codex-forced.snap", "crates/toolpath-goldens/snapshots/validate_transforms@codex.snap", "crates/toolpath-goldens/snapshots/validate_transforms@copilot.snap", "crates/toolpath-goldens/snapshots/validate_transforms@cursor.snap", "crates/toolpath-goldens/snapshots/validate_transforms@gemini.snap", "crates/toolpath-goldens/snapshots/validate_transforms@opencode-forced.snap", "crates/toolpath-goldens/snapshots/validate_transforms@opencode.snap", "crates/toolpath-goldens/snapshots/validate_transforms@pi-forced.snap", "crates/toolpath-goldens/snapshots/validate_transforms@pi.snap", "crates/toolpath-goldens/snapshots/validate_transforms@writers.snap", "crates/toolpath-goldens/snapshots/document@cursor.snap", "crates/toolpath-goldens/snapshots/document@gemini.snap", "crates/toolpath-goldens/snapshots/ir@cursor.snap", "crates/toolpath-goldens/snapshots/ir@gemini.snap", "crates/toolpath-goldens/snapshots/known_defects@cursor.snap", "crates/toolpath-goldens/snapshots/known_defects@gemini.snap", "crates/toolpath-goldens/snapshots/projection@cursor@claude.snap", "crates/toolpath-goldens/snapshots/projection@cursor@codex.snap", "crates/toolpath-goldens/snapshots/projection@cursor@copilot.snap", "crates/toolpath-goldens/snapshots/projection@cursor@gemini.snap", "crates/toolpath-goldens/snapshots/projection@cursor@opencode.snap", "crates/toolpath-goldens/snapshots/projection@cursor@pi.snap", "crates/toolpath-goldens/snapshots/projection@gemini@claude.snap", "crates/toolpath-goldens/snapshots/projection@gemini@codex.snap", "crates/toolpath-goldens/snapshots/projection@gemini@copilot.snap", "crates/toolpath-goldens/snapshots/projection@gemini@cursor.snap", "crates/toolpath-goldens/snapshots/projection@gemini@opencode.snap", "crates/toolpath-goldens/snapshots/projection@gemini@pi.snap", "crates/toolpath-goldens/snapshots/round_trip@cursor@claude.snap", "crates/toolpath-goldens/snapshots/round_trip@cursor@codex.snap", "crates/toolpath-goldens/snapshots/round_trip@cursor@copilot.snap", "crates/toolpath-goldens/snapshots/round_trip@cursor@gemini.snap", "crates/toolpath-goldens/snapshots/round_trip@cursor@opencode.snap", "crates/toolpath-goldens/snapshots/round_trip@cursor@pi.snap", "crates/toolpath-goldens/snapshots/round_trip@gemini@claude.snap", "crates/toolpath-goldens/snapshots/round_trip@gemini@codex.snap", "crates/toolpath-goldens/snapshots/round_trip@gemini@copilot.snap", "crates/toolpath-goldens/snapshots/round_trip@gemini@cursor.snap", "crates/toolpath-goldens/snapshots/round_trip@gemini@opencode.snap", "crates/toolpath-goldens/snapshots/round_trip@gemini@pi.snap", "crates/toolpath-goldens/snapshots/shed@cursor.snap", "crates/toolpath-goldens/snapshots/shed@gemini.snap", "crates/toolpath-goldens/snapshots/validate@cursor.snap", "crates/toolpath-goldens/snapshots/validate@gemini.snap", "crates/toolpath-goldens/tests/formats.rs#9c28be53062e", "crates/toolpath-goldens/tests/kind_v1_2_0.rs#2c2446c631ae", "crates/toolpath-goldens/tests/share_body.rs#072ebfc4f9a7", "crates/toolpath-goldens/tests/transforms_schema.rs#261030e6182e", "crates/toolpath-goldens/tests/classification.rs#10f128385d01", "docs/baseline/classification.md#c26163f952df", "docs/baseline/unexplained.md#893ebd5aac1b", "crates/toolpath-goldens/tests/regressions.rs", "crates/toolpath-goldens/tests/twice_around.rs", "crates/toolpath-goldens/tests/schemas.rs", "crates/toolpath-goldens/fixtures/twice-around.json"]
+title = "test(goldens): cover all seven harnesses, pin schema validation, assert the accounting contract"
+
+[[slice]]
+draft = true
+id = "pr/119-verify-quickstart"
+outcome = "RFC signatures verify; quickstart runs clean"
+prose = """
+## Why
+`scripts/quality_gates.sh`'s `test`, `clippy` and `doc` gates build `--features toolpath/verify`,
+and pr/118 adds a `quickstart` gate; both the `verify` feature and `scripts/test-quickstart.sh`
+were still fridge-held, so every slice below this one that ran those gates locally did so without
+them, and pr/118/pr/120 could not go green. This slice serves the two together because `cake
+deps` has `quickstart` (a `path` binary smoke test) and `verify` (RFC signature code) depending on
+nothing but what's already below them; neither depends on the other or on anything pr/118 adds.
+
+## What changes
+- `crates/toolpath`: a `verify` feature (`dep:ryu-js, dep:sha2, dep:ssh-key`, off by default),
+  `sign.rs` — RFC.md's "Signature Algorithm"/"Verification Algorithm" as pure functions: `jcs`
+  (RFC 8785 canonical form), `step_author_input`/`path_author_input`/`path_reviewer_input` (the
+  three canonical inputs "What Gets Signed" defines) and `digest` (SHA-256); `verify_step_signature`
+  / `verify_path_signatures` check an `ssh` (Ed25519/SSHSIG) signature against a resolved key's
+  fingerprint — no key material is read from the document itself. `gpg`/`sigstore` keys are refused
+  (`VerifyError::UnsupportedKeyType`). Re-exported at `toolpath::v1::sign` behind the feature.
+  `Cargo.toml` also adds `rust-version.workspace = true` and `exclude = ["**/.qual"]` (qualifier
+  housekeeping; the crate carries no `.qual` file either way).
+- `tests/jcs.rs`: RFC 8785's reference vectors (`tests/jcs-vectors/`, cyberphone/json-canonicalization)
+  canonicalize byte for byte; `tests/signatures.rs`: a signed step and path verify, a step's `meta`
+  is not itself signed, a tampered change fails verification, and the unsupported-key-type refusal.
+- `scripts/test-quickstart.sh`: the toolpath.net quick start (site/index.md), step by step, in a
+  throwaway HOME, no network — `curl … install.sh | bash`, `cargo install path-cli`, the install
+  script's platform table and its refusal of a tampered tarball, `path p cache sync` over seven
+  harnesses, `path query`, `path share` (anonymous upload), `path resume <pathbase URL> --harness
+  codex`, and the `/path:share` / `/path:query` Claude Code plugin commands through `ensure-path.sh`.
+  Everything it drives (`scripts/install.sh`, the plugin, `site/index.md`, the harness fixtures) is
+  already below this slice; nothing here is new except the script."""
+proves = ["RFC 8785 reference vectors canonicalize byte for byte — crates/toolpath/tests/jcs.rs::rfc8785_reference_vectors", "A signed step and path verify — crates/toolpath/tests/signatures.rs::signed_step_and_path_verify", "A step's meta is not itself signed — crates/toolpath/tests/signatures.rs::step_meta_is_not_signed", "A tampered change fails verification — crates/toolpath/tests/signatures.rs::tampered_change_fails", "The quick start installs, syncs, queries, shares and resumes offline, end to end — scripts/test-quickstart.sh"]
+take = ["crates/toolpath/Cargo.toml#9e5a683c34e0", "crates/toolpath/Cargo.toml#b242841a6ab2", "crates/toolpath/Cargo.toml#0a9c4e98854f", "crates/toolpath/src/lib.rs#a2083fe6e054", "crates/toolpath/src/sign.rs#7b06d22545dd", "crates/toolpath/tests/jcs-vectors/LICENSE#211d31336a70", "crates/toolpath/tests/jcs-vectors/SOURCE.md#862ea658786e", "crates/toolpath/tests/jcs-vectors/input/arrays.json#2c3a5c869a37", "crates/toolpath/tests/jcs-vectors/input/french.json#477862b14e8d", "crates/toolpath/tests/jcs-vectors/input/structures.json#4032586d035d", "crates/toolpath/tests/jcs-vectors/input/unicode.json#48caa3219b3a", "crates/toolpath/tests/jcs-vectors/input/values.json#ffba78d2a688", "crates/toolpath/tests/jcs-vectors/input/weird.json#20b30fc5f47c", "crates/toolpath/tests/jcs-vectors/output/arrays.json#c9fd4ec638e4", "crates/toolpath/tests/jcs-vectors/output/french.json#89df15820f70", "crates/toolpath/tests/jcs-vectors/output/structures.json#ea1455fc04f3", "crates/toolpath/tests/jcs-vectors/output/unicode.json#ca68de4fb6ac", "crates/toolpath/tests/jcs-vectors/output/values.json#d95e8d35093d", "crates/toolpath/tests/jcs-vectors/output/weird.json#81217a1df607", "crates/toolpath/tests/jcs.rs#83127569d177", "crates/toolpath/tests/signatures.rs#d146b58209d2", "scripts/test-quickstart.sh#5f4b2d6c0f0b", "crates/toolpath/src/lib.rs#4791e8ecdd41"]
+title = "feat(toolpath): RFC signature verification (`verify` feature); test(quickstart): the toolpath.net quick start, offline end to end"
+
+[[slice]]
+draft = true
+id = "pr/120-ci-contract"
+outcome = "Each PR's checks prove its claims"
+prose = """
+## Why
+Run 38840304621 (#360) was green and said nothing about #360: two checks, `ci` (one 385 s "Quality gates" step, ~600 tests in
+one log) and `deploy` (a site preview). pr/118 splits the gates into named jobs; that says *which gate* broke, still not *what
+this PR claims and which test proves it*, nor whether the new tests prove the change at all (a new test that already passes
+without the change proves nothing). The goldens were one test, `goldens ... ok`, for every harness.
+
+## What changes
+- `cargo xtask contract` (crates/xtask/src/contract.rs): finds the PR record for the head branch (`pr/<branch>.md` in the tree,
+  else on `origin/wip/bdelanghe`, where the records live), reads its `## Proves` section (`- <claim> — <file>::<test>, …`),
+  runs each named test in the binary that holds that file, and writes claim → test → result to `$GITHUB_STEP_SUMMARY`. A claim
+  with no test, a missing test or a failing test fails the job. No PR, or no record: says so and passes.
+- `cargo xtask red-green` (same file): the tests the change adds (head `--list` minus base `--list`), green at the head; for a
+  new integration test (`tests/*.rs`), the base built with only that file taken from the head: red (fails or does not compile)
+  is the evidence; green there is flagged "proves nothing new" (warning). A new test inline in a changed source file is listed
+  as such (it cannot run without the change).
+- Both build with the features the tree's own test gate uses (read from `scripts/quality_gates.sh`), so an older base builds
+  as its CI did.
+- `scripts/quality_gates.sh`: gates `contract` and `redgreen`; `gates.yml`: matrix jobs `gates (contract)` and
+  `gates (red-green)` (history for red-green, the records fetched for contract, `PR_BASE_SHA` from the event, qualifier
+  installed for both since the goldens may be among the named tests).
+- `crates/path-cli/tests/goldens.rs`: one test per golden set (`goldens::claude`, `goldens::codex`, …) via `Goldens::check(Some(set))`,
+  plus `every_manifest_set_has_a_test` (fails when goldens/manifest.json gains or loses a set the list does not name).
+- `## Proves` backfilled for pr/01 (#359), pr/02 (#360), pr/06 (#361) from the tests their diffs add."""
+proves = ["A record's Proves section parses into claims and test refs; a claim may have none — crates/xtask/src/contract.rs::proves_section_parses_claims_tests_and_claims_without_tests", "The record is the head branch without its `pr/` prefix, never a path — crates/xtask/src/contract.rs::record_is_the_branch_without_its_pr_prefix_and_never_a_path", "A missing test, a failing test and a claim without tests each fail the contract — crates/xtask/src/contract.rs::contract_fails_on_a_missing_test_a_failing_test_and_a_claim_without_tests", "A test result matches by full path or last segment only — crates/xtask/src/contract.rs::results_match_the_full_path_or_its_last_segment_only", "A ref resolves to the integration test, else the lib, else the bin — crates/xtask/src/contract.rs::exe_for_picks_the_integration_test_else_the_lib_else_the_bin", "Added tests are head minus base per binary — crates/xtask/src/contract.rs::added_is_head_minus_base_per_binary", "Features come from the tree's own test gate — crates/xtask/src/contract.rs::features_come_from_the_test_gate_line_or_none", "Every golden set is its own test, and none can be missing — crates/path-cli/tests/goldens.rs::every_manifest_set_has_a_test, crates/path-cli/tests/goldens.rs::claude, crates/path-cli/tests/goldens.rs::codex"]
+take = ["crates/xtask/src/agents.rs", "crates/xtask/src/contract.rs", "crates/xtask/src/main.rs", "crates/xtask/Cargo.toml", ".cargo/config.toml#6a8c09f5ebef", "docs/agents/SUPPORT.md#36c390ba84a8", "docs/agents/support.toml#dcd14d085987"]
+title = "ci: every PR's checks tell its story — the record's claims proved by named tests, new tests red at the base and green at the head, one goldens line per set"
+
+[[slice]]
+draft = true
+id = "pr/118-ci-hardening"
+outcome = "CI runs parallel, pinned and bounded"
+prose = """
+## Why
+- **Red runs that were not about the code.** Last 30 runs of *CI + Deploy* (figures from the caller's
+  `gh run list`, not re-measured here): 15 failed, every one on a stacked `pr/*` branch whose slice
+  does not build on its own (e.g. `cmd_export.rs` calling `cmd_pathbase::resolve_session_url`, a
+  HOLD-era function; see README *Shared files are not file-level*). Pushing a stack starts a run per
+  branch and per push, and nothing cancels the superseded ones, so the queue fills with runs whose
+  result nobody reads.
+- **One serial job.** The quality gates ran as one step, ~314 s, before a ~61 s wasm build and the
+  deploy. The gates do not depend on each other; the wall time is the slowest group, not the sum.
+- **A tag could publish untested binaries.** `release.yml` built and uploaded on any `v*` tag with no
+  gate at all. Bobby's rule: full CI on release.
+- **Jobs without a timeout** run to GitHub's 6-hour default when something hangs.
+- **clippy only saw library and binary code**; tests, benches and examples were never linted.
+- **The secrets gate skipped in CI**: no gitleaks on the runner, so `gate_secrets` printed "skipped"
+  and passed. Only `no_secrets.rs` (fixture surfaces) ran there.
+
+## What changes
+`.github/workflows/gates.yml` (new, `on: workflow_call`): the gates as a 4-job matrix, `fail-fast: false`,
+`timeout-minutes: 20` each, each running `scripts/quality_gates.sh --verbose <group>`:
+
+| job | gates |
+|---|---|
+| `gates (lint)` | format shellcheck clippy secrets |
+| `gates (test)` | test |
+| `gates (doc)` | doc examples |
+| `gates (plugin-site)` | plugin quickstart site |
+
+The four groups name every gate in `_all_gates` exactly once (`quickstart` rides with plugin+site,
+`secrets` with lint). One cargo cache key per group (`cargo-<group>-<Cargo.lock hash>`) so jobs
+building different artifacts do not race to save one key. The pinned qualifier install moves here and
+runs only in the test group (the only consumer, `crates/path-cli/tests/goldens.rs`); a pinned
+gitleaks 8.30.1 (`gitleaks_8.30.1_linux_x64.tar.gz`, sha256 `551f6fc8…2470eb`, checked against the
+release's checksums file and a local download; the version the flake dev shell has) is installed in
+the lint group the same way.
+
+`.github/workflows/deploy-site.yml`:
+- `ci` calls `gates.yml`; `deploy` `needs: ci` (all four groups) with `timeout-minutes: 15`.
+- `concurrency`: group `<workflow>-<ref>` for `pull_request`, `cancel-in-progress` for
+  `pull_request` only. For `push` the group is `<workflow>-<sha>`: with `cancel-in-progress: false` a
+  shared per-ref group would still let a newer pending main run *replace* an older pending one, and
+  main must never lose a run. Main deploys can still overlap as they do today (no regression).
+- **Forked PRs skip the Cloudflare deploy**, stated in the workflow:
+  `if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository`.
+  A fork gets no `CLOUDFLARE_*` secrets, so the deploy could only fail; the fork's gates still run.
+
+`.github/workflows/release.yml`:
+- `gates` (calls `gates.yml`, `permissions: contents: read`) runs on the tagged commit; `build`
+  `needs: gates`, so no binary is built, let alone uploaded, from a tree that fails any gate.
+- `build` and `release` get `timeout-minutes: 30`; `concurrency` group `<workflow>-<ref>-<sha>`,
+  never cancelled.
+
+`scripts/quality_gates.sh`:
+- `gate_clippy`: `--all-targets`, and the gates' `--features "${_features}"` (the `test` and `doc`
+  gates have built them since the goldens PR). It surfaced no new warnings on wip `d8a528b9`, so no
+  Rust code changes.
+- `_features+=,toolpath/verify`: the signature-verification feature joins the gates' features.
+- `crates/path-cli/tests/goldens.rs` (one test per golden set, `goldens::claude`, ...) and its
+  `[[test]]` block land here, with the qualifier install they need under CI. So does
+  `crates/toolpath-goldens/tests/qualifier.rs` (`qualifier review` over that crate), moved here from
+  the goldens PRs: it fails closed under CI without the pinned binary, which only this PR installs.
+- `gate_secrets`: under CI (`$CI` set) a missing gitleaks **fails** the gate instead of skipping
+  (a broken install must not pass silently); locally it still skips with the message. The allowlist is
+  `.gitleaks.toml` (from pr/02) unchanged (it already covers `openapi_sha256` and `_vN`, pr/117's fix).
+
+`just ci` is unchanged: it still runs every gate in one process.
+
+### Added 2026-10-26: Node 24 actions pinned by SHA, fixed runner images, CI and Site split
+Source: Bobby 2026-10-26, on the run annotations ("just fix them"; "should we split up the workflow
+files"; "it's an odd name for it too"). Every run warned that `actions/cache@v4`, `checkout@v4`,
+`setup-node@v4`, `pnpm/action-setup@v4`, `github-script@v7` and `wrangler-action@v3` target Node 20
+and are forced onto Node 24, and that `ubuntu-latest` moves to Ubuntu 26 from 2026-10-19.
+
+- **Actions**: each moves to the lowest major whose `action.yml` declares `using: node24` (checked
+  per release tag with `gh api`), pinned by commit SHA with the version as a comment:
+  checkout v5.1.0, cache v5.1.0, setup-node v5.0.0, pnpm/action-setup v4.4.0, github-script v8,
+  wrangler-action v4.1.3, upload-artifact v6.0.0, download-artifact v7.0.0, action-gh-release
+  v3.0.3. Lowest Node 24 major rather than latest, to keep the input surface the workflows use.
+- **Wrangler**: wrangler-action v4 installs the latest Wrangler 4 when none is named, so
+  `wranglerVersion: "4.153.0"` (npm `latest` on 2026-10-26) is set explicitly.
+- **Runners**: `ubuntu-latest` → `ubuntu-24.04` (what it pointed at before the Ubuntu 26
+  migration; moving to 26.04 is its own change, since it raises the gnu binary's glibc floor),
+  `macos-latest` → `macos-26` (what `macos-latest` is today, per actions/runner-images).
+- **Split and rename**: `deploy-site.yml` ("CI + Deploy") becomes `ci.yml` ("CI": triggers,
+  concurrency, `gates` then `site`) and `site.yml` ("Site", `on: workflow_call`: wasm, site build,
+  Cloudflare deploy, preview comment). The fork condition and the deploy permissions sit on the
+  caller's `site` job; `secrets: inherit` passes the Cloudflare secrets. Check names become
+  `CI / gates / gates (lint)` … and `CI / site / deploy`. The "Restricted Main" ruleset has no
+  required status checks (deletion and signatures only), so the rename blocks nothing.
+- `flake.nix` and `gates.yml` comments that named `deploy-site.yml` now name the new files.
+- `pr/patches/118-ci-hardening.patch` predates this addition (it is cut against pr/15 and pr/25,
+  not plain main). `pr/cut.sh` cuts by the fileset below, so the PR picks the addition up; the
+  patch file is refreshed at the next cut."""
+take = [".github/workflows/gates.yml", ".github/workflows/ci.yml", ".github/workflows/site.yml", ".github/workflows/release.yml", "scripts/quality_gates.sh#fe8a73ff8908", "scripts/quality_gates.sh#d95dfd595985", "scripts/quality_gates.sh#729a492d0f99", "scripts/quality_gates.sh#b319d945ec00", "scripts/quality_gates.sh#016c2880266d", "scripts/quality_gates.sh#41a54e5030ba", "crates/path-cli/Cargo.toml#4346d5ee5739", "crates/path-cli/tests/goldens.rs#7d2f7dace77c", "crates/toolpath-goldens/tests/qualifier.rs#10eb32b12f64"]
+title = "ci: gate matrix in parallel, release gated on the full gates, concurrency, timeouts, clippy --all-targets, gitleaks in CI, Node 24 actions pinned by SHA, fixed runners, CI and Site workflows"
+
+[[slice]]
+draft = true
+id = "pr/16-antigravity-adapter"
+outcome = "Read Antigravity CLI sessions"
+prose = """
+## Why
+The format reference (pr/09) proposed a derive-first adapter for Antigravity CLI, the agent Google moved individual Gemini accounts to. This is that adapter.
+
+## What changes
+`crates/toolpath-antigravity`: reads the Antigravity store and derives a conversation view (`ConversationProvider`), and `AntigravityProjector` writes one back (`ConversationProjector`), with fixtures under `test-fixtures/antigravity`. `path-cli` builds the provider into its harness bundle but exposes no `--harness antigravity` yet: the flat, not-per-project store needs a design before it fits the project-keyed commands. `docs/agents/adding-a-projector.md` records what adding a projector takes.
+
+The new-crate checklist rides along: CLAUDE.md layout and dependency graph, README workspace listing, site crates data and diagram, release script tiers, CHANGELOG."""
+take = ["crates/toolpath-antigravity/**", "test-fixtures/antigravity/**", "docs/agents/adding-a-projector.md", "Cargo.toml#071f503a015d", "Cargo.toml#5c34148a08d6", "crates/path-cli/Cargo.toml#c6c46104520b", "crates/path-cli/src/harness.rs#e5be59d2c173", "crates/path-cli/src/harness.rs#1ca3fe54e370", "crates/path-cli/src/harness.rs#7b5d7e13cf36", "crates/path-cli/src/providers.rs#3de01e714bd5", "Cargo.lock#d43d6de5902c", "Cargo.lock#f1809386dd07", "crates/path-cli/src/providers.rs#3db2d2ae4cce", "CLAUDE.md#0e3e359eb90d", "CLAUDE.md#330c59b96d14", "scripts/release.sh#d0eef3cf5ca2", "scripts/release.sh#132dfe28ee24", "scripts/release.sh#a7c61cb0ad2b", "scripts/release.sh#a7c61cb0ad2b-2", "site/pages/crates.md#a93c9a3e28bc", "site/pages/crates.md#5cc4834ce6ac", "README.md#c5dafe319a9d", "CHANGELOG.md#9158ec22d105", "site/_data/crates.json#090c0c2e84b5"]
+title = "feat(antigravity): toolpath-antigravity, a derive adapter for Antigravity CLI sessions"

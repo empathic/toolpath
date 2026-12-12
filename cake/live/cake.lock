@@ -1,0 +1,33 @@
+plan_sha256 = "9079f081361a14865fdc27fe503ba4051d27a689c8d2212a44e49819c5161452"
+base = "ee0eccbfba8450249a6ff48e91f93078274e0ad7"
+wip = "30d6f64716169a82f31966e1374e67db2450fce7"
+final_tree = "7ab409bff56a6565b745a847887a48bf090ef69d"
+
+[[steps]]
+owner = "pr/12-goldens-all-harnesses"
+tree = "83ed16375145d4b2b4e2b8c69f560bfcb3c06a69"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/119-verify-quickstart"
+tree = "c117fa86411804336d0f1bf5761174ba1bea8beb"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/120-ci-contract"
+tree = "2b123a2df5e9d28964f4a96e8a3cc8eefde859ec"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/118-ci-hardening"
+tree = "8d7ef8cc063eb9f713cc4cd2e71724bc5292129b"
+baked = 1796157223
+
+[[steps]]
+owner = "pr/16-antigravity-adapter"
+tree = "47cfeb95c48b6a673f484514706c3c17aaf33076"
+baked = 1796157843
+
+[[steps]]
+owner = "fridge"
+tree = "7ab409bff56a6565b745a847887a48bf090ef69d"

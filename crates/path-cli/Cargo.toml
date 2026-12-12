@@ -15,6 +15,11 @@ exclude = ["**/.qual"]
 name = "path_cli"
 path = "src/lib.rs"
 
+# The help and behaviour snapshots of the whole CLI (tests/snapshots/help@*, behaviour@*).
+[[test]]
+name = "cli_surface"
+required-features = ["develop"]
+
 [[bin]]
 name = "path"
 path = "src/main.rs"
@@ -22,6 +27,12 @@ path = "src/main.rs"
 [[bin]]
 name = "gen_synthetic_path"
 path = "src/bin/gen_synthetic_path.rs"
+
+# One test per golden set; under CI it runs `qualifier review` too, so it needs the pinned
+# qualifier binary the CI workflow installs.
+[[test]]
+name = "goldens"
+required-features = ["develop"]
 
 [dependencies]
 toolpath = { workspace = true }
@@ -49,6 +60,7 @@ typed-path = { version = "0.12", optional = true }
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 toolpath-claude = { workspace = true, features = ["watcher"] }
 toolpath-gemini = { workspace = true, features = ["watcher"] }
+toolpath-antigravity = { workspace = true }
 toolpath-codex = { workspace = true }
 toolpath-copilot = { workspace = true }
 toolpath-opencode = { workspace = true }

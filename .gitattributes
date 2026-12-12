@@ -1,0 +1,2 @@
+*.qual merge=union
+*.snap linguist-generated=true

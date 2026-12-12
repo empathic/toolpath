@@ -22,6 +22,7 @@ crates/
   toolpath-opencode/            # derive from opencode SQLite databases
   toolpath-cursor/              # derive from Cursor (IDE) state.vscdb bubble store
   toolpath-pi/                  # derive from Pi (pi.dev) agent session logs
+  toolpath-antigravity/         # derive from + project to Antigravity CLI (agy) conversation stores (not wired into `--harness` yet)
   toolpath-dot/                 # Graphviz DOT rendering
   toolpath-md/                  # Markdown rendering for LLM consumption
   path-cli/                     # unified CLI (binary: path)
@@ -54,6 +55,7 @@ path-cli (binary: path)
  ├── toolpath-opencode → toolpath, toolpath-convo
  ├── toolpath-cursor  → toolpath, toolpath-convo
  ├── toolpath-pi      → toolpath, toolpath-convo
+ ├── toolpath-antigravity → toolpath, toolpath-convo  (no `--harness` yet)
  ├── toolpath-dot     → toolpath
  └── toolpath-md      → toolpath
 
@@ -78,6 +80,29 @@ scripts/quality_gates.sh          # or: just ci; --verbose streams each gate's o
 ```
 
 Requires Rust 1.85+ (edition 2024). Pinned to 1.94.0 via `rust-toolchain.toml`.
+
+If `cargo` is not on your PATH, `flake.nix` carries a devShell with everything the
+justfile and `scripts/quality_gates.sh` assume — the Rust toolchain plus shellcheck,
+node/pnpm, jq, curl and fzf, with openssl wired up for `openssl-sys`:
+
+```bash
+nix develop                                   # or: nix develop --command <cmd>
+nix develop --command ./scripts/quality_gates.sh
+```
+
+The shell's Rust comes from nixpkgs and is **ahead of** the 1.94.0 pin — `rust-toolchain.toml`
+is read by rustup, which the shell does not provide. Clippy gains lints between releases, so
+green in the shell is evidence, not proof; the pinned toolchain is the real gate.
+
+The same flake builds the binary and exports a home-manager module, so a nix consumer can
+take this repo as a flake input and follow a ref of it instead of pinning a rev by hand:
+
+```bash
+nix build .#toolpath          # → result/bin/path; version read from crates/path-cli/Cargo.toml
+# programs.toolpath.{enable,package,devBin} via homeManagerModules.toolpath (modules/toolpath.nix)
+```
+
+The package skips the workspace tests (`doCheck = false`); CI is the gate.
 
 ## CLI usage
 
@@ -255,3 +280,5 @@ Format references for the agent on-disk formats live at `docs/agents/formats/` �
 - `/path:resume` projects a shared session into the current project via `p import pathbase` + `p export claude` and hands the user `/resume <id>` — the running TUI cannot be switched programmatically, and the command guards against re-exporting a session that already exists locally (export overwrites the file). With `--remote <user@host>` it sends the current session with `resume --remote --no-attach --session <id> --project <cwd>` and hands the user the printed `ssh -t` attach line; it needs a `path` built with the `resume-remote` feature and checks `resume --help` for `--session` first. `/path:link-pr` runs the share flow and appends the link to a PR description via `gh pr view/edit`.
 - Two hard constraints in the command docs: slash-command `!` context commands and model-issued Bash must not contain `$PWD`/variables (Claude Code's permission checker rejects commands it can't statically analyze — hence the `sessions`/`current-session` helper modes), and `--project` must always be absolute (relative values silently match nothing).
 - Tests: `scripts/test-plugin.sh` (the `plugin` quality gate); plugin scripts are shellchecked. Dev loop: `claude --plugin-dir ./plugins/claude-code`. Keep `plugins/claude-code/.claude-plugin/plugin.json` and the marketplace entry version in lockstep; `MIN_VERSION` in ensure-path.sh names the oldest CLI the command docs support.
+
+If qualifier might be relevant, run `qualifier agents` first.

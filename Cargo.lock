@@ -3257,6 +3257,7 @@ dependencies = [
  "tokio",
  "toml",
  "toolpath",
+ "toolpath-antigravity",
  "toolpath-claude",
  "toolpath-codex",
  "toolpath-convo",
@@ -5528,8 +5529,11 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 name = "toolpath"
 version = "0.8.0"
 dependencies = [
+ "ryu-js",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "ssh-key",
 ]
 
 [[package]]
@@ -5545,6 +5549,22 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "toolpath-antigravity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toolpath",
+ "toolpath-claude",
+ "toolpath-convo",
 ]
 
 [[package]]
@@ -5658,6 +5678,8 @@ dependencies = [
  "anyhow",
  "chrono",
  "git2",
+ "insta",
+ "serde_json",
  "tempfile",
  "toolpath",
 ]
@@ -5707,11 +5729,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "toolpath-harness-mock"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "toolpath-md"
 version = "0.8.0"
 dependencies = [
  "serde_json",
  "toolpath",
+]
+
+[[package]]
+name = "toolpath-model"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "jsonschema",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6820,6 +6860,18 @@ checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
  "rustix",
+]
+
+[[package]]
+name = "xtask"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "path-cli",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
