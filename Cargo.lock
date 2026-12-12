@@ -3257,6 +3257,7 @@ dependencies = [
  "tokio",
  "toml",
  "toolpath",
+ "toolpath-antigravity",
  "toolpath-claude",
  "toolpath-codex",
  "toolpath-convo",
@@ -5548,6 +5549,22 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "toolpath-antigravity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toolpath",
+ "toolpath-claude",
+ "toolpath-convo",
 ]
 
 [[package]]
