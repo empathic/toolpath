@@ -1,0 +1,49 @@
+# The aarch64-darwin Nix build of toolpath that bdelanghe/home pins (pins/empathic/toolpath.json), built here on
+# a GitHub-hosted macOS runner so phobos never compiles it (Bobby 2026-12-12: "for empathic we can use paid ci";
+# empathic/clax's nix-pin-darwin.yml is the first of these). wip/bdelanghe only: like flake.nix, this workflow
+# stays in cake's fridge and is never sliced to main.
+#
+# Each run builds the pinned packages at the pushed commit and uploads their closures as an unsigned file
+# store, with manifest.json naming the rev and each out path (scripts/nix-pin-export.sh). home's pin.sh
+# downloads the artifact for the rev it pins, holds every path to the out path its own evaluation gives, and
+# only then signs it into the tailnet cache with phobos's key. Nothing here signs or publishes.
+name: nix-pin-darwin
+
+on:
+  push:
+    branches: [wip/bdelanghe]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push supersedes an older build: pin-sync pins the head of wip/bdelanghe.
+concurrency:
+  group: nix-pin-darwin-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and export the aarch64-darwin pin
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      # The pin says "nixpkgs": "home": home builds toolpath against its own locked nixpkgs (bdelanghe/home
+      # flake.lock, root input nixpkgs). When home bumps that lock, bump this rev with it, or pin.sh refuses the paths.
+      NIX_PIN_NIXPKGS: github:nixos/nixpkgs/c8f90650c15282fa8656a041bfbbd2403997a9a7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # Full history: Nix reads a git flake from a shallow clone only with ?shallow=1.
+        with: { fetch-depth: 0 }
+      # DeterminateSystems/nix-installer-action v23
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+      # DeterminateSystems/magic-nix-cache-action v15: unchanged derivations come from the Actions cache.
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7
+      - name: Build the pinned packages and export their closures
+        run: scripts/nix-pin-export.sh aarch64-darwin "$GITHUB_SHA" "$RUNNER_TEMP/nix-pin" toolpath
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nix-pin-aarch64-darwin
+          path: ${{ runner.temp }}/nix-pin
+          retention-days: 14
+          if-no-files-found: error
