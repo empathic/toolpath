@@ -61,6 +61,10 @@ culting.
 - **[`pi.md`](pi.md)** — Pi (pi.dev) terminal coding agent sessions
   under `~/.pi/agent/sessions/--<encoded-cwd>--/`, JSONL with a
   session header line plus tree-shaped entries.
+- **[`vibe.md`](vibe.md)** — Mistral Vibe sessions under
+  `~/.vibe/logs/session/` (legacy `session_*_<id8>/` and `unified/<id>/`
+  folders), `meta.json` plus `messages.jsonl`. Read by **`toolpath-vibe`**;
+  unified journal not read, no projector.
 
 The Claude Code reference is the most detailed because it's the
 longest-standing provider and has the most moving parts (JSONL

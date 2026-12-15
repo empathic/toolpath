@@ -59,6 +59,13 @@ pub enum ListSource {
         #[arg(short, long)]
         project: Option<String>,
     },
+    /// List Mistral Vibe sessions (global, newest first). Reads
+    /// `$VIBE_HOME/logs/session` (default `~/.vibe/logs/session`).
+    Vibe {
+        /// Filter by working directory (absolute).
+        #[arg(short, long)]
+        project: Option<String>,
+    },
     /// List Pi (pi.dev) projects or sessions
     Pi {
         /// Project path — if omitted, lists all projects (pretty) or all
@@ -118,6 +125,7 @@ pub fn run(
         ListSource::Opencode { project } => run_opencode(project, fmt, config),
         ListSource::Cursor { project } => run_cursor(project, fmt, config),
         ListSource::Pi { project, base } => run_pi(project, base, fmt, config),
+        ListSource::Vibe { project } => run_vibe(project, fmt, config),
     }
 }
 
@@ -971,6 +979,94 @@ fn run_cursor(project: Option<String>, fmt: ListFormat, config: &Config) -> Resu
                         println!(
                             "  {} {:>4} msgs  {}  {}  {}",
                             id_short, m.message_count, date, ws, title
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ── Vibe ────────────────────────────────────────────────────────────────────
+
+fn run_vibe(project: Option<String>, fmt: ListFormat, config: &Config) -> Result<()> {
+    #[cfg(target_os = "emscripten")]
+    {
+        let _ = (project, fmt, config);
+        anyhow::bail!("'path list vibe' requires a native environment");
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let manager = providers::vibe_convo(config);
+        let mut metas = if manager.exists() {
+            manager
+                .list_sessions()
+                .map_err(|e| anyhow::anyhow!("{}", e))?
+        } else {
+            Vec::new()
+        };
+
+        if let Some(filter) = &project {
+            let want = std::fs::canonicalize(filter)
+                .unwrap_or_else(|_| PathBuf::from(filter))
+                .to_string_lossy()
+                .into_owned();
+            metas.retain(|m| m.reaches(&want));
+        }
+
+        match fmt {
+            ListFormat::Json => {
+                let items: Vec<serde_json::Value> = metas
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "id": m.id,
+                            "parent_session_id": m.parent_session_id,
+                            "title": m.title,
+                            "working_dir": m.working_dir,
+                            "start_time": m.start_time.map(|t| t.to_rfc3339()),
+                            "end_time": m.end_time.map(|t| t.to_rfc3339()),
+                        })
+                    })
+                    .collect();
+                let output = serde_json::json!({
+                    "source": "vibe",
+                    "project": project,
+                    "sessions": items,
+                });
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            }
+            ListFormat::Tsv => {
+                for m in &metas {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        sanitize_tsv(&m.id),
+                        m.updated_at().map(|t| t.to_rfc3339()).unwrap_or_default(),
+                        sanitize_tsv(m.working_dir.as_deref().unwrap_or("")),
+                        sanitize_tsv(m.title.as_deref().unwrap_or("")),
+                    );
+                }
+            }
+            ListFormat::Pretty => {
+                if metas.is_empty() {
+                    println!("No Vibe sessions found.");
+                } else {
+                    println!("Vibe sessions:");
+                    println!();
+                    for m in &metas {
+                        let date = m
+                            .updated_at()
+                            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let id_short: String = m.id.chars().take(8).collect();
+                        println!(
+                            "  {}  {}  {}  {}",
+                            id_short,
+                            date,
+                            m.working_dir.as_deref().unwrap_or("<no dir>"),
+                            truncate(m.title.as_deref().unwrap_or(""), 60)
                         );
                     }
                 }

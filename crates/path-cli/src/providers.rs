@@ -124,6 +124,15 @@ pub(crate) fn pi_convo(config: &Config, base: Option<&Path>) -> toolpath_pi::PiC
     toolpath_pi::PiConvo::with_resolver(resolver)
 }
 
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn vibe_convo(config: &Config) -> toolpath_vibe::VibeConvo {
+    let mut resolver = toolpath_vibe::PathResolver::new();
+    if let Some(home) = config.home_dir() {
+        resolver = resolver.with_home(home);
+    }
+    toolpath_vibe::VibeConvo::with_resolver(resolver)
+}
+
 /// The production [`HarnessBundle`], every provider built from
 /// `config`. Each provider is included unconditionally (construction
 /// does not fail on a missing home dir); consumers skip the ones whose
@@ -263,6 +272,18 @@ mod tests {
         assert_eq!(
             manager.resolver().db_path().unwrap(),
             PathBuf::from("/appdata/roaming/Cursor/User/globalStorage/state.vscdb")
+        );
+    }
+
+    #[test]
+    fn vibe_convo_roots_at_config_home() {
+        let manager = vibe_convo(&config_with_home());
+        assert!(
+            manager
+                .resolver()
+                .session_dir()
+                .unwrap()
+                .starts_with("/home/jailed")
         );
     }
 
