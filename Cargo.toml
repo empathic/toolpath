@@ -16,6 +16,7 @@ members = [
     "crates/toolpath-vibe",
     "crates/pathbase-client",
     "crates/path-cli",
+    "crates/xtask",
     "crates/toolpath-golden",
     "crates/toolpath-goldens",
     "crates/toolpath-webmock",
