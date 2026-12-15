@@ -85,6 +85,16 @@ pub enum ShowSource {
         #[arg(long, hide = true)]
         project: Option<std::path::PathBuf>,
     },
+    /// Show a Mistral Vibe session as a markdown summary
+    Vibe {
+        /// Session id (or unique prefix)
+        #[arg(short, long)]
+        session: String,
+
+        /// Compatibility shim for the unified `path share` preview template; ignored.
+        #[arg(long, hide = true)]
+        project: Option<std::path::PathBuf>,
+    },
     /// Show a Pi (pi.dev) session as a markdown summary
     Pi {
         /// Project path
@@ -195,6 +205,20 @@ fn derive_one(source: ShowSource, config: &Config) -> Result<toolpath::v1::Path>
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             let cfg = toolpath_amp::derive::DeriveConfig { project_path: None };
             Ok(toolpath_amp::derive::derive_path(&s, &cfg))
+        }
+        ShowSource::Vibe {
+            session,
+            project: _,
+        } => {
+            let manager = providers::vibe_convo(config);
+            let meta = manager
+                .session_meta(&session)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let s = manager
+                .read_session(&meta.id)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let cfg = toolpath_vibe::DeriveConfig::default();
+            Ok(toolpath_vibe::derive_path(&s, &cfg))
         }
         ShowSource::Pi {
             project,

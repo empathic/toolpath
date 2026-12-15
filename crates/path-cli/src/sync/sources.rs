@@ -84,7 +84,9 @@ pub(crate) fn source_for<'a>(
         // freshness-checks them. `p import amp` / `share` are the
         // ingestion paths.
         ArtifactType::Amp => None,
-        ArtifactType::Git => None,
+        // Not in the harness bundle yet: Vibe sessions are listed and
+        // imported on demand, not cache-synced.
+        ArtifactType::Vibe | ArtifactType::Git => None,
     }
 }
 

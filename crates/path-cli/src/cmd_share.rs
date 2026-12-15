@@ -1145,6 +1145,7 @@ fn derive_session(
         ArtifactType::Amp => {
             crate::derive::derive_amp_session_with(&crate::providers::amp_convo(&config), session)
         }
+        ArtifactType::Vibe => crate::derive::derive_vibe_session(&config, session),
         ArtifactType::Git => {
             anyhow::bail!("share only handles agent sessions; git artifacts go through `p import`")
         }

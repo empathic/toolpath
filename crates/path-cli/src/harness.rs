@@ -92,6 +92,9 @@ impl ArtifactType {
             ArtifactType::Pi => Some(Harness::Pi),
             ArtifactType::Copilot => Some(Harness::Copilot),
             ArtifactType::Amp => Some(Harness::Amp),
+            // Vibe sessions are read-only for now: no projector, so no
+            // resume target.
+            ArtifactType::Vibe => None,
             ArtifactType::Git => None,
         }
     }

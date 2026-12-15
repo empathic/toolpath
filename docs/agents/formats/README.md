@@ -74,6 +74,10 @@ entry type or version.
   each loader does on resume with extra or missing keys, wrong types,
   unknown entry types, malformed lines and broken parent links, and
   whether it rewrites the file; plus the rules our writers must meet.
+- **[`vibe.md`](vibe.md)** — Mistral Vibe sessions under
+  `~/.vibe/logs/session/` (legacy `session_*_<id8>/` and `unified/<id>/`
+  folders), `meta.json` plus `messages.jsonl`. Read by **`toolpath-vibe`**;
+  unified journal not read, no projector.
 
 The Claude Code reference is the most detailed because it's the
 longest-standing provider and has the most moving parts (JSONL

@@ -183,6 +183,20 @@ pub enum ImportSource {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Import from Mistral Vibe session logs
+    Vibe {
+        /// Session id or unique prefix (default: the most recently updated session)
+        #[arg(short, long)]
+        session: Option<String>,
+
+        /// Process all sessions (emits one Path per session)
+        #[arg(long)]
+        all: bool,
+
+        /// Filter by working directory (absolute)
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Import from Pi (pi.dev) coding-agent session logs
     Pi {
         /// Project path (omit to interactively pick across all projects)
@@ -349,6 +363,11 @@ fn derive(source: ImportSource, config: &Config) -> Result<Vec<DerivedDoc>> {
             all,
             project,
         } => derive_cursor(session, all, project, config),
+        ImportSource::Vibe {
+            session,
+            all,
+            project,
+        } => derive_vibe(session, all, project, config),
         ImportSource::Pi {
             project,
             session,
@@ -1428,6 +1447,58 @@ fn pick_cursor(
         fuzzy::PickResult::NoMatch | fuzzy::PickResult::Cancelled => Vec::new(),
     };
     Ok(Some(parse_single_id(&selected)))
+}
+
+// ── Vibe ────────────────────────────────────────────────────────────────
+
+fn derive_vibe(
+    session: Option<String>,
+    all: bool,
+    project: Option<String>,
+    config: &Config,
+) -> Result<Vec<DerivedDoc>> {
+    #[cfg(target_os = "emscripten")]
+    {
+        let _ = (session, all, project, config);
+        anyhow::bail!("'path import vibe' requires a native environment");
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let manager = providers::vibe_convo(config);
+        if let Some(s) = session {
+            return Ok(vec![crate::derive::derive_vibe_session_with(&manager, &s)?]);
+        }
+        let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        let want = project.as_deref().map(canon);
+        // `list_sessions` is newest first.
+        let metas: Vec<_> = manager
+            .list_sessions()
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+            .into_iter()
+            .filter(|m| match &want {
+                None => true,
+                Some(w) => m.reaches(&w.to_string_lossy()),
+            })
+            .collect();
+        if metas.is_empty() {
+            anyhow::bail!("No Vibe sessions found");
+        }
+        if !all {
+            return Ok(vec![crate::derive::derive_vibe_session_with(
+                &manager,
+                &metas[0].id,
+            )?]);
+        }
+        let mut out = Vec::with_capacity(metas.len());
+        for m in &metas {
+            match crate::derive::derive_vibe_session_with(&manager, &m.id) {
+                Ok(doc) => out.push(doc),
+                Err(e) => eprintln!("Warning: skipping session {}: {e}", m.id),
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn derive_pi(
