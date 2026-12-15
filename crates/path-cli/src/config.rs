@@ -73,6 +73,9 @@ pub(crate) struct Config {
     pub(crate) toolpath_query_explain: Option<String>,
     /// `$USERPROFILE`: Windows home, the fallback when `$HOME` is unset.
     pub(crate) userprofile: Option<PathBuf>,
+    /// `$VIBE_HOME`: Mistral Vibe home override (sessions live under
+    /// `<dir>/logs/session`).
+    pub(crate) vibe_home: Option<PathBuf>,
     /// `$XDG_DATA_HOME`: opencode's data root (Linux).
     pub(crate) xdg_data_home: Option<PathBuf>,
 }
@@ -117,6 +120,7 @@ impl Config {
         (CONFIG_DIR_ENV, "toolpath_config_dir"),
         ("TOOLPATH_QUERY_EXPLAIN", "toolpath_query_explain"),
         ("USERPROFILE", "userprofile"),
+        ("VIBE_HOME", "vibe_home"),
         ("XDG_DATA_HOME", "xdg_data_home"),
     ];
 
@@ -279,6 +283,7 @@ mod tests {
             jail.set_env("USERPROFILE", "/home/jailed-profile");
             jail.set_env("SSH_AUTH_SOCK", "/run/jailed/agent.sock");
             jail.set_env("TERM", "xterm-jailed");
+            jail.set_env("VIBE_HOME", "/home/jailed/.vibe-alt");
             let config = Config::load().unwrap();
             assert_eq!(
                 config,
@@ -295,6 +300,7 @@ mod tests {
                     toolpath_config_dir: Some(PathBuf::from("/tmp/cfg-root")),
                     toolpath_query_explain: Some("1".to_string()),
                     userprofile: Some(PathBuf::from("/home/jailed-profile")),
+                    vibe_home: Some(PathBuf::from("/home/jailed/.vibe-alt")),
                     xdg_data_home: Some(PathBuf::from("/home/jailed/.local/share")),
                 }
             );

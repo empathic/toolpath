@@ -127,8 +127,21 @@ pub(crate) fn pi_convo(config: &Config, base: Option<&Path>) -> toolpath_pi::PiC
 #[cfg(not(target_os = "emscripten"))]
 pub(crate) fn vibe_convo(config: &Config) -> toolpath_vibe::VibeConvo {
     let mut resolver = toolpath_vibe::PathResolver::new();
-    if let Some(home) = config.home_dir() {
+    let home = config.home_dir();
+    if let Some(home) = &home {
         resolver = resolver.with_home(home);
+    }
+    if let Some(dir) = config
+        .vibe_home
+        .as_ref()
+        .filter(|d| !d.as_os_str().is_empty())
+    {
+        // Vibe expands a leading `~` in `$VIBE_HOME`.
+        let dir = match (dir.strip_prefix("~"), &home) {
+            (Ok(rest), Some(home)) => home.join(rest),
+            _ => dir.clone(),
+        };
+        resolver = resolver.with_vibe_home(dir);
     }
     toolpath_vibe::VibeConvo::with_resolver(resolver)
 }
@@ -284,6 +297,28 @@ mod tests {
                 .session_dir()
                 .unwrap()
                 .starts_with("/home/jailed")
+        );
+    }
+
+    #[test]
+    fn vibe_convo_injects_vibe_home() {
+        let config = Config {
+            home: Some(PathBuf::from("/home/jailed")),
+            vibe_home: Some(PathBuf::from("/vibe/root")),
+            ..Config::default()
+        };
+        assert_eq!(
+            vibe_convo(&config).resolver().session_dir().unwrap(),
+            PathBuf::from("/vibe/root/logs/session")
+        );
+        let tilde = Config {
+            home: Some(PathBuf::from("/home/jailed")),
+            vibe_home: Some(PathBuf::from("~/alt")),
+            ..Config::default()
+        };
+        assert_eq!(
+            vibe_convo(&tilde).resolver().session_dir().unwrap(),
+            PathBuf::from("/home/jailed/alt/logs/session")
         );
     }
 
