@@ -107,7 +107,7 @@ input_file: test-fixtures/opencode/convo-compacted.json
         },
         "file_mutations": [
           {
-            "path": "/private/var/folders/jk/4rycn96j1rdbj2mz275yv11m0000gn/T/toolpath-elicit.7HDqFK/opencode/notes.md",
+            "path": "notes.md",
             "tool_id": "call_00_nfRb4r4GFXVJu75eckgb0986",
             "operation": "add"
           }
@@ -194,7 +194,7 @@ input_file: test-fixtures/opencode/convo-compacted.json
         },
         "file_mutations": [
           {
-            "path": "/private/var/folders/jk/4rycn96j1rdbj2mz275yv11m0000gn/T/toolpath-elicit.7HDqFK/opencode/notes.md",
+            "path": "notes.md",
             "tool_id": "call_00_6kcz4thKGtgRARaVFHRz8054",
             "operation": "update"
           }
@@ -360,7 +360,7 @@ input_file: test-fixtures/opencode/convo-compacted.json
         },
         "file_mutations": [
           {
-            "path": "/private/var/folders/jk/4rycn96j1rdbj2mz275yv11m0000gn/T/toolpath-elicit.7HDqFK/opencode/count.sh",
+            "path": "count.sh",
             "tool_id": "call_00_zeQUQZ1lKbj39QMkIqtH5803",
             "operation": "add"
           }
@@ -537,8 +537,8 @@ input_file: test-fixtures/opencode/convo-compacted.json
   },
   "provider_id": "opencode",
   "files_changed": [
-    "/private/var/folders/jk/4rycn96j1rdbj2mz275yv11m0000gn/T/toolpath-elicit.7HDqFK/opencode/notes.md",
-    "/private/var/folders/jk/4rycn96j1rdbj2mz275yv11m0000gn/T/toolpath-elicit.7HDqFK/opencode/count.sh"
+    "notes.md",
+    "count.sh"
   ],
   "session_ids": [
     "ses_14d244630ffefpAnF5Gx00P5fB"

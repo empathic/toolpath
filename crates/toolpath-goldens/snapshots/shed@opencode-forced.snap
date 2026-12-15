@@ -17,8 +17,8 @@ input_file: test-fixtures/opencode/convo-compacted.json
     }
   },
   "ir": {
-    "bytes": 21809,
-    "string_chars": 15199,
+    "bytes": 21631,
+    "string_chars": 15021,
     "steps": 14,
     "text_chars": 5740,
     "tool_uses": 10

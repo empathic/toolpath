@@ -24,8 +24,8 @@ input_file: test-fixtures/opencode/convo-compacted.json
           }
         },
         "files_changed": [
-          "/private/var/folders/jk/4rycn96j1rdbj2mz275yv11m0000gn/T/toolpath-elicit.7HDqFK/opencode/notes.md",
-          "/private/var/folders/jk/4rycn96j1rdbj2mz275yv11m0000gn/T/toolpath-elicit.7HDqFK/opencode/count.sh"
+          "notes.md",
+          "count.sh"
         ],
         "kind": "https://toolpath.net/kinds/agent-coding-session/v1.1.0",
         "producer": {
