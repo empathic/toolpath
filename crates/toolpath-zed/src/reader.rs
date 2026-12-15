@@ -250,6 +250,9 @@ mod tests {
             updated_at: None,
         };
         let err = thread_from_json(meta, br#"{"messages": []}"#).unwrap_err();
-        assert!(matches!(err, ZedError::UnsupportedVersion { version: None, .. }));
+        assert!(matches!(
+            err,
+            ZedError::UnsupportedVersion { version: None, .. }
+        ));
     }
 }

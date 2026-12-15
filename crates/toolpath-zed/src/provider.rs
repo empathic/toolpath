@@ -137,7 +137,10 @@ fn agent_turn(m: &AgentMessage, id: String, thread: &ZedThread) -> Turn {
     for block in &m.content {
         match block {
             AgentContent::Text(t) => text.push(t.clone()),
-            AgentContent::Thinking { text: t, signature: sig } => {
+            AgentContent::Thinking {
+                text: t,
+                signature: sig,
+            } => {
                 thinking.push(t.clone());
                 if sig.is_some() {
                     signature = sig.clone();
@@ -252,7 +255,10 @@ pub fn thread_to_view(thread: &ZedThread) -> ConversationView {
                 } else {
                     m.id.clone()
                 };
-                pending_usage = thread.request_token_usage.get(&m.id).and_then(to_token_usage);
+                pending_usage = thread
+                    .request_token_usage
+                    .get(&m.id)
+                    .and_then(to_token_usage);
                 Item::Turn(user_turn(m, id))
             }
             Message::Agent(m) => {

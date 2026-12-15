@@ -413,7 +413,9 @@ mod tests {
         ]}}));
         let Message::User(u) = u else { panic!() };
         assert_eq!(u.id, "m1");
-        assert!(matches!(&u.content[1], UserContent::Mention { label, .. } if label == "file:/p/a.rs"));
+        assert!(
+            matches!(&u.content[1], UserContent::Mention { label, .. } if label == "file:/p/a.rs")
+        );
 
         assert!(matches!(parse_message(&json!("Resume")), Message::Resume));
         assert!(matches!(

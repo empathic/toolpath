@@ -285,6 +285,18 @@ mod tests {
     }
 
     #[test]
+    fn zed_convo_roots_at_config_home() {
+        let manager = zed_convo(&config_with_home());
+        assert!(
+            manager
+                .resolver()
+                .db_path()
+                .unwrap()
+                .starts_with("/home/jailed")
+        );
+    }
+
+    #[test]
     fn pi_convo_base_replaces_the_sessions_dir() {
         let manager = pi_convo(&config_with_home(), Some(Path::new("/pi/base")));
         assert_eq!(manager.resolver().sessions_dir(), PathBuf::from("/pi/base"));

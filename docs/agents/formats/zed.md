@@ -3,7 +3,8 @@
 Reference for the threads that [Zed](https://zed.dev)'s own agent panel
 saves, as read by `toolpath-zed`. Compiled from Zed's source (the
 `agent` crate's `db.rs` and `thread.rs`, and `crates/paths`, at
-`main` commit `1d956f3`, 2026-12-15) and checked against the
+`main` commit `1d956f3`, 2026-12-15), checked against tag `v1.32.0`
+(the same `DbThread` version and stored message shape) and against the
 `threads.db` schema of an installed Zed 1.32.0 on macOS.
 
 Date: **2026-12-15**. The live database had no threads when this was

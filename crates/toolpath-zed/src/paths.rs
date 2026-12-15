@@ -131,9 +131,6 @@ mod tests {
     #[test]
     fn data_dir_override() {
         let r = PathResolver::new().with_data_dir("/d");
-        assert_eq!(
-            r.db_path().unwrap(),
-            PathBuf::from("/d/threads/threads.db")
-        );
+        assert_eq!(r.db_path().unwrap(), PathBuf::from("/d/threads/threads.db"));
     }
 }

@@ -323,10 +323,7 @@ pub(crate) fn derive_zed_session_with(
 ) -> Result<DerivedDoc> {
     // Stamp taken before the blob is read, so a write racing the
     // derive re-syncs next run.
-    let modified = manager
-        .thread_meta(session)
-        .ok()
-        .and_then(|m| m.updated_at);
+    let modified = manager.thread_meta(session).ok().and_then(|m| m.updated_at);
     let thread = manager
         .read_thread(session)
         .map_err(|e| anyhow::anyhow!("{}", e))?;

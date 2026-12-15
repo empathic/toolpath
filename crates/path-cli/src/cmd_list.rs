@@ -1013,8 +1013,7 @@ fn run_zed(project: Option<String>, fmt: ListFormat, config: &Config) -> Result<
         // Folder filter: keep threads that list the folder among their
         // workspace folders, compared canonically.
         if let Some(filter) = &project {
-            let canon =
-                |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+            let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
             let want = canon(filter);
             metas.retain(|m| m.folder_paths.iter().any(|f| canon(f) == want));
         }
