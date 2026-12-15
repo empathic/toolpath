@@ -309,6 +309,46 @@ pub(crate) fn derive_cursor_session_with(
     })
 }
 
+/// Derive a single Vibe session given an explicit session id.
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn derive_vibe_session(config: &Config, session: &str) -> Result<DerivedDoc> {
+    derive_vibe_session_with(&providers::vibe_convo(config), session)
+}
+
+/// [`derive_vibe_session`] against a caller-supplied manager.
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn derive_vibe_session_with(
+    manager: &toolpath_vibe::VibeConvo,
+    session: &str,
+) -> Result<DerivedDoc> {
+    // Stamp taken before the log is read, so a write racing the
+    // derive re-syncs next run.
+    let meta = manager
+        .session_meta(session)
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let modified = meta.updated_at();
+    let loaded = manager
+        .read_session(&meta.id)
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let cfg = toolpath_vibe::DeriveConfig::default();
+    let path = toolpath_vibe::derive_path(&loaded, &cfg);
+    if path.steps.is_empty() {
+        anyhow::bail!("Vibe session {session} has no steps");
+    }
+    let cache_id = make_id(ArtifactType::Vibe.name(), &path.path.id);
+    Ok(DerivedDoc {
+        cache_id,
+        doc: Graph::from_path(path),
+        provenance: Some(ArtifactRef {
+            artifact_type: ArtifactType::Vibe,
+            id: meta.id,
+            path: None,
+            modified,
+            size: None,
+        }),
+    })
+}
+
 /// Derive a single Pi session given an explicit project + session.
 pub(crate) fn derive_pi_session(
     config: &Config,
