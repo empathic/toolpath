@@ -66,6 +66,7 @@ toolpath-copilot = { workspace = true }
 toolpath-opencode = { workspace = true }
 toolpath-cursor = { workspace = true }
 toolpath-pi = { workspace = true }
+toolpath-amp = { workspace = true }
 toolpath-convo = { workspace = true }
 toolpath-github = { workspace = true }
 pathbase-client = { workspace = true }

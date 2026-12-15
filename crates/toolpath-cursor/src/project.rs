@@ -411,7 +411,23 @@ fn tool_former_data_for(
         Some(r) if r.is_error => "error".to_string(),
         _ => "completed".to_string(),
     };
-    let normalized_input = normalize_input_for_cursor(tool_id, &tu.input);
+    let mut normalized_input = normalize_input_for_cursor(tool_id, &tu.input);
+    // A source whose edit call carries no path of its own (amp's
+    // `apply_patch` keeps it inside the patch text) still names the file in
+    // its mutation record. Cursor reads the path back from the params, so
+    // without it the blobs below would be dropped on the next read.
+    if tool_id == TOOL_EDIT_FILE_V2
+        && let Value::Object(obj) = &mut normalized_input
+        && !obj.contains_key("relativeWorkspacePath")
+        && let Some(fm) = file_mutations
+            .iter()
+            .find(|fm| fm.tool_id.as_deref() == Some(tu.id.as_str()))
+    {
+        obj.insert(
+            "relativeWorkspacePath".into(),
+            Value::String(fm.path.clone()),
+        );
+    }
     let params = serde_json::to_string(&normalized_input).unwrap_or_else(|_| "{}".to_string());
     let result = build_result_payload(tu, tool_id, file_mutations, content_blobs);
     let additional_data = match tool_id {

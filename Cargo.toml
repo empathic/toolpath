@@ -14,6 +14,7 @@ members = [
     "crates/toolpath-dot",
     "crates/toolpath-md",
     "crates/toolpath-pi",
+    "crates/toolpath-amp",
     "crates/pathbase-client",
     "crates/path-cli",
     "crates/xtask",
@@ -47,6 +48,7 @@ toolpath-github = { version = "0.7.0", path = "crates/toolpath-github" }
 toolpath-dot = { version = "0.6.0", path = "crates/toolpath-dot" }
 toolpath-md = { version = "0.8.0", path = "crates/toolpath-md" }
 toolpath-pi = { version = "0.7.0", path = "crates/toolpath-pi" }
+toolpath-amp = { version = "0.1.0", path = "crates/toolpath-amp" }
 path-cli = { version = "0.32.0", path = "crates/path-cli" }
 # test-only (publish = false): the golden stub factory
 toolpath-golden = { path = "crates/toolpath-golden" }

@@ -371,6 +371,45 @@ impl Harness for CursorHarness {
     }
 }
 
+struct AmpHarness;
+impl Harness for AmpHarness {
+    fn name(&self) -> &'static str {
+        "amp"
+    }
+    fn roundtrip(&self, view: &ConversationView) -> ConversationView {
+        let projector = toolpath_amp::AmpProjector::new();
+        let export = projector.project(view).expect("amp project");
+        toolpath_amp::to_view(&toolpath_amp::Session::from_export(export))
+    }
+    fn load_fixture(&self) -> Option<ConversationView> {
+        // Amp's canonical artifact is a single JSON export document
+        // (`amp threads export`), not JSONL — see
+        // `docs/agents/formats/amp/events.md`.
+        let path = fixtures_dir().join("amp/convo.json");
+        if !path.exists() {
+            return None;
+        }
+        let json = std::fs::read_to_string(&path).expect("amp fixture read");
+        let export =
+            toolpath_amp::ExportReader::parse_export_with(&json, true).expect("amp fixture parse");
+        Some(toolpath_amp::to_view(&toolpath_amp::Session::from_export(
+            export,
+        )))
+    }
+    fn schema_validates(&self, view: &ConversationView) -> Result<(), String> {
+        let projector = toolpath_amp::AmpProjector::new();
+        let export = projector
+            .project(view)
+            .map_err(|e| format!("project: {}", e))?;
+        let json = serde_json::to_string(&export).map_err(|e| format!("serialize: {}", e))?;
+        // Strict mode: every block must parse as a known type, the same
+        // bar the crate's own projection tests hold.
+        toolpath_amp::ExportReader::parse_export_with(&json, true)
+            .map_err(|e| format!("re-read: {}", e))?;
+        Ok(())
+    }
+}
+
 /// Convert opencode's `export` JSON wrapper format into the
 /// `Session` struct shape that `to_view` expects. The wrapper uses
 /// camelCase + nested `info` blocks; the Session uses snake_case +
@@ -701,6 +740,7 @@ mod invariants {
     pub fn token_usage_survives(
         before_target: &ConversationView,
         after_target: &ConversationView,
+        target_folds_zeros: bool,
         failures: &mut Vec<String>,
     ) {
         // Harnesses legitimately fold or split turns in translation
@@ -714,7 +754,17 @@ mod invariants {
             v.turns()
                 .filter(|t| matches!(t.role, Role::Assistant))
                 .filter_map(|t| t.token_usage.as_ref())
-                .map(|u| (u.input_tokens, u.output_tokens))
+                .map(|u| {
+                    // Some formats fold explicit zero counters into absent counters.
+                    let normalize = |n: Option<u32>| {
+                        if target_folds_zeros {
+                            n.filter(|&n| n != 0)
+                        } else {
+                            n
+                        }
+                    };
+                    (normalize(u.input_tokens), normalize(u.output_tokens))
+                })
                 .collect()
         };
         let pre = usage_seq(before_target);
@@ -1050,7 +1100,19 @@ fn run_cell(
     invariants::turn_text(&view_first, &view_second, &mut failures);
     invariants::tool_calls(&view_first, &view_second, &mut failures);
     invariants::token_usage(&view_first, &view_second, &mut failures);
-    invariants::token_usage_survives(&view_after_source, &view_first, &mut failures);
+    // pi and opencode decode zero wire counters as absent; cursor's
+    // forward path filters `> 0` because its wire can't distinguish a real
+    // 0 from an unfilled placeholder (provider.rs:433). Only those targets
+    // get the Some(0)≡None normalization — every other leg is held to
+    // strict equality so a projector that starts dropping genuine zeros
+    // (amp reports inputTokens: 0 with the prompt riding the cache
+    // counters) trips the invariant.
+    invariants::token_usage_survives(
+        &view_after_source,
+        &view_first,
+        matches!(target.name(), "pi" | "opencode" | "cursor"),
+        &mut failures,
+    );
     invariants::thinking(&view_first, &view_second, &mut failures);
     invariants::thinking_survives(&view_after_source, &view_first, &mut failures);
     invariants::model_field(&view_first, &view_second, &mut failures);
@@ -1072,6 +1134,7 @@ fn run_matrix(label: &str, sources: &[(String, ConversationView)]) {
         Box::new(GeminiHarness),
         Box::new(OpencodeHarness),
         Box::new(CursorHarness),
+        Box::new(AmpHarness),
     ];
     let by_name: BTreeMap<&str, &dyn Harness> =
         harnesses.iter().map(|h| (h.name(), h.as_ref())).collect();
@@ -1123,6 +1186,7 @@ fn all_harnesses() -> Vec<Box<dyn Harness>> {
         Box::new(GeminiHarness),
         Box::new(OpencodeHarness),
         Box::new(CursorHarness),
+        Box::new(AmpHarness),
     ]
 }
 

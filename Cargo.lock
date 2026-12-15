@@ -3257,6 +3257,7 @@ dependencies = [
  "tokio",
  "toml",
  "toolpath",
+ "toolpath-amp",
  "toolpath-antigravity",
  "toolpath-claude",
  "toolpath-codex",
@@ -5549,6 +5550,21 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "toolpath-amp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toolpath",
+ "toolpath-convo",
 ]
 
 [[package]]
