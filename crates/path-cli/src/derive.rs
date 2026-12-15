@@ -309,6 +309,46 @@ pub(crate) fn derive_cursor_session_with(
     })
 }
 
+/// Derive a single Zed agent thread given an explicit thread id.
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn derive_zed_session(config: &Config, session: &str) -> Result<DerivedDoc> {
+    derive_zed_session_with(&providers::zed_convo(config), session)
+}
+
+/// [`derive_zed_session`] against a caller-supplied manager.
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn derive_zed_session_with(
+    manager: &toolpath_zed::ZedConvo,
+    session: &str,
+) -> Result<DerivedDoc> {
+    // Stamp taken before the blob is read, so a write racing the
+    // derive re-syncs next run.
+    let modified = manager
+        .thread_meta(session)
+        .ok()
+        .and_then(|m| m.updated_at);
+    let thread = manager
+        .read_thread(session)
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let cfg = toolpath_zed::DeriveConfig::default();
+    let path = toolpath_zed::derive_path(&thread, &cfg);
+    if path.steps.is_empty() {
+        anyhow::bail!("Zed thread {session} has no steps");
+    }
+    let cache_id = make_id(ArtifactType::Zed.name(), &path.path.id);
+    Ok(DerivedDoc {
+        cache_id,
+        doc: Graph::from_path(path),
+        provenance: Some(ArtifactRef {
+            artifact_type: ArtifactType::Zed,
+            id: session.to_string(),
+            path: None,
+            modified,
+            size: None,
+        }),
+    })
+}
+
 /// Derive a single Pi session given an explicit project + session.
 pub(crate) fn derive_pi_session(
     config: &Config,

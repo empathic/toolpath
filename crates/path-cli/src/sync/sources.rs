@@ -78,7 +78,9 @@ pub(crate) fn source_for<'a>(
         ArtifactType::Cursor => Some(Box::new(CursorSource(bundle.cursor.as_ref()?))),
         ArtifactType::Pi => Some(Box::new(PiSource(bundle.pi.as_ref()?))),
         ArtifactType::Copilot => Some(Box::new(CopilotSource(bundle.copilot.as_ref()?))),
-        ArtifactType::Git => None,
+        // Not in the harness bundle yet: Zed threads are listed and
+        // imported on demand, not cache-synced.
+        ArtifactType::Zed | ArtifactType::Git => None,
     }
 }
 

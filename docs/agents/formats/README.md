@@ -61,6 +61,9 @@ culting.
 - **[`pi.md`](pi.md)** — Pi (pi.dev) terminal coding agent sessions
   under `~/.pi/agent/sessions/--<encoded-cwd>--/`, JSONL with a
   session header line plus tree-shaped entries.
+- **[`zed.md`](zed.md)** — Zed's agent-panel threads in SQLite
+  (`threads/threads.db` under Zed's data dir), one JSON or zstd blob
+  per thread. Read by **`toolpath-zed`**; no projector yet.
 
 The Claude Code reference is the most detailed because it's the
 longest-standing provider and has the most moving parts (JSONL

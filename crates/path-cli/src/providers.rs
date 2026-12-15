@@ -124,6 +124,15 @@ pub(crate) fn pi_convo(config: &Config, base: Option<&Path>) -> toolpath_pi::PiC
     toolpath_pi::PiConvo::with_resolver(resolver)
 }
 
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn zed_convo(config: &Config) -> toolpath_zed::ZedConvo {
+    let mut resolver = toolpath_zed::PathResolver::new();
+    if let Some(home) = config.home_dir() {
+        resolver = resolver.with_home(home);
+    }
+    toolpath_zed::ZedConvo::with_resolver(resolver)
+}
+
 /// The production [`HarnessBundle`], every provider built from
 /// `config`. Each provider is included unconditionally (construction
 /// does not fail on a missing home dir); consumers skip the ones whose
