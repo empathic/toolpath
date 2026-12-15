@@ -64,6 +64,10 @@ culting.
 - **[`zed.md`](zed.md)** — Zed's agent-panel threads in SQLite
   (`threads/threads.db` under Zed's data dir), one JSON or zstd blob
   per thread. Read by **`toolpath-zed`**; no projector yet.
+- **[`vibe.md`](vibe.md)** — Mistral Vibe sessions under
+  `~/.vibe/logs/session/` (legacy `session_*_<id8>/` and `unified/<id>/`
+  folders), `meta.json` plus `messages.jsonl`. Read by **`toolpath-vibe`**;
+  unified journal not read, no projector.
 
 The Claude Code reference is the most detailed because it's the
 longest-standing provider and has the most moving parts (JSONL

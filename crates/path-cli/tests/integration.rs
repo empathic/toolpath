@@ -2397,6 +2397,93 @@ fn opencode_current_schema_syncs_and_import_is_recorded() {
     }
 }
 
+// ── Vibe (synthetic fixture: no real Vibe session with messages has been recorded) ──
+
+/// A temp `$HOME` holding one synthetic legacy session
+/// (`session_<stamp>_<id8>/{meta.json,messages.jsonl}`) and one synthetic
+/// unified session with a `meta.json` only. Returns the home and the
+/// legacy session id.
+fn vibe_home_fixture() -> (tempfile::TempDir, String) {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".vibe/logs/session");
+    let id = "0a1b2c3d-4e5f-6789-abcd-ef0123456789".to_string();
+
+    let legacy = root.join("session_20261215_100000_0a1b2c3d");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let meta = serde_json::json!({
+        "session_id": id,
+        "title": "hello vibe",
+        "start_time": "2026-12-15T10:00:00Z",
+        "end_time": "2026-12-15T10:05:00Z",
+        "environment": {"working_directory": "/work/demo"},
+    });
+    std::fs::write(legacy.join("meta.json"), meta.to_string()).unwrap();
+    let lines = [
+        serde_json::json!({"role": "system", "content": "prompt"}),
+        serde_json::json!({"role": "user", "content": "hello vibe"}),
+        serde_json::json!({"role": "assistant", "content": "hi there"}),
+    ];
+    let body: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    std::fs::write(legacy.join("messages.jsonl"), body.join("\n") + "\n").unwrap();
+
+    let unified = root.join("unified/f59af9bf-8e54-75b1-8dfc-d0700e982328");
+    std::fs::create_dir_all(&unified).unwrap();
+    let meta = serde_json::json!({
+        "session_id": "f59af9bf-8e54-75b1-8dfc-d0700e982328",
+        "start_time": "2026-12-14T09:00:00Z",
+        "environment": {"working_directory": "/home/user/project"},
+    });
+    std::fs::write(unified.join("meta.json"), meta.to_string()).unwrap();
+    (home, id)
+}
+
+/// Run the CLI with `home` as `HOME` and `USERPROFILE`, `VIBE_HOME` unset.
+fn vibe_cmd(home: &std::path::Path) -> Command {
+    let mut c = cmd();
+    c.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env_remove("VIBE_HOME");
+    c
+}
+
+#[test]
+fn list_vibe_json_shows_both_layouts() {
+    let (home, id) = vibe_home_fixture();
+    vibe_cmd(home.path())
+        .args(["p", "list", "vibe", "--format", "json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(id.as_str()))
+        .stdout(predicate::str::contains("\"source\": \"vibe\""))
+        .stdout(predicate::str::contains(
+            "f59af9bf-8e54-75b1-8dfc-d0700e982328",
+        ))
+        .stdout(predicate::str::contains("/work/demo"));
+}
+
+#[test]
+fn show_vibe_renders_markdown() {
+    let (home, id) = vibe_home_fixture();
+    vibe_cmd(home.path())
+        .args(["show", "vibe", "--session", &id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hello vibe"));
+}
+
+#[test]
+fn import_vibe_writes_cache() {
+    let (home, id) = vibe_home_fixture();
+    let cfg = tempfile::tempdir().unwrap();
+    vibe_cmd(home.path())
+        .args(["p", "import", "vibe", "--session", &id])
+        .env("TOOLPATH_CONFIG_DIR", cfg.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("vibe-path-vibe-"))
+        .stderr(predicate::str::contains("Imported"));
+}
+
 // ── Zed fixture ──────────────────────────────────────────────────────
 
 /// A temp `$HOME` holding a Zed `threads.db` with one JSON-blob thread.

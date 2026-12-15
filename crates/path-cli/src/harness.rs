@@ -88,9 +88,9 @@ impl ArtifactType {
             ArtifactType::Cursor => Some(Harness::Cursor),
             ArtifactType::Pi => Some(Harness::Pi),
             ArtifactType::Copilot => Some(Harness::Copilot),
-            // Zed threads are read-only for now: no projector, so no
-            // resume target.
-            ArtifactType::Zed => None,
+            // Zed threads and Vibe sessions are read-only for now: no
+            // projector, so no resume target.
+            ArtifactType::Zed | ArtifactType::Vibe => None,
             ArtifactType::Git => None,
         }
     }

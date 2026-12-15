@@ -24,12 +24,13 @@ pub enum ArtifactType {
     Pi,
     Copilot,
     Zed,
+    Vibe,
     Git,
 }
 
 impl ArtifactType {
     /// Every artifact type, in presentation order.
-    pub(crate) const ALL: [ArtifactType; 9] = [
+    pub(crate) const ALL: [ArtifactType; 10] = [
         ArtifactType::Claude,
         ArtifactType::Gemini,
         ArtifactType::Codex,
@@ -38,6 +39,7 @@ impl ArtifactType {
         ArtifactType::Pi,
         ArtifactType::Copilot,
         ArtifactType::Zed,
+        ArtifactType::Vibe,
         ArtifactType::Git,
     ];
 
@@ -51,6 +53,7 @@ impl ArtifactType {
             ArtifactType::Pi => "pi",
             ArtifactType::Copilot => "copilot",
             ArtifactType::Zed => "zed",
+            ArtifactType::Vibe => "vibe",
             ArtifactType::Git => "git",
         }
     }
@@ -185,6 +188,7 @@ mod type_tests {
         assert!(!ArtifactType::Opencode.path_keyed());
         assert!(!ArtifactType::Cursor.path_keyed());
         assert!(!ArtifactType::Zed.path_keyed());
+        assert!(!ArtifactType::Vibe.path_keyed());
         assert!(ArtifactType::Git.path_keyed());
     }
 
