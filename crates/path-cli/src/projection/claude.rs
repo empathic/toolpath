@@ -22,7 +22,17 @@ pub(crate) fn project_claude(
     path: &toolpath::v1::Path,
     project_dir: &std::path::Path,
 ) -> Result<ClaudeProjection> {
-    let conv = build_claude_conversation(path)?;
+    let mut conv = build_claude_conversation(path)?;
+    // Claude Code accepts only a UUID as a session id. A source whose ids
+    // are not UUIDs (an Amp thread is `T-…`) gets a fresh one.
+    if uuid::Uuid::parse_str(&conv.session_id).is_err() {
+        let old = std::mem::replace(&mut conv.session_id, uuid::Uuid::new_v4().to_string());
+        for entry in &mut conv.entries {
+            if entry.session_id.as_deref() == Some(old.as_str()) {
+                entry.session_id = Some(conv.session_id.clone());
+            }
+        }
+    }
     if claude_session_file(&conv.session_id, project_dir)?.is_some() {
         return Ok(ClaudeProjection::AlreadyLocal {
             session_id: conv.session_id,
@@ -115,7 +125,7 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
 
         // Use a deterministic session id embedded in the artifact key.
-        let session_id = "claude-wrapper-test-session";
+        let session_id = "6f1c2a4e-9b7d-4e3a-8c51-2d0f7a9b3e11";
         let path = make_convo_path(&format!("claude-code://{}", session_id));
 
         let _g = crate::config::TEST_ENV_LOCK
@@ -154,7 +164,7 @@ mod tests {
         let cwd = temp.path().join("proj");
         std::fs::create_dir_all(&cwd).unwrap();
 
-        let session_id = "claude-clobber-test-session";
+        let session_id = "0b8e5d27-41c6-4f9a-9a3e-7c2d1e6f8a45";
         let path = make_convo_path(&format!("claude-code://{}", session_id));
 
         let _g = crate::config::TEST_ENV_LOCK

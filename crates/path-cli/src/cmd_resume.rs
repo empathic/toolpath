@@ -16,8 +16,8 @@
 //! With `--harness X`, `X` is validated against `$PATH` and used.
 //! Without `--harness`, an `fzf` picker shows installed harnesses
 //! with the source harness pre-selected. Source comes from
-//! `path.meta.source` (`claude-code`, `gemini-cli`, `codex`,
-//! `opencode`, `pi`) with actor-string fallback.
+//! `path.meta.source` (`claude-code`, `gemini-cli`, `codex`, `copilot`,
+//! `opencode`, `cursor`, `pi`, `amp`) with actor-string fallback.
 //!
 //! ## Project directory
 //!
@@ -82,6 +82,10 @@ pub struct ResumeArgs {
     pub cwd: Option<PathBuf>,
 
     /// Pin the resume target. Skips the interactive picker.
+    ///
+    /// Note: resuming into amp COSTS MONEY — amp threads are
+    /// server-authoritative, so resume creates a fresh server-side thread
+    /// and seeds it with one billed agent turn on your Amp account.
     #[arg(long, value_enum)]
     pub harness: Option<Harness>,
 
@@ -226,6 +230,7 @@ pub(crate) fn infer_source_harness(path: &TPath) -> Option<Harness> {
             "opencode" => return Some(Harness::Opencode),
             "cursor" => return Some(Harness::Cursor),
             "cursor-agent" => return Some(Harness::CursorAgent),
+            "amp" => return Some(Harness::Amp),
             "pi" => return Some(Harness::Pi),
             _ => {} // fall through to actor sniffing
         }
@@ -252,6 +257,9 @@ pub(crate) fn infer_source_harness(path: &TPath) -> Option<Harness> {
         }
         if actor.starts_with("agent:pi") {
             return Some(Harness::Pi);
+        }
+        if actor.starts_with("agent:amp") {
+            return Some(Harness::Amp);
         }
     }
     None
@@ -541,6 +549,7 @@ pub(crate) fn argv_for(harness: Harness, session_id: &str) -> Vec<String> {
             let _ = session_id;
             vec![".".into()]
         }
+        Harness::Amp => vec!["threads".into(), "continue".into(), session_id.into()],
         Harness::Pi => vec!["--session".into(), session_id.into()],
         Harness::CursorAgent => vec!["--resume".into(), session_id.into()],
     }
@@ -602,6 +611,7 @@ pub(crate) fn project_into_harness(
         Harness::Copilot => crate::projection::copilot::project_copilot(path, cwd),
         Harness::Opencode => crate::projection::opencode::project_opencode(path, cwd),
         Harness::Cursor => crate::projection::cursor::project_cursor(path, cwd),
+        Harness::Amp => crate::projection::amp::project_amp(path, cwd),
         Harness::Pi => crate::projection::pi::project_pi(path, cwd),
         Harness::CursorAgent => crate::projection::cursor_agent::project_cursor_agent(path, cwd),
     }
@@ -812,6 +822,22 @@ mod tests {
     fn infer_source_harness_actor_sniff_pi() {
         let path = make_path_with_actor("agent:pi");
         assert_eq!(infer_source_harness(&path), Some(Harness::Pi));
+    }
+
+    #[test]
+    fn infer_source_harness_meta_source_amp() {
+        let mut path = make_path_with_actor("agent:something-else");
+        path.meta = Some(PathMeta {
+            source: Some("amp".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(infer_source_harness(&path), Some(Harness::Amp));
+    }
+
+    #[test]
+    fn infer_source_harness_actor_sniff_amp() {
+        let path = make_path_with_actor("agent:amp");
+        assert_eq!(infer_source_harness(&path), Some(Harness::Amp));
     }
 
     #[test]
@@ -1100,6 +1126,16 @@ mod tests {
         assert_eq!(
             argv_for(Harness::Pi, "abc"),
             vec!["--session".to_string(), "abc".to_string()]
+        );
+        // Per the recon: `amp threads continue <id>` [observed for -x;
+        // inferred for the TUI] — see docs/agents/formats/amp/resume-and-sessions.md.
+        assert_eq!(
+            argv_for(Harness::Amp, "T-abc"),
+            vec![
+                "threads".to_string(),
+                "continue".to_string(),
+                "T-abc".to_string()
+            ]
         );
     }
 

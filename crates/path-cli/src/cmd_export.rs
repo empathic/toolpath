@@ -184,6 +184,30 @@ pub enum ExportTarget {
         #[arg(short, long, conflicts_with = "project")]
         output: Option<PathBuf>,
     },
+    /// Project a toolpath document into an Amp thread (preview)
+    Amp {
+        /// Input: cache id (e.g. `amp-abc`) or path to a toolpath JSON file
+        #[arg(short, long)]
+        input: String,
+
+        /// Target project directory. COSTS MONEY: Amp threads are
+        /// server-authoritative (there is no local thread store), so this
+        /// flag creates a NEW thread on your Amp account with `amp threads
+        /// new` and then runs one billed agent turn to seed it with the
+        /// prior session. Existing threads are never touched. What is
+        /// transferred is a rendered Markdown transcript, not native Amp
+        /// tool blocks; the full-fidelity projection is saved to
+        /// `~/.toolpath/amp-projected/`. Use --output for a dry run that
+        /// contacts nothing.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Output the projected thread-export document as pretty JSON to
+        /// this file. Mutually exclusive with --project. With neither,
+        /// prints it to stdout.
+        #[arg(short, long, conflicts_with = "project")]
+        output: Option<PathBuf>,
+    },
     /// Project a toolpath document into a Cursor (IDE) composer
     Cursor {
         /// Input: cache id (e.g. `cursor-abc`) or path to a toolpath JSON file
@@ -272,6 +296,11 @@ pub fn run(target: ExportTarget) -> Result<()> {
             project,
             output,
         } => run_copilot(input, project, output),
+        ExportTarget::Amp {
+            input,
+            project,
+            output,
+        } => run_amp(input, project, output),
         ExportTarget::Cursor {
             input,
             project,
@@ -595,6 +624,50 @@ fn write_to_stdout(conversation: &toolpath_gemini::types::Conversation) -> Resul
 }
 
 // ── Pi ────────────────────────────────────────────────────────────────
+
+/// `path p export amp` — create and seed a fresh Amp thread (`--project`,
+/// costs one billed turn), or emit the projected thread document to a file
+/// (`--output`) or stdout (neither — contacts nothing).
+fn run_amp(input: String, project: Option<PathBuf>, output: Option<PathBuf>) -> Result<()> {
+    #[cfg(target_os = "emscripten")]
+    {
+        let _ = (input, project, output);
+        anyhow::bail!("'path p export amp' requires a native environment");
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let path = load_path_doc(&input)?;
+        match (project, output) {
+            (Some(project_dir), None) => {
+                // `write_into_amp_project` already prints the resume recipe
+                // (it owns the thread id the server assigned).
+                crate::projection::amp::project_amp(&path, &project_dir)?;
+            }
+            (None, out) => {
+                // No target dir: emit the export document to the file (or
+                // stdout) without contacting the Amp server, keeping the
+                // source's recorded working_dir as provenance.
+                let export = crate::projection::amp::build_amp_session(&path, None)?;
+                let json = serde_json::to_string_pretty(&export)?;
+                match out {
+                    Some(out_path) => {
+                        std::fs::write(&out_path, format!("{json}\n"))
+                            .with_context(|| format!("write {}", out_path.display()))?;
+                        eprintln!(
+                            "Wrote Amp thread export ({} messages) to {}",
+                            export.messages.len(),
+                            out_path.display()
+                        );
+                    }
+                    None => println!("{json}"),
+                }
+            }
+            (Some(_), Some(_)) => unreachable!("clap enforces conflicts_with"),
+        }
+        Ok(())
+    }
+}
 
 fn run_pi(input: String, project: Option<PathBuf>, output: Option<PathBuf>) -> Result<()> {
     #[cfg(target_os = "emscripten")]

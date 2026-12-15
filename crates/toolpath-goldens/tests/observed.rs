@@ -54,6 +54,12 @@ fn recordings() -> Vec<(Agent, String, String)> {
         };
         for e in entries.filter_map(Result::ok) {
             let name = e.file_name().to_string_lossy().into_owned();
+            // Amp is not a goldens baseline agent (no `Agent` variant yet);
+            // its fixture is exercised by toolpath-amp and the path-cli
+            // matrix.
+            if name == "amp" {
+                continue;
+            }
             if dir == "goldens" && Agent::ALL.iter().any(|a| a.name() == name) {
                 continue;
             }

@@ -125,6 +125,15 @@ pub(crate) fn pi_convo(config: &Config, base: Option<&Path>) -> toolpath_pi::PiC
 }
 
 #[cfg(not(target_os = "emscripten"))]
+pub(crate) fn amp_convo(config: &Config) -> toolpath_amp::AmpConvo {
+    let mut resolver = toolpath_amp::PathResolver::new();
+    if let Some(home) = config.home_dir() {
+        resolver = resolver.with_home(home);
+    }
+    toolpath_amp::AmpConvo::with_resolver(resolver)
+}
+
+#[cfg(not(target_os = "emscripten"))]
 pub(crate) fn vibe_convo(config: &Config) -> toolpath_vibe::VibeConvo {
     let mut resolver = toolpath_vibe::PathResolver::new();
     if let Some(home) = config.home_dir() {
@@ -148,6 +157,7 @@ pub(crate) fn harness_bundle(config: &Config) -> HarnessBundle {
         opencode: Some(opencode_convo(config)),
         cursor: Some(cursor_convo(config)),
         pi: Some(pi_convo(config, None)),
+        amp: Some(amp_convo(config)),
     }
 }
 
