@@ -2,6 +2,59 @@
 
 All notable changes to the Toolpath workspace are documented here.
 
+## path-cli 0.33.0 — unreleased
+
+- **`path-cli`** (0.33.0): a remote record also holds whether the
+  remote path carries a `path.parent` (`has_parent`: a continuation,
+  whose owned ids are read from the server; absent in older records,
+  read as false). Only an authed `path share` writes one, after a successful
+  push; `p export pathbase`, a full dump with unsettled steps, no longer
+  writes one.
+- **`path-cli`** (0.33.0): path sync client. An authed `path share`
+  pushes every step. Each pass that reads the source (a known,
+  unchanged stamp sends nothing) re-sends what the last pass sent from
+  the first turn of its last message group on, so a step is re-sent
+  until a later message group follows it; a re-sent step replaces the
+  stored one while the remote path is mutable. When the
+  session already has a record on the destination, it appends the steps
+  it gained to that path instead of uploading another graph: by
+  position when the record still matches the derive, and then re-sends
+  as above; by step id when it does not, sending on that pass only the
+  steps the server lacks and leaving every stored step as it is; from
+  the next pass the open region follows the local derive again, so a
+  stored step newer than the local copy is overwritten then. A frozen
+  remote path is continued in a new graph holding the steps the
+  server lacks, whose path names the frozen graph as `parent` by the URL
+  the server reports for it; a remote path the server no longer has, or
+  one that refuses a step stored along its parents, is recreated. A
+  server without the sync routes (a page or a bare 404 where the API
+  should answer) fails the session, naming the route.
+  `path share --all` shares every session in scope through the same
+  code: new sessions are created, recorded ones whose source stamp is
+  unchanged are skipped without deriving, the rest are derived and then
+  sent where their recorded working directory's remote says (the user's
+  `pathstash` is created when a session first needs it).
+  `--project-under <dir>` and `--harness` narrow the scope; a plan
+  heading precedes the confirmation (`--yes` skips it, `--dry-run` stops
+  there); a summary of outcomes and failures ends the pass, which exits
+  non-zero if any session failed. Requires login, checked before
+  anything else; refuses `--no-cache`. `just acceptance` runs the sync
+  acceptance tests against a running Pathbase.
+- **`pathbase-client`** (0.4.0): regenerate from the Pathbase branch
+  that carries `path.parent` and the routes around it: the error codes
+  `invalid_parent`, `parent_not_frozen`, `parent_unavailable` and
+  `inherited_step_redefined` (and the `409` on `create_graph` and
+  `create_anon_graph`), the step-ids route with `truncated_at`, the
+  graph summary (`GET …/graphs/{id}/summary`: the graph row with its
+  readable paths, each with `step_count` and `parent`), freeze, the
+  graph and repo dependents routes (a `DependentsResponse` capped by
+  `?limit=`), a path's children, branch, line, composed and structure
+  views. `ApiErrorCode` gains variants and `GraphSummaryResponse` a
+  required `head_paths`, hence the minor bump. `build.rs` fails the
+  build when the spec no longer lists a field it makes optional for
+  older servers.
+- **`toolpath-cli`** (0.33.0): lockstep bump of the deprecated shim.
+
 ## toolpath 0.8.0 — 2026-10-07
 
 - **`toolpath`** (0.8.0): `PathIdentity.parent` names the step in
