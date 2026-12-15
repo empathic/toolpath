@@ -28,6 +28,16 @@ for meta in vibe.list_sessions()? {
 # Ok::<(), toolpath_vibe::VibeError>(())
 ```
 
+## Limits
+
+Unified sessions (what Vibe 3.1.5 writes) list with their metadata but
+show no turns. Their transcript is a hash-chained event log in
+`journal/<16-digit>.jsonl`, which would have to be replayed
+(`core_input`, the `action_*` records and `projection_delta`). That stays
+unread until a real journal exists to check a replay against; a real one
+needs a paid Mistral plan. No real session with messages has been
+recorded either, so the tests are synthetic and there is no golden.
+
 ## What is read
 
 - User messages become user turns (`input_text` when present).

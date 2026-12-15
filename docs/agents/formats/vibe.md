@@ -50,11 +50,36 @@ treats a missing `messages.jsonl` as an empty session, not an error.
 An observed unified session directory holds `meta.json` (a
 "legacy-shaped" sidecar) and `scheduled-loops.json`; the registry
 (`active/.registry`) and `plugins/` sit beside it. By source the unified
-transcript lives in the harness journal (`journal/NNNN.jsonl`,
+transcript lives in the harness journal (`journal/<16-digit>.jsonl`,
 `generations/`, `CURRENT`). **The reader does not read the journal.**
 Whether the unified harness ever writes a `messages.jsonl` is unknown;
 the one observed session had none. A unified session therefore lists
-and shows as empty unless a `messages.jsonl` is present.
+with its metadata and shows no turns unless a `messages.jsonl` is
+present.
+
+#### The journal (source-only, unread)
+
+Paths below are in `harness/runtimes/python/python/mistralai_vibe_local_harness/vibe/`.
+
+- It is a hash-chained event log, not a message list: segments are
+  `journal/<16-digit>.jsonl` (`_storage.py:188-189`), and each record
+  carries `sequence`, `previous_record_sha256` and `record_sha256`
+  (`_storage.py:2100-2104`).
+- Record types (`_storage.py:2177-2193`): `command_reserved`,
+  `core_input`, `action_intent`, `action_result`,
+  `process_operation_dispatched`, `process_state_changed`,
+  `process_notification_submitted`, `callback_registered`,
+  `callback_resolved`, `receipt_succeeded`, `receipt_failed`,
+  `projection_advanced`, `projection_delta`, `session_relocated`.
+- Chat would come from replaying `core_input` (user input,
+  `_storage.py:1987-1995`), the `action_*` records (tool calls and
+  results) and `projection_delta`. `ProjectionDelta` is defined in the
+  Python source as `tuple[ProjectionOp, ...]` (`_storage.py:1678`), with
+  `ProjectionDeltaPayloadV1` at `_storage.py:2085`; replay is a fold over
+  the records (`_storage.py:2436`).
+- It stays unread until a real journal exists to check a replay
+  against. A real one needs a paid Mistral plan, and the only observed
+  session failed before any turn.
 
 ## `meta.json` (observed, 3.1.5)
 
