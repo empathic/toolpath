@@ -2483,3 +2483,86 @@ fn import_vibe_writes_cache() {
         .stdout(predicate::str::contains("vibe-path-vibe-"))
         .stderr(predicate::str::contains("Imported"));
 }
+
+// ── Zed fixture ──────────────────────────────────────────────────────
+
+/// A temp `$HOME` holding a Zed `threads.db` with one JSON-blob thread.
+/// Returns (temp_home, thread_id).
+fn zed_home_fixture() -> (tempfile::TempDir, String) {
+    let home = tempfile::tempdir().unwrap();
+    let data = if cfg!(target_os = "macos") {
+        home.path().join("Library/Application Support/Zed")
+    } else if cfg!(target_os = "windows") {
+        home.path().join("AppData/Local/Zed")
+    } else {
+        home.path().join(".local/share/zed")
+    };
+    let dir = data.join("threads");
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = rusqlite::Connection::open(dir.join("threads.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT NOT NULL, \
+         updated_at TEXT NOT NULL, data_type TEXT NOT NULL, data BLOB NOT NULL, \
+         parent_id TEXT, folder_paths TEXT, folder_paths_order TEXT, created_at TEXT)",
+    )
+    .unwrap();
+    let blob = serde_json::json!({
+        "version": "0.3.0",
+        "title": "hello zed",
+        "messages": [
+            {"User": {"id": "u1", "content": [{"Text": "hello zed"}]}},
+            {"Agent": {"content": [{"Text": "hi from the agent"}], "tool_results": {}}}
+        ],
+        "model": {"provider": "mistral", "model": "devstral"}
+    });
+    let id = "zed-thread-01".to_string();
+    conn.execute(
+        "INSERT INTO threads (id, summary, updated_at, data_type, data, folder_paths, created_at) \
+         VALUES (?1, 'hello zed', '2026-12-15T12:00:00Z', 'json', ?2, '/work/demo', '2026-12-15T11:59:00Z')",
+        rusqlite::params![id, serde_json::to_vec(&blob).unwrap()],
+    )
+    .unwrap();
+    (home, id)
+}
+
+/// Run the CLI with `home` as both `HOME` and `USERPROFILE`.
+fn zed_cmd(home: &std::path::Path) -> Command {
+    let mut c = cmd();
+    c.env("HOME", home).env("USERPROFILE", home);
+    c
+}
+
+#[test]
+fn list_zed_json_shows_thread() {
+    let (home, id) = zed_home_fixture();
+    zed_cmd(home.path())
+        .args(["p", "list", "zed", "--format", "json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(id.as_str()))
+        .stdout(predicate::str::contains("\"source\": \"zed\""))
+        .stdout(predicate::str::contains("/work/demo"));
+}
+
+#[test]
+fn show_zed_renders_markdown() {
+    let (home, id) = zed_home_fixture();
+    zed_cmd(home.path())
+        .args(["show", "zed", "--session", &id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hello zed"));
+}
+
+#[test]
+fn import_zed_writes_cache() {
+    let (home, id) = zed_home_fixture();
+    let cfg = tempfile::tempdir().unwrap();
+    zed_cmd(home.path())
+        .args(["p", "import", "zed", "--session", &id])
+        .env("TOOLPATH_CONFIG_DIR", cfg.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("zed-path-zed-"))
+        .stderr(predicate::str::contains("Imported"));
+}

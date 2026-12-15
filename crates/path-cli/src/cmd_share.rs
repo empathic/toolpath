@@ -1071,6 +1071,7 @@ fn derive_session(
         ArtifactType::Codex => crate::derive::derive_codex_session(&config, session),
         ArtifactType::Opencode => crate::derive::derive_opencode_session(&config, session, false),
         ArtifactType::Cursor => crate::derive::derive_cursor_session(&config, session),
+        ArtifactType::Zed => crate::derive::derive_zed_session(&config, session),
         ArtifactType::Vibe => crate::derive::derive_vibe_session(&config, session),
         ArtifactType::Git => {
             anyhow::bail!("share only handles agent sessions; git artifacts go through `p import`")

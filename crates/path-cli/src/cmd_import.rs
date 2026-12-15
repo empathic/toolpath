@@ -168,6 +168,20 @@ pub enum ImportSource {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Import from Zed agent-panel threads in `threads.db`
+    Zed {
+        /// Thread id (default: the most recently updated thread)
+        #[arg(short, long)]
+        session: Option<String>,
+
+        /// Process all threads (emits one Path per thread)
+        #[arg(long)]
+        all: bool,
+
+        /// Filter by workspace folder path (absolute)
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Import from Mistral Vibe session logs
     Vibe {
         /// Session id or unique prefix (default: the most recently updated session)
@@ -346,6 +360,11 @@ fn derive(source: ImportSource, config: &Config) -> Result<Vec<DerivedDoc>> {
             all,
             project,
         } => derive_cursor(session, all, project, config),
+        ImportSource::Zed {
+            session,
+            all,
+            project,
+        } => derive_zed(session, all, project, config),
         ImportSource::Vibe {
             session,
             all,
@@ -1387,6 +1406,60 @@ fn derive_vibe(
             match crate::derive::derive_vibe_session_with(&manager, &m.id) {
                 Ok(doc) => out.push(doc),
                 Err(e) => eprintln!("Warning: skipping session {}: {e}", m.id),
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ── Zed ─────────────────────────────────────────────────────────────────
+
+fn derive_zed(
+    session: Option<String>,
+    all: bool,
+    project: Option<String>,
+    config: &Config,
+) -> Result<Vec<DerivedDoc>> {
+    #[cfg(target_os = "emscripten")]
+    {
+        let _ = (session, all, project, config);
+        anyhow::bail!(
+            "'path import zed' requires a native environment (SQLite not available under wasm)"
+        );
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let manager = providers::zed_convo(config);
+        if let Some(s) = session {
+            return Ok(vec![crate::derive::derive_zed_session_with(&manager, &s)?]);
+        }
+        let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        let want = project.as_deref().map(canon);
+        // `list_threads` is newest first.
+        let metas: Vec<_> = manager
+            .list_threads()
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+            .into_iter()
+            .filter(|m| match &want {
+                None => true,
+                Some(w) => m.folder_paths.iter().any(|f| &canon(f) == w),
+            })
+            .collect();
+        if metas.is_empty() {
+            anyhow::bail!("No Zed agent threads found");
+        }
+        if !all {
+            return Ok(vec![crate::derive::derive_zed_session_with(
+                &manager,
+                &metas[0].id,
+            )?]);
+        }
+        let mut out = Vec::with_capacity(metas.len());
+        for m in &metas {
+            match crate::derive::derive_zed_session_with(&manager, &m.id) {
+                Ok(doc) => out.push(doc),
+                Err(e) => eprintln!("Warning: skipping thread {}: {e}", m.id),
             }
         }
         Ok(out)

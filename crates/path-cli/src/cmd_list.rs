@@ -59,6 +59,13 @@ pub enum ListSource {
         #[arg(short, long)]
         project: Option<String>,
     },
+    /// List Zed agent-panel threads (global, newest first). Reads
+    /// `<data-dir>/threads/threads.db`.
+    Zed {
+        /// Filter by workspace folder path (absolute).
+        #[arg(short, long)]
+        project: Option<String>,
+    },
     /// List Mistral Vibe sessions (global, newest first). Reads
     /// `$VIBE_HOME/logs/session` (default `~/.vibe/logs/session`).
     Vibe {
@@ -125,6 +132,7 @@ pub fn run(
         ListSource::Opencode { project } => run_opencode(project, fmt, config),
         ListSource::Cursor { project } => run_cursor(project, fmt, config),
         ListSource::Pi { project, base } => run_pi(project, base, fmt, config),
+        ListSource::Zed { project } => run_zed(project, fmt, config),
         ListSource::Vibe { project } => run_vibe(project, fmt, config),
     }
 }
@@ -1067,6 +1075,101 @@ fn run_vibe(project: Option<String>, fmt: ListFormat, config: &Config) -> Result
                             date,
                             m.working_dir.as_deref().unwrap_or("<no dir>"),
                             truncate(m.title.as_deref().unwrap_or(""), 60)
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ── Zed ─────────────────────────────────────────────────────────────────────
+
+fn run_zed(project: Option<String>, fmt: ListFormat, config: &Config) -> Result<()> {
+    #[cfg(target_os = "emscripten")]
+    {
+        let _ = (project, fmt, config);
+        anyhow::bail!(
+            "'path list zed' requires a native environment (SQLite not available under wasm)"
+        );
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let manager = providers::zed_convo(config);
+        let mut metas = if manager.exists() {
+            manager
+                .list_threads()
+                .map_err(|e| anyhow::anyhow!("{}", e))?
+        } else {
+            Vec::new()
+        };
+
+        // Folder filter: keep threads that list the folder among their
+        // workspace folders, compared canonically.
+        if let Some(filter) = &project {
+            let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+            let want = canon(filter);
+            metas.retain(|m| m.folder_paths.iter().any(|f| canon(f) == want));
+        }
+
+        match fmt {
+            ListFormat::Json => {
+                let items: Vec<serde_json::Value> = metas
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "id": m.id,
+                            "parent_id": m.parent_id,
+                            "title": m.title,
+                            "folder_paths": m.folder_paths,
+                            "created_at": m.created_at.map(|t| t.to_rfc3339()),
+                            "updated_at": m.updated_at.map(|t| t.to_rfc3339()),
+                        })
+                    })
+                    .collect();
+                let output = serde_json::json!({
+                    "source": "zed",
+                    "project": project,
+                    "sessions": items,
+                });
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            }
+            ListFormat::Tsv => {
+                for m in &metas {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        sanitize_tsv(&m.id),
+                        m.updated_at.map(|t| t.to_rfc3339()).unwrap_or_default(),
+                        sanitize_tsv(m.folder_paths.first().map(String::as_str).unwrap_or("")),
+                        sanitize_tsv(&m.title),
+                    );
+                }
+            }
+            ListFormat::Pretty => {
+                if metas.is_empty() {
+                    println!("No Zed agent threads found in threads.db.");
+                } else {
+                    println!("Zed agent threads:");
+                    println!();
+                    for m in &metas {
+                        let date = m
+                            .updated_at
+                            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let id_short: String = m.id.chars().take(8).collect();
+                        let ws = m
+                            .folder_paths
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "<no folder>".to_string());
+                        println!(
+                            "  {}  {}  {}  {}",
+                            id_short,
+                            date,
+                            ws,
+                            truncate(&m.title, 60)
                         );
                     }
                 }

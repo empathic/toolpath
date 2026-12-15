@@ -3272,6 +3272,7 @@ dependencies = [
  "toolpath-opencode",
  "toolpath-pi",
  "toolpath-vibe",
+ "toolpath-zed",
  "typed-path",
  "url",
  "uuid",
@@ -5784,6 +5785,21 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "walkdir",
+ "zstd",
+]
+
+[[package]]
+name = "toolpath-zed"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toolpath",
+ "toolpath-convo",
  "zstd",
 ]
 

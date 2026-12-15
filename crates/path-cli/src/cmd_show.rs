@@ -85,6 +85,16 @@ pub enum ShowSource {
         #[arg(long, hide = true)]
         project: Option<std::path::PathBuf>,
     },
+    /// Show a Zed agent thread as a markdown summary
+    Zed {
+        /// Thread id
+        #[arg(short, long)]
+        session: String,
+
+        /// Compatibility shim for the unified `path share` preview template; ignored.
+        #[arg(long, hide = true)]
+        project: Option<std::path::PathBuf>,
+    },
     /// Show a Pi (pi.dev) session as a markdown summary
     Pi {
         /// Project path
@@ -197,6 +207,17 @@ fn derive_one(source: ShowSource, config: &Config) -> Result<toolpath::v1::Path>
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             let cfg = toolpath_vibe::DeriveConfig::default();
             Ok(toolpath_vibe::derive_path(&s, &cfg))
+        }
+        ShowSource::Zed {
+            session,
+            project: _,
+        } => {
+            let manager = providers::zed_convo(config);
+            let thread = manager
+                .read_thread(&session)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let cfg = toolpath_zed::DeriveConfig::default();
+            Ok(toolpath_zed::derive_path(&thread, &cfg))
         }
         ShowSource::Pi {
             project,

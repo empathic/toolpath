@@ -61,6 +61,9 @@ culting.
 - **[`pi.md`](pi.md)** — Pi (pi.dev) terminal coding agent sessions
   under `~/.pi/agent/sessions/--<encoded-cwd>--/`, JSONL with a
   session header line plus tree-shaped entries.
+- **[`zed.md`](zed.md)** — Zed's agent-panel threads in SQLite
+  (`threads/threads.db` under Zed's data dir), one JSON or zstd blob
+  per thread. Read by **`toolpath-zed`**; no projector yet.
 - **[`vibe.md`](vibe.md)** — Mistral Vibe sessions under
   `~/.vibe/logs/session/` (legacy `session_*_<id8>/` and `unified/<id>/`
   folders), `meta.json` plus `messages.jsonl`. Read by **`toolpath-vibe`**;

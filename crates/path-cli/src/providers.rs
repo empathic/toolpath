@@ -125,6 +125,15 @@ pub(crate) fn pi_convo(config: &Config, base: Option<&Path>) -> toolpath_pi::PiC
 }
 
 #[cfg(not(target_os = "emscripten"))]
+pub(crate) fn zed_convo(config: &Config) -> toolpath_zed::ZedConvo {
+    let mut resolver = toolpath_zed::PathResolver::new();
+    if let Some(home) = config.home_dir() {
+        resolver = resolver.with_home(home);
+    }
+    toolpath_zed::ZedConvo::with_resolver(resolver)
+}
+
+#[cfg(not(target_os = "emscripten"))]
 pub(crate) fn vibe_convo(config: &Config) -> toolpath_vibe::VibeConvo {
     let mut resolver = toolpath_vibe::PathResolver::new();
     if let Some(home) = config.home_dir() {
@@ -293,6 +302,18 @@ mod tests {
         assert_eq!(
             manager.resolver().sessions_dir(),
             PathBuf::from("/home/jailed/.pi/agent/sessions")
+        );
+    }
+
+    #[test]
+    fn zed_convo_roots_at_config_home() {
+        let manager = zed_convo(&config_with_home());
+        assert!(
+            manager
+                .resolver()
+                .db_path()
+                .unwrap()
+                .starts_with("/home/jailed")
         );
     }
 

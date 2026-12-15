@@ -1,0 +1,24 @@
+[package]
+name = "toolpath-zed"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository = "https://github.com/empathic/toolpath"
+description = "Derive Toolpath provenance documents from Zed agent-panel threads (threads.db)"
+keywords = ["zed", "provenance", "toolpath", "audit", "ai"]
+categories = ["development-tools"]
+exclude = ["**/.qual"]
+
+[dependencies]
+toolpath = { workspace = true }
+toolpath-convo = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rusqlite = { workspace = true }
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = { workspace = true }
