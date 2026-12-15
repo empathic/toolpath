@@ -214,12 +214,15 @@ pub fn to_view(session: &Session) -> ConversationView {
         id: session.id.clone(),
         started_at: session.started_at(),
         last_activity: session.last_activity(),
-        turns,
+        items: turns
+            .into_iter()
+            .map(toolpath_convo::Item::Turn)
+            .chain(events.into_iter().map(toolpath_convo::Item::Event))
+            .collect(),
         total_usage,
         provider_id: Some(PROVIDER_ID.to_string()),
         files_changed,
         session_ids: Vec::new(),
-        events,
         base,
         producer: Some(ProducerInfo {
             name: PRODUCER_NAME.to_string(),
@@ -277,6 +280,7 @@ fn build_turn(msg: &Message, idx: usize, created_iso: Option<&str>) -> Turn {
                     input: tu.input.clone(),
                     result: None,
                     category: tool_category(&tu.name),
+                    background: None,
                 });
             }
             Block::Known(KnownBlock::ToolResult(_)) | Block::Unknown(_) => {}
@@ -322,8 +326,10 @@ fn build_turn(msg: &Message, idx: usize, created_iso: Option<&str>) -> Turn {
         timestamp,
         text: msg.text(),
         thinking: (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n\n")),
+        thinking_signature: None,
         tool_uses,
         model: msg.usage.as_ref().and_then(|u| u.model.clone()),
+        provider: None,
         stop_reason: msg.stop_reason().map(str::to_string),
         token_usage,
         attributed_token_usage: None, // Amp reports per message, not per block
@@ -617,13 +623,9 @@ mod tests {
     fn one_turn_per_message_except_tool_result_plumbing() {
         let view = real_view();
         // 24 messages = 1 human prompt + 12 assistant + 11 tool-result-only.
-        assert_eq!(view.turns.len(), 13);
-        let users = view.turns.iter().filter(|t| t.role == Role::User).count();
-        let assistants = view
-            .turns
-            .iter()
-            .filter(|t| t.role == Role::Assistant)
-            .count();
+        assert_eq!(view.turns().count(), 13);
+        let users = view.turns().filter(|t| t.role == Role::User).count();
+        let assistants = view.turns().filter(|t| t.role == Role::Assistant).count();
         assert_eq!(users, 1, "tool-result messages are not turns");
         assert_eq!(assistants, 12);
     }
@@ -631,12 +633,12 @@ mod tests {
     #[test]
     fn turn_ids_are_protocol_message_ids_chained_linearly() {
         let view = real_view();
-        assert_eq!(view.turns[0].id, "M-033wt7sbSDccKHLOPDTqjB");
-        assert!(view.turns[0].parent_id.is_none());
-        for pair in view.turns.windows(2) {
+        assert_eq!(view.turns().next().unwrap().id, "M-033wt7sbSDccKHLOPDTqjB");
+        assert!(view.turns().next().unwrap().parent_id.is_none());
+        for (parent, child) in view.turns().zip(view.turns().skip(1)) {
             assert_eq!(
-                pair[1].parent_id.as_deref(),
-                Some(pair[0].id.as_str()),
+                child.parent_id.as_deref(),
+                Some(parent.id.as_str()),
                 "linear parent chain"
             );
         }
@@ -645,7 +647,7 @@ mod tests {
     #[test]
     fn tool_results_merged_onto_originating_turns() {
         let view = real_view();
-        let tools: Vec<&ToolInvocation> = view.turns.iter().flat_map(|t| &t.tool_uses).collect();
+        let tools: Vec<&ToolInvocation> = view.turns().flat_map(|t| &t.tool_uses).collect();
         assert_eq!(tools.len(), 11);
         assert!(
             tools.iter().all(|t| t.result.is_some()),
@@ -663,8 +665,7 @@ mod tests {
     fn error_signalled_by_exit_code_not_status() {
         let view = real_view();
         let errored: Vec<&ToolInvocation> = view
-            .turns
-            .iter()
+            .turns()
             .flat_map(|t| &t.tool_uses)
             .filter(|t| t.result.as_ref().is_some_and(|r| r.is_error))
             .collect();
@@ -684,7 +685,7 @@ mod tests {
     #[test]
     fn categories_verbatim_names() {
         let view = real_view();
-        let tools: Vec<&ToolInvocation> = view.turns.iter().flat_map(|t| &t.tool_uses).collect();
+        let tools: Vec<&ToolInvocation> = view.turns().flat_map(|t| &t.tool_uses).collect();
         let by_cat = |c: ToolCategory| tools.iter().filter(|t| t.category == Some(c)).count();
         assert_eq!(by_cat(ToolCategory::Shell), 6);
         assert_eq!(by_cat(ToolCategory::FileWrite), 3);
@@ -698,7 +699,7 @@ mod tests {
     #[test]
     fn apply_patch_mutations_with_native_diffs() {
         let view = real_view();
-        let muts: Vec<&FileMutation> = view.turns.iter().flat_map(|t| &t.file_mutations).collect();
+        let muts: Vec<&FileMutation> = view.turns().flat_map(|t| &t.file_mutations).collect();
         assert_eq!(muts.len(), 3, "add notes.md, update notes.md, add count.sh");
         assert!(muts.iter().all(|m| m.tool_id.is_some()));
         assert!(muts.iter().all(|m| m.raw_diff.is_some()));
@@ -716,8 +717,7 @@ mod tests {
     #[test]
     fn task_becomes_delegation_with_backfilled_result() {
         let view = real_view();
-        let delegations: Vec<&DelegatedWork> =
-            view.turns.iter().flat_map(|t| &t.delegations).collect();
+        let delegations: Vec<&DelegatedWork> = view.turns().flat_map(|t| &t.delegations).collect();
         assert_eq!(delegations.len(), 1);
         let d = delegations[0];
         assert!(d.prompt.contains("Count the words"));
@@ -728,8 +728,7 @@ mod tests {
         assert!(d.turns.is_empty(), "no child thread exists");
         // The delegation correlates to the Task tool call by TU id.
         let task = view
-            .turns
-            .iter()
+            .turns()
             .flat_map(|t| &t.tool_uses)
             .find(|t| t.name == "Task")
             .unwrap();
@@ -739,13 +738,12 @@ mod tests {
     #[test]
     fn empty_thinking_maps_to_none() {
         let view = real_view();
-        let with_thinking = view.turns.iter().filter(|t| t.thinking.is_some()).count();
+        let with_thinking = view.turns().filter(|t| t.thinking.is_some()).count();
         // 5 of 12 thinking blocks carried text; the sealed-empty ones must
         // not become Some("").
         assert_eq!(with_thinking, 5);
         assert!(
-            view.turns
-                .iter()
+            view.turns()
                 .filter_map(|t| t.thinking.as_deref())
                 .all(|s| !s.trim().is_empty())
         );
@@ -754,7 +752,7 @@ mod tests {
     #[test]
     fn per_message_token_usage_no_grouping_no_attribution() {
         let view = real_view();
-        for t in &view.turns {
+        for t in view.turns() {
             assert!(t.group_id.is_none(), "usage is per-message; no grouping");
             assert!(t.attributed_token_usage.is_none(), "no per-block truth");
             if t.role == Role::Assistant {
@@ -764,7 +762,7 @@ mod tests {
                 assert!(t.token_usage.is_none(), "user turns carry no usage");
             }
         }
-        let m2 = &view.turns[1];
+        let m2 = view.turns().nth(1).unwrap();
         let u = m2.token_usage.as_ref().unwrap();
         assert_eq!(u.input_tokens, Some(0));
         assert_eq!(u.output_tokens, Some(117));
@@ -788,7 +786,7 @@ mod tests {
             r#"{"id":"T-z","messages":[{"role":"assistant","state":{"type":"complete","stopReason":"end_turn"},"usage":{"model":"m","timestamp":"2026-07-27T18:00:00.000Z","inputTokens":0,"outputTokens":0,"maxInputTokens":272000,"totalInputTokens":0,"cacheReadInputTokens":0,"cacheCreationInputTokens":0},"content":[{"type":"text","text":"hi"}]}]}"#,
         );
         assert!(
-            view.turns[0].token_usage.is_none(),
+            view.turns().next().unwrap().token_usage.is_none(),
             "placeholder, not spend"
         );
         assert!(view.total_usage.is_none());
@@ -813,13 +811,16 @@ mod tests {
     #[test]
     fn timestamps_model_and_stop_reason() {
         let view = real_view();
-        assert_eq!(view.turns[0].timestamp, "2026-07-27T18:34:15.723Z"); // meta.sentAt
-        let m2 = &view.turns[1];
+        assert_eq!(
+            view.turns().next().unwrap().timestamp,
+            "2026-07-27T18:34:15.723Z"
+        ); // meta.sentAt
+        let m2 = view.turns().nth(1).unwrap();
         assert_eq!(m2.timestamp, "2026-07-27T18:34:20.295Z"); // usage.timestamp
         assert_eq!(m2.model.as_deref(), Some("gpt-5.6-sol"));
         assert_eq!(m2.stop_reason.as_deref(), Some("tool_use"));
         assert_eq!(
-            view.turns.last().unwrap().stop_reason.as_deref(),
+            view.turns().last().unwrap().stop_reason.as_deref(),
             Some("end_turn")
         );
     }
@@ -844,14 +845,12 @@ mod tests {
     fn envelope_extras_become_events() {
         let view = real_view();
         let skill = view
-            .events
-            .iter()
+            .events()
             .find(|e| e.event_type == "skill.activated")
             .unwrap();
         assert_eq!(skill.data["name"], "using-superpowers");
         let meta = view
-            .events
-            .iter()
+            .events()
             .find(|e| e.event_type == "thread.meta")
             .unwrap();
         assert_eq!(meta.data["visibility"], "private");
@@ -930,8 +929,7 @@ mod tests {
     fn skill_result_content_flattened() {
         let view = real_view();
         let skill = view
-            .turns
-            .iter()
+            .turns()
             .flat_map(|t| &t.tool_uses)
             .find(|t| t.name == "skill")
             .unwrap();
@@ -944,8 +942,7 @@ mod tests {
     fn apply_patch_result_content_is_summary() {
         let view = real_view();
         let patch = view
-            .turns
-            .iter()
+            .turns()
             .flat_map(|t| &t.tool_uses)
             .find(|t| t.name == "apply_patch")
             .unwrap();
@@ -1015,7 +1012,10 @@ mod tests {
         let view = synthetic(
             r#"{"id":"T-ts","created":1785177254351,"messages":[{"role":"assistant","state":{"type":"complete","stopReason":"end_turn"},"content":[{"type":"text","text":"hi"}]}]}"#,
         );
-        assert_eq!(view.turns[0].timestamp, "2026-07-27T18:34:14.351Z");
+        assert_eq!(
+            view.turns().next().unwrap().timestamp,
+            "2026-07-27T18:34:14.351Z"
+        );
     }
 
     #[test]
@@ -1049,6 +1049,6 @@ mod tests {
         let view = synthetic(
             r#"{"id":"T-y","messages":[{"role":"user","content":[{"type":"tool_result","toolUseID":"TU-orphan","run":{"result":{"output":"x","exitCode":0},"status":"done"}}]}]}"#,
         );
-        assert!(view.turns.is_empty());
+        assert!(view.turns().next().is_none());
     }
 }

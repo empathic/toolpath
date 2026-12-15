@@ -25,11 +25,11 @@ fn wire_serde_value_identity() {
 fn view_shape_matches_source() {
     let view = to_view(&sample_session());
     // 6 messages = 1 user + 3 assistant + 2 tool-result-only.
-    assert_eq!(view.turns.len(), 4);
-    assert_eq!(view.turns[0].role, Role::User);
-    assert_eq!(view.turns[0].text, "add a main and run it");
+    assert_eq!(view.turns().count(), 4);
+    assert_eq!(view.turns().next().unwrap().role, Role::User);
+    assert_eq!(view.turns().next().unwrap().text, "add a main and run it");
 
-    let tools: Vec<_> = view.turns.iter().flat_map(|t| &t.tool_uses).collect();
+    let tools: Vec<_> = view.turns().flat_map(|t| &t.tool_uses).collect();
     assert_eq!(tools.len(), 2);
     assert!(tools.iter().all(|t| t.result.is_some()));
 
@@ -48,7 +48,8 @@ fn view_shape_matches_source() {
     assert_eq!(total.output_tokens, Some(42 + 21 + 7));
     assert_eq!(total.cache_read_tokens, Some(60 + 100 + 140));
     assert_eq!(
-        view.turns[3].thinking, None,
+        view.turns().nth(3).unwrap().thinking,
+        None,
         "empty summary is not Some(\"\")"
     );
 }
@@ -110,6 +111,7 @@ fn foreign_claude_session_round_trips_through_amp() {
             is_error,
         }),
         category: Some(cat),
+        background: None,
     };
     let turn = |id: &str, role, text: &str, tools: Vec<ToolInvocation>| Turn {
         id: id.to_string(),
@@ -119,8 +121,10 @@ fn foreign_claude_session_round_trips_through_amp() {
         timestamp: "2026-07-28T10:00:00.000Z".to_string(),
         text: text.to_string(),
         thinking: None,
+        thinking_signature: None,
         tool_uses: tools,
         model: None,
+        provider: None,
         stop_reason: None,
         token_usage: None,
         attributed_token_usage: None,
@@ -131,7 +135,7 @@ fn foreign_claude_session_round_trips_through_amp() {
 
     let view = ConversationView {
         id: "T-cc".into(),
-        turns: vec![
+        items: vec![
             turn("u1", Role::User, "set up the fixture files", Vec::new()),
             turn(
                 "a1",
@@ -197,7 +201,10 @@ fn foreign_claude_session_round_trips_through_amp() {
                 ],
             ),
             turn("a3", Role::Assistant, "All done.", Vec::new()),
-        ],
+        ]
+        .into_iter()
+        .map(toolpath_convo::Item::Turn)
+        .collect(),
         ..Default::default()
     };
 
@@ -206,8 +213,8 @@ fn foreign_claude_session_round_trips_through_amp() {
     let back = to_view(&Session::from_export(export.clone()));
 
     // Beats survive.
-    assert_eq!(back.turns.len(), view.turns.len());
-    for (a, b) in view.turns.iter().zip(&back.turns) {
+    assert_eq!(back.turns().count(), view.turns().count());
+    for (a, b) in view.turns().zip(back.turns()) {
         assert_eq!(a.id, b.id);
         assert_eq!(a.role, b.role);
         assert_eq!(a.text, b.text);
@@ -216,7 +223,7 @@ fn foreign_claude_session_round_trips_through_amp() {
     // Every foreign tool landed on an amp-native name with the arg key
     // amp's UI reads, keeping its id, result, and error flag — and the
     // native name re-classifies to the category the remap was chosen for.
-    let back_tools: Vec<&ToolInvocation> = back.turns.iter().flat_map(|t| &t.tool_uses).collect();
+    let back_tools: Vec<&ToolInvocation> = back.turns().flat_map(|t| &t.tool_uses).collect();
     let expect: [(&str, &str, &str, &str, bool); 6] = [
         ("c1", "shell_command", "command", "total 0", false),
         ("c2", "apply_patch", "patchText", "wrote /w/notes.md", false),
@@ -276,7 +283,7 @@ fn view_survives_its_own_serde() {
     let view = to_view(&sample_session());
     let json = serde_json::to_string(&view).unwrap();
     let back: toolpath_convo::ConversationView = serde_json::from_str(&json).unwrap();
-    assert_eq!(back.turns.len(), view.turns.len());
+    assert_eq!(back.turns().count(), view.turns().count());
     assert_eq!(back.total_usage, view.total_usage);
     assert_eq!(back.files_changed, view.files_changed);
 }

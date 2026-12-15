@@ -142,6 +142,125 @@ fn file_input_explicit_copilot_projects_and_records_exec() {
 }
 
 #[test]
+fn file_input_explicit_amp_projects_and_records_exec() {
+    let _env = env_lock();
+    let _home = ScopedHome::new();
+    // Amp threads are server-authoritative, so projection shells out to the
+    // CLI (`threads new` for a server-assigned id, then `threads continue
+    // -x` to seed context). The stub answers both and records the seeding
+    // invocation, so the real argv surface is exercised without creating a
+    // thread or spending credits.
+    let _path = ScopedPath::with_script(
+        "amp",
+        // Mirrors the real CLI's contract: `threads new` prints an id, and
+        // `threads continue <id> -x` takes the message on STDIN. A
+        // catch-all rejects anything else, so the stub can't quietly bless
+        // an argv shape the real `amp` would refuse.
+        r#"if [ "$1" = "threads" ] && [ "$2" = "new" ]; then
+  echo T-019fstub-0000-7000-8000-000000000001
+elif [ "$1" = "threads" ] && [ "$2" = "continue" ] && [ "$4" = "-x" ]; then
+  cat > "${AMP_STUB_SEED_FILE:-/dev/null}"
+else
+  echo "unexpected amp invocation: $*" >&2
+  exit 1
+fi
+exit 0"#,
+    );
+    let seed_file = tempfile::NamedTempFile::new().unwrap();
+    let _seed = ScopedEnvSet::new("AMP_STUB_SEED_FILE", seed_file.path());
+    let cwd = tempfile::tempdir().unwrap();
+
+    let path = make_convo_path("agent:amp", "amp://resume-amp-int");
+    let doc_file = write_path_to_temp(cwd.path(), path);
+
+    let recorder = RecordingExec::default();
+    run_with_strategy(args_explicit(doc_file, cwd.path(), Harness::Amp), &recorder).unwrap();
+
+    // Resume argv is `amp threads continue <server-assigned id>`.
+    let cap = recorder.captured();
+    assert_eq!(cap.binary, "amp");
+    assert_eq!(cap.args[0], "threads");
+    assert_eq!(cap.args[1], "continue");
+    assert_eq!(
+        cap.args[2], "T-019fstub-0000-7000-8000-000000000001",
+        "resumes the id the server assigned, not a locally minted one"
+    );
+
+    // The seeding turn carried the prior session's transcript — that is how
+    // context reaches an Amp thread (it has no local store to write into).
+    let seeded = std::fs::read_to_string(seed_file.path()).unwrap();
+    assert!(
+        seeded.contains("BEGIN TRANSCRIPT"),
+        "seeding message missing the rehydration transcript"
+    );
+
+    // The full-fidelity projection is recorded under the live thread id.
+    let artifact = std::path::PathBuf::from(std::env::var_os("TOOLPATH_CONFIG_DIR").unwrap())
+        .join("amp-projected")
+        .join(format!("{}.json", cap.args[2]));
+    assert!(
+        artifact.is_file(),
+        "projected amp artifact missing at {}",
+        artifact.display()
+    );
+}
+
+// ── Cross-harness: amp source → Claude Code target (L3) ─────────────
+
+#[test]
+fn file_input_amp_source_into_claude_projects_and_records_exec() {
+    let _env = env_lock();
+    let _home = ScopedHome::new();
+    let _path = ScopedPath::with_binary("claude");
+    let cwd = tempfile::tempdir().unwrap();
+
+    // Amp-sourced doc (amp actor + amp:// artifact key) resumed into Claude
+    // Code. Amp thread ids (`T-…`) are not UUIDs, but the Claude loader
+    // requires a UUIDv4 filename stem (see docs/agents/formats/claude-code/
+    // writing-compatible-jsonl.md), so resume must mint a fresh session id
+    // instead of passing the amp id through.
+    let amp_thread_id = "T-019fa4db-0000-7000-8000-000000000abc";
+    let path = make_convo_path("agent:amp", &format!("amp://{amp_thread_id}"));
+    let doc_file = write_path_to_temp(cwd.path(), path);
+
+    let recorder = RecordingExec::default();
+    run_with_strategy(
+        args_explicit(doc_file, cwd.path(), Harness::Claude),
+        &recorder,
+    )
+    .unwrap();
+
+    let cap = recorder.captured();
+    assert_eq!(cap.binary, "claude");
+    assert_eq!(cap.args[0], "-r");
+    assert_ne!(
+        cap.args[1], amp_thread_id,
+        "session id must be freshly minted, not the amp thread id"
+    );
+    let session_id = uuid::Uuid::parse_str(&cap.args[1]).expect("resumed session id is a UUID");
+    assert_eq!(
+        session_id.get_version_num(),
+        4,
+        "claude loader requires a UUIDv4 session file stem"
+    );
+
+    // The projected JSONL lands under the scoped $HOME at
+    // ~/.claude/projects/<sanitized-cwd>/<fresh-id>.jsonl.
+    let projects = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".claude/projects"))
+        .unwrap();
+    let jsonl_name = format!("{}.jsonl", cap.args[1]);
+    let has_session_file = std::fs::read_dir(&projects)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.path().join(&jsonl_name).is_file());
+    assert!(
+        has_session_file,
+        "no {jsonl_name} written under claude projects"
+    );
+}
+
+#[test]
 fn file_input_explicit_opencode_projects_and_records_exec() {
     let _env = env_lock();
     let _home = ScopedHome::new();

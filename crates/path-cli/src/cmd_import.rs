@@ -27,6 +27,8 @@ use crate::artifact::{ArtifactRef, ArtifactType};
 use crate::cache::make_id;
 use crate::cache::write_cached;
 use crate::config::Config;
+#[cfg(not(target_os = "emscripten"))]
+use crate::derive::derive_amp_session_with;
 use crate::derive::{
     DerivedDoc, derive_claude_session_with, derive_codex_session_with, derive_copilot_session_with,
     derive_gemini_session_with, derive_pi_session_with,
@@ -130,6 +132,19 @@ pub enum ImportSource {
         session: Option<String>,
 
         /// Process all sessions (emits one Path per session)
+        #[arg(long)]
+        all: bool,
+    },
+    /// Import from Amp threads via `amp threads export` (preview)
+    #[cfg(not(target_os = "emscripten"))]
+    Amp {
+        /// Thread id (`T-…`) or unique prefix (default: interactive
+        /// pick, or most recent when no picker is available)
+        #[arg(short, long)]
+        session: Option<String>,
+
+        /// Process all threads (emits one Path per thread; each thread
+        /// is fetched with its own `amp threads export` call)
         #[arg(long)]
         all: bool,
     },
@@ -277,6 +292,8 @@ fn doc_summary(doc: &Graph) -> String {
 
 fn derive(source: ImportSource, config: &Config) -> Result<Vec<DerivedDoc>> {
     match source {
+        #[cfg(not(target_os = "emscripten"))]
+        ImportSource::Amp { session, all } => derive_amp(session, all, config),
         ImportSource::Git {
             repo,
             branch,
@@ -1041,6 +1058,97 @@ fn pick_copilot(manager: &toolpath_copilot::CopilotConvo) -> Result<Option<Vec<S
         prompt: "copilot session> ",
         preview: Some("{exe} show --ansi copilot --session {1}"),
         header: Some("pick a Copilot session (TAB = multi-select, Enter = confirm)"),
+        preview_window: "right:60%:wrap-word",
+        tiebreak: "index",
+        multi: true,
+    };
+    let selected = match fuzzy::pick(&lines, &opts)? {
+        fuzzy::PickResult::Selected(v) => v,
+        fuzzy::PickResult::NoMatch | fuzzy::PickResult::Cancelled => Vec::new(),
+    };
+    Ok(Some(parse_single_id(&selected)))
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn derive_amp(session: Option<String>, all: bool, config: &Config) -> Result<Vec<DerivedDoc>> {
+    let manager = crate::providers::amp_convo(config);
+
+    let session_ids: Vec<String> = match (session, all) {
+        (Some(s), _) => vec![s],
+        (None, true) => {
+            let ids = manager
+                .io()
+                .list_thread_ids()
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            if ids.is_empty() {
+                anyhow::bail!("No Amp threads found (is `amp` installed and logged in?)");
+            }
+            let mut docs = Vec::with_capacity(ids.len());
+            for id in &ids {
+                match derive_amp_session_with(&manager, id) {
+                    Ok(doc) => docs.push(doc),
+                    Err(e) => eprintln!("Warning: skipping thread {}: {e}", id),
+                }
+            }
+            return Ok(docs);
+        }
+        (None, false) => match pick_amp(&manager)? {
+            Some(picks) => picks,
+            None => {
+                let latest = manager
+                    .list_sessions()?
+                    .into_iter()
+                    .next()
+                    .context("No Amp threads found (is `amp` installed and logged in?)")?;
+                vec![latest.id]
+            }
+        },
+    };
+
+    let mut docs = Vec::with_capacity(session_ids.len());
+    for sid in &session_ids {
+        docs.push(derive_amp_session_with(&manager, sid)?);
+    }
+    Ok(docs)
+}
+
+/// Interactive Amp thread picker. Listing metadata is one `amp threads
+/// export` fetch per thread (Amp has no cheap metadata surface), so this
+/// only triggers when a picker can actually run. The preview pane is
+/// backed by `show amp`.
+#[cfg(not(target_os = "emscripten"))]
+fn pick_amp(manager: &toolpath_amp::AmpConvo) -> Result<Option<Vec<String>>> {
+    if !fuzzy::available() {
+        return Ok(None);
+    }
+    let metas = manager
+        .list_sessions()
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    if metas.is_empty() {
+        return Ok(None);
+    }
+    let lines: Vec<String> = metas
+        .iter()
+        .map(|m| {
+            let cwd_short = m.cwd.as_deref().map(project_short);
+            format!(
+                "{}\t{}",
+                tab_safe(&m.id),
+                render_row(
+                    None,
+                    m.last_activity,
+                    &count(m.line_count, "msgs"),
+                    cwd_short.as_deref(),
+                    m.first_user_message.as_deref().unwrap_or("(no prompt)"),
+                ),
+            )
+        })
+        .collect();
+    let opts = fuzzy::PickOptions {
+        with_nth: "2",
+        prompt: "amp thread> ",
+        preview: Some("{exe} show --ansi amp --session {1}"),
+        header: Some("pick an Amp thread (TAB = multi-select, Enter = confirm)"),
         preview_window: "right:60%:wrap-word",
         tiebreak: "index",
         multi: true,

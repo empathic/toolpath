@@ -3,6 +3,8 @@
 //! write through these; the export command owns file and stdout
 //! output.
 
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) mod amp;
 pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod copilot;

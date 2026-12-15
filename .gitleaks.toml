@@ -139,6 +139,8 @@ regexes = [
   '''^/Users/alex$''',
   # opencode's system prompt quotes `mkdir "/Users/name/My Documents"` as a shell-quoting example.
   '''^/Users/name$''',
+  # amp fixtures (test-fixtures/amp, crates/toolpath-amp/tests/fixtures): a placeholder home, not a machine.
+  '''^/Users/example$''',
 ]
 
 # ── Allowlist: documented false positives of gitleaks' default rules ─────────

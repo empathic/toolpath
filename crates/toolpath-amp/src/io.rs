@@ -142,6 +142,7 @@ pub trait ThreadWriter: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone)]
 pub struct CliWriter {
     bin: PathBuf,
+    cwd: Option<PathBuf>,
 }
 
 impl Default for CliWriter {
@@ -152,12 +153,21 @@ impl Default for CliWriter {
 
 impl CliWriter {
     pub fn new() -> Self {
-        Self { bin: "amp".into() }
+        Self {
+            bin: "amp".into(),
+            cwd: None,
+        }
     }
 
     /// Override the binary path (tests point this at a stub script).
     pub fn with_bin<P: Into<PathBuf>>(mut self, bin: P) -> Self {
         self.bin = bin.into();
+        self
+    }
+
+    /// Run the subprocess in the directory the new thread is rooted in.
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
         self
     }
 
@@ -174,6 +184,9 @@ impl CliWriter {
         use std::process::Stdio;
 
         let mut cmd = std::process::Command::new(&self.bin);
+        if let Some(cwd) = &self.cwd {
+            cmd.current_dir(cwd);
+        }
         cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

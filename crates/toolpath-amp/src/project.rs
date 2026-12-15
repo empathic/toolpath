@@ -154,7 +154,7 @@ fn build(view: &ConversationView) -> ThreadExport {
         .map(str::to_string);
 
     let mut messages: Vec<Message> = Vec::new();
-    for turn in &view.turns {
+    for turn in view.turns() {
         match &turn.role {
             Role::Assistant => {
                 messages.push(assistant_message(turn));
@@ -175,8 +175,7 @@ fn build(view: &ConversationView) -> ThreadExport {
     }
 
     let title = view
-        .turns
-        .iter()
+        .turns()
         .find(|t| t.role == Role::User && !t.text.trim().is_empty())
         .map(|t| truncate_title(t.text.lines().next().unwrap_or_default()));
 
@@ -186,8 +185,7 @@ fn build(view: &ConversationView) -> ThreadExport {
     // pass would not be a fixed point. Fall back to the latest turn
     // timestamp when the view carries no explicit last activity.
     let last_activity = view.last_activity.or_else(|| {
-        view.turns
-            .iter()
+        view.turns()
             .filter_map(|t| chrono::DateTime::parse_from_rfc3339(&t.timestamp).ok())
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .max()
@@ -743,8 +741,8 @@ mod tests {
         let v2 = to_view(&Session::from_export(export));
 
         assert_eq!(v1.id, v2.id);
-        assert_eq!(v1.turns.len(), v2.turns.len());
-        for (a, b) in v1.turns.iter().zip(&v2.turns) {
+        assert_eq!(v1.turns().count(), v2.turns().count());
+        for (a, b) in v1.turns().zip(v2.turns()) {
             assert_eq!(a.id, b.id, "position-stable turn ids");
             assert_eq!(a.role, b.role);
             assert_eq!(a.text, b.text);
@@ -829,11 +827,11 @@ mod tests {
             });
             let view = ConversationView {
                 id: "T-e".into(),
-                turns: vec![turn],
+                items: vec![toolpath_convo::Item::Turn(turn)],
                 ..Default::default()
             };
             let back = to_view(&Session::from_export(reproject(&view)));
-            let inv = &back.turns[0].tool_uses[0];
+            let inv = &back.turns().next().unwrap().tool_uses[0];
             assert!(
                 inv.result.as_ref().unwrap().is_error,
                 "{name}: is_error lost in the round trip"
@@ -846,8 +844,7 @@ mod tests {
         let view = real_view();
         let back = to_view(&Session::from_export(reproject(&view)));
         let errors = back
-            .turns
-            .iter()
+            .turns()
             .flat_map(|t| &t.tool_uses)
             .filter(|t| t.result.as_ref().is_some_and(|r| r.is_error))
             .count();
@@ -880,8 +877,7 @@ mod tests {
     fn delegation_ids_preserved() {
         let v1 = real_view();
         let task_id = v1
-            .turns
-            .iter()
+            .turns()
             .flat_map(|t| &t.tool_uses)
             .find(|t| t.name == "Task")
             .unwrap()
@@ -889,8 +885,7 @@ mod tests {
             .clone();
         let v2 = to_view(&Session::from_export(reproject(&v1)));
         let d = v2
-            .turns
-            .iter()
+            .turns()
             .flat_map(|t| &t.delegations)
             .next()
             .expect("delegation survives");
@@ -1020,6 +1015,7 @@ mod tests {
             timestamp: "2026-07-27T18:00:00.000Z".into(),
             text: String::new(),
             thinking: None,
+            thinking_signature: None,
             tool_uses: vec![ToolInvocation {
                 id: "call-1".into(),
                 name: name.into(),
@@ -1029,8 +1025,10 @@ mod tests {
                     is_error: false,
                 }),
                 category,
+                background: None,
             }],
             model: None,
+            provider: None,
             stop_reason: None,
             token_usage: None,
             attributed_token_usage: None,
@@ -1043,7 +1041,7 @@ mod tests {
     fn project_single(turn: Turn) -> ThreadExport {
         let view = ConversationView {
             id: "T-foreign".into(),
-            turns: vec![turn],
+            items: vec![toolpath_convo::Item::Turn(turn)],
             ..Default::default()
         };
         reproject(&view)
@@ -1426,7 +1424,7 @@ mod tests {
             .collect();
         let view = ConversationView {
             id: "T-idem".into(),
-            turns,
+            items: turns.into_iter().map(toolpath_convo::Item::Turn).collect(),
             ..Default::default()
         };
         let export1 = reproject(&view);
@@ -1529,7 +1527,7 @@ mod tests {
         turn.model = Some("claude-opus-5".into());
         let view = ConversationView {
             id: "T-g".into(),
-            turns: vec![turn],
+            items: vec![toolpath_convo::Item::Turn(turn)],
             ..Default::default()
         };
         let export = reproject(&view);
@@ -1544,9 +1542,15 @@ mod tests {
         // The forward path decodes the stub losslessly: still no
         // token_usage, model and timestamp intact.
         let back = to_view(&Session::from_export(export));
-        assert!(back.turns[0].token_usage.is_none());
-        assert_eq!(back.turns[0].model.as_deref(), Some("claude-opus-5"));
-        assert_eq!(back.turns[0].timestamp, "2026-07-27T18:00:00.000Z");
+        assert!(back.turns().next().unwrap().token_usage.is_none());
+        assert_eq!(
+            back.turns().next().unwrap().model.as_deref(),
+            Some("claude-opus-5")
+        );
+        assert_eq!(
+            back.turns().next().unwrap().timestamp,
+            "2026-07-27T18:00:00.000Z"
+        );
     }
 
     #[test]

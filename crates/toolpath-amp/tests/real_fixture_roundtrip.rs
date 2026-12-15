@@ -32,20 +32,17 @@ fn forward_view_matches_source_counts() {
     assert_eq!(view.id, REAL_ID);
 
     // 24 messages = 1 human prompt + 12 assistant + 11 tool-result-only.
-    assert_eq!(view.turns.len(), 13);
-    let users: Vec<_> = view.turns.iter().filter(|t| t.role == Role::User).collect();
+    assert_eq!(view.turns().count(), 13);
+    let users: Vec<_> = view.turns().filter(|t| t.role == Role::User).collect();
     assert_eq!(users.len(), 1, "one elicit user prompt");
     assert_eq!(
-        view.turns
-            .iter()
-            .filter(|t| t.role == Role::Assistant)
-            .count(),
+        view.turns().filter(|t| t.role == Role::Assistant).count(),
         12
     );
 
     // 11 tool calls, all with results, categorized per the native
     // vocabulary (no read/glob/grep tools exist — Codex-shaped surface).
-    let tools: Vec<_> = view.turns.iter().flat_map(|t| &t.tool_uses).collect();
+    let tools: Vec<_> = view.turns().flat_map(|t| &t.tool_uses).collect();
     assert_eq!(tools.len(), 11);
     assert!(tools.iter().all(|t| t.result.is_some()));
     let by_cat = |c: ToolCategory| tools.iter().filter(|t| t.category == Some(c)).count();
@@ -68,7 +65,7 @@ fn forward_view_matches_source_counts() {
 
     // The sub-agent: paired to the Task call by TU id, result backfilled,
     // no child turns (none exist anywhere).
-    let delegations: Vec<_> = view.turns.iter().flat_map(|t| &t.delegations).collect();
+    let delegations: Vec<_> = view.turns().flat_map(|t| &t.delegations).collect();
     assert_eq!(delegations.len(), 1);
     let task = tools.iter().find(|t| t.name == "Task").unwrap();
     assert_eq!(delegations[0].agent_id, task.id);
@@ -79,7 +76,7 @@ fn forward_view_matches_source_counts() {
     assert!(delegations[0].turns.is_empty());
 
     // File mutations carry the wire's REAL unified diffs.
-    let muts: Vec<_> = view.turns.iter().flat_map(|t| &t.file_mutations).collect();
+    let muts: Vec<_> = view.turns().flat_map(|t| &t.file_mutations).collect();
     assert_eq!(muts.len(), 3, "notes.md add + update, count.sh add");
     assert!(
         muts.iter()
@@ -89,10 +86,7 @@ fn forward_view_matches_source_counts() {
 
     // Thinking: 5 of 12 summaries were non-empty; sealed-empty ones must
     // not surface as Some("").
-    assert_eq!(
-        view.turns.iter().filter(|t| t.thinking.is_some()).count(),
-        5
-    );
+    assert_eq!(view.turns().filter(|t| t.thinking.is_some()).count(), 5);
 
     // Token accounting: clean per-message → Σ = session total.
     let total = view.total_usage.as_ref().unwrap();
@@ -100,7 +94,7 @@ fn forward_view_matches_source_counts() {
     assert_eq!(total.input_tokens, Some(0));
     assert_eq!(total.cache_read_tokens, Some(210_694));
     assert_eq!(total.cache_write_tokens, Some(20_758));
-    for t in &view.turns {
+    for t in view.turns() {
         assert!(t.group_id.is_none());
         assert!(t.attributed_token_usage.is_none());
     }

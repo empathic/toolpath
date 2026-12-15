@@ -10,7 +10,7 @@
 //!
 //! **Scope of the value-identity guarantee:** every *observed* export shape
 //! round-trips value-identically, and so do the documented-nullable cache
-//! counters (explicit `null` preserved via the [`nullable`] adapter), empty
+//! counters (explicit `null` preserved via the `nullable` adapter), empty
 //! `messages`/`content` arrays, and nulls landing in flatten extras. The
 //! residual, deliberate normalization: an explicit `null` in the remaining
 //! typed scalar fields (`title`, `created`, `updatedAt`, `v`, the non-cache
