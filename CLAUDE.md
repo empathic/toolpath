@@ -22,6 +22,7 @@ crates/
   toolpath-opencode/            # derive from opencode SQLite databases
   toolpath-cursor/              # derive from Cursor (IDE) state.vscdb bubble store
   toolpath-pi/                  # derive from Pi (pi.dev) agent session logs
+  toolpath-antigravity/         # derive from + project to Antigravity CLI (agy) conversation stores (not wired into `--harness` yet)
   toolpath-dot/                 # Graphviz DOT rendering
   toolpath-md/                  # Markdown rendering for LLM consumption
   path-cli/                     # unified CLI (binary: path)
@@ -54,6 +55,7 @@ path-cli (binary: path)
  ├── toolpath-opencode → toolpath, toolpath-convo
  ├── toolpath-cursor  → toolpath, toolpath-convo
  ├── toolpath-pi      → toolpath, toolpath-convo
+ ├── toolpath-antigravity → toolpath, toolpath-convo  (no `--harness` yet)
  ├── toolpath-dot     → toolpath
  └── toolpath-md      → toolpath
 

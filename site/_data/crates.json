@@ -104,6 +104,14 @@
     "role": "Renders a Toolpath Graph as readable Markdown \u2014 a narrative an LLM can reason about. Dead ends are called out explicitly, diffs are included at configurable detail levels, and the output preserves enough anchoring info for an LLM to reference back into the original document."
   },
   {
+    "name": "toolpath-antigravity",
+    "version": "0.1.0",
+    "description": "Derive Toolpath provenance documents from Antigravity CLI (agy) conversation stores",
+    "docs": "https://docs.rs/toolpath-antigravity",
+    "crate": "https://crates.io/crates/toolpath-antigravity",
+    "role": "Reads Antigravity CLI (`agy`) conversations from `~/.gemini/antigravity-cli/conversations/` (SQLite with protobuf blobs, or one serialized message), implements `ConversationProvider`, and derives Toolpath `Path` documents via `toolpath-convo`'s shared `derive_path`. `AntigravityProjector` implements `ConversationProjector` for the write side. `path` exposes no `--harness antigravity` yet."
+  },
+  {
     "name": "pathbase-client",
     "version": "0.3.0",
     "description": "Auto-generated typed client for the Pathbase HTTP API",
