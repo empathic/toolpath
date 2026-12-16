@@ -54,6 +54,43 @@ fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// Resolve a path as Zed's tools take it to an absolute one. Zed's
+/// file tools name files by project path: the worktree root's name,
+/// then the path inside it (`web/src/app.js` for `/work/web/src/app.js`).
+/// Left relative, such a path would be read against `base.working_dir`
+/// (the worktree itself) and double the root name, so a path whose
+/// first component names one of the thread's folders is joined onto
+/// that folder. Absolute paths, and paths that name no folder, are
+/// kept as given.
+fn resolve_path(path: &str, folders: &[String]) -> String {
+    if path.starts_with('/') {
+        return path.to_string();
+    }
+    let (root, rest) = path.split_once('/').unwrap_or((path, ""));
+    folders
+        .iter()
+        .find(|f| f.trim_end_matches('/').rsplit('/').next() == Some(root))
+        .map(|f| {
+            let f = f.trim_end_matches('/');
+            if rest.is_empty() {
+                f.to_string()
+            } else {
+                format!("{f}/{rest}")
+            }
+        })
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// `edit_file`'s `edits`: an array, or the same array as a JSON string
+/// (Zed's `EditFileToolInput` accepts both).
+fn edit_list(input: &Value) -> Option<Vec<Value>> {
+    match input.get("edits")? {
+        Value::Array(a) => Some(a.clone()),
+        Value::String(s) => serde_json::from_str::<Vec<Value>>(s).ok(),
+        _ => None,
+    }
+}
+
 fn to_token_usage(u: &ZedTokenUsage) -> Option<TokenUsage> {
     if *u == ZedTokenUsage::default() {
         return None;
@@ -85,15 +122,16 @@ fn user_text(m: &UserMessage) -> String {
         .join("\n")
 }
 
-/// The file mutation an `edit_file` / `delete_path` / `move_path` call
-/// stands for. `write_file` is left to the shared derivation, which
-/// diffs its `content` input.
-fn mutation_for(call: &ToolInvocation) -> Option<FileMutation> {
+/// The file mutation an `edit_file` / `write_file` / `delete_path` /
+/// `move_path` call stands for, with its paths resolved against the
+/// thread's folders (see [`resolve_path`]).
+fn mutation_for(call: &ToolInvocation, folders: &[String]) -> Option<FileMutation> {
     let input = &call.input;
+    let path_of = |k: &str| str_field(input, k).map(|p| resolve_path(p, folders));
     match call.name.as_str() {
         "edit_file" => {
-            let path = str_field(input, "path")?.to_string();
-            let edits = input.get("edits").and_then(Value::as_array)?;
+            let path = path_of("path")?;
+            let edits = edit_list(input)?;
             let diffs: Vec<String> = edits
                 .iter()
                 .map(|e| {
@@ -112,17 +150,30 @@ fn mutation_for(call: &ToolInvocation) -> Option<FileMutation> {
                 ..Default::default()
             })
         }
+        // Without the prior contents, a whole-file write diffs from empty,
+        // as the shared derivation does for content-only writes.
+        "write_file" => {
+            let path = path_of("path")?;
+            let content = str_field(input, "content")?;
+            Some(FileMutation {
+                raw_diff: Some(unified_diff(&path, "", content)),
+                after: Some(content.to_string()),
+                path,
+                tool_id: Some(call.id.clone()),
+                ..Default::default()
+            })
+        }
         "delete_path" => Some(FileMutation {
-            path: str_field(input, "path")?.to_string(),
+            path: path_of("path")?,
             tool_id: Some(call.id.clone()),
             operation: Some("delete".to_string()),
             ..Default::default()
         }),
         "move_path" => Some(FileMutation {
-            path: str_field(input, "source_path")?.to_string(),
+            path: path_of("source_path")?,
             tool_id: Some(call.id.clone()),
             operation: Some("rename".to_string()),
-            rename_to: str_field(input, "destination_path").map(str::to_string),
+            rename_to: path_of("destination_path"),
             ..Default::default()
         }),
         _ => None,
@@ -176,7 +227,10 @@ fn agent_turn(m: &AgentMessage, id: String, thread: &ZedThread) -> Turn {
             result: c.result.as_ref().map(|r| r.content.clone()),
         })
         .collect();
-    let file_mutations = tool_uses.iter().filter_map(mutation_for).collect();
+    let file_mutations = tool_uses
+        .iter()
+        .filter_map(|c| mutation_for(c, &thread.folder_paths))
+        .collect();
     let provider = thread.model.as_ref().map(|m| m.provider.clone());
     // A signature covers one block's text; with several blocks joined
     // there is no text it is valid over, so it is dropped.
@@ -311,9 +365,11 @@ pub fn thread_to_view(thread: &ZedThread) -> ConversationView {
             if call.category == Some(ToolCategory::FileWrite)
                 && let Some(p) =
                     str_field(&call.input, "path").or_else(|| str_field(&call.input, "source_path"))
-                && seen.insert(p.to_string())
             {
-                files_changed.push(p.to_string());
+                let p = resolve_path(p, &thread.folder_paths);
+                if seen.insert(p.clone()) {
+                    files_changed.push(p);
+                }
             }
         }
     }
@@ -450,6 +506,62 @@ mod tests {
             .collect(),
             cumulative_token_usage: None,
         }
+    }
+
+    #[test]
+    fn resolve_path_joins_worktree_name_onto_its_folder() {
+        let folders = vec!["/work/web".to_string(), "/work/api/".to_string()];
+        assert_eq!(
+            resolve_path("web/src/app.js", &folders),
+            "/work/web/src/app.js"
+        );
+        assert_eq!(resolve_path("api/main.py", &folders), "/work/api/main.py");
+        assert_eq!(resolve_path("web", &folders), "/work/web");
+        assert_eq!(resolve_path("/abs/x.rs", &folders), "/abs/x.rs");
+        assert_eq!(resolve_path("other/x.rs", &folders), "other/x.rs");
+    }
+
+    #[test]
+    fn project_paths_and_stringified_edits_resolve() {
+        let mut t = thread(vec![
+            json!({"User": {"id": "u1", "content": [{"Text": "go"}]}}),
+            json!({"Agent": {"content": [
+                {"ToolUse": {"id": "c1", "name": "edit_file", "raw_input": "",
+                    "input": {"type": "json", "value": {"path": "web/src/app.js",
+                        "edits": "[{\"old_text\": \"Helo\", \"new_text\": \"Hello\"}]"}},
+                    "is_input_complete": true}},
+                {"ToolUse": {"id": "c2", "name": "write_file", "raw_input": "",
+                    "input": {"type": "json", "value": {"path": "web/new.txt", "content": "hi\n"}},
+                    "is_input_complete": true}}
+            ], "tool_results": {}}}),
+        ]);
+        t.folder_paths = vec!["/work/web".into()];
+        let v = thread_to_view(&t);
+        let a = v.turns().nth(1).unwrap();
+        assert_eq!(a.file_mutations.len(), 2);
+        assert_eq!(a.file_mutations[0].path, "/work/web/src/app.js");
+        assert!(
+            a.file_mutations[0]
+                .raw_diff
+                .as_deref()
+                .unwrap()
+                .contains("+Hello")
+        );
+        assert_eq!(a.file_mutations[1].path, "/work/web/new.txt");
+        assert!(
+            a.file_mutations[1]
+                .raw_diff
+                .as_deref()
+                .unwrap()
+                .contains("+hi")
+        );
+        assert_eq!(
+            v.files_changed,
+            vec![
+                "/work/web/src/app.js".to_string(),
+                "/work/web/new.txt".to_string()
+            ]
+        );
     }
 
     #[test]
